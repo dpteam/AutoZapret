@@ -25,6 +25,7 @@ namespace AutoZapret.Diag
         TlsAlert,       // поддельный TLS-алерт -> fake-tls
         TlsSpoof,       // мусор вместо TLS -> FAKE TLS AUTO
         TlsEof,         // обрыв на handshake при 0 байт (обычно RST)
+        Truncated,      // заголовки пришли, тело оборвалось (типично 16-20 КБ)
         DnsFail,        // DNS не отвечает
         IspPage,        // домен резолвится в заглушку провайдера -> DoH/hosts
         LocalIp,        // домен резолвится в приватный IP
@@ -45,6 +46,7 @@ namespace AutoZapret.Diag
                 case BlockKind.TlsAlert: return "TLS ALERT";
                 case BlockKind.TlsSpoof: return "TLS SPOOF";
                 case BlockKind.TlsEof: return "TLS EOF";
+                case BlockKind.Truncated: return "TRUNC";
                 case BlockKind.DnsFail: return "DNS FAIL";
                 case BlockKind.IspPage: return "ISP PAGE";
                 case BlockKind.LocalIp: return "LOCAL IP";
@@ -64,6 +66,7 @@ namespace AutoZapret.Diag
                 case BlockKind.TlsAlert: return "поддельный TLS-алерт";
                 case BlockKind.TlsSpoof: return "подмена TLS-ответа";
                 case BlockKind.TlsEof: return "обрыв на рукопожатии";
+                case BlockKind.Truncated: return "ответ обрезан (страница не догрузилась)";
                 case BlockKind.DnsFail: return "DNS не отвечает";
                 case BlockKind.IspPage: return "заглушка провайдера";
                 case BlockKind.LocalIp: return "домен ведёт на локальный IP";
@@ -84,6 +87,9 @@ namespace AutoZapret.Diag
             {
                 case BlockKind.TcpReset:
                 case BlockKind.TlsEof:
+                // Обрезка на 16–20 КБ лечится тем же семейством: DPI реагирует
+                // на начало потока, и разрез/фейк на старте его обманывает.
+                case BlockKind.Truncated:
                     return new[] { "SIMPLE FAKE", "general (ALT)", "general (ALT10)" };
                 case BlockKind.TlsSpoof:
                     return new[] { "FAKE TLS AUTO", "FAKE TLS AUTO ALT", "FAKE TLS AUTO ALT3" };
@@ -130,7 +136,19 @@ namespace AutoZapret.Diag
             // 0) Быстрый и достоверный ответ: если curl открывает сайт — он не заблокирован.
             //    Это защита от ложных срабатываний: системный DNS и сырой TLS-хендшейк
             //    иногда врут там, где браузер открывает страницу.
-            if (CurlSaysOk(host, timeoutSec))
+            //
+            //    Но «200» ещё не «открывается»: DPI рвёт тело на 16–20 КБ, curl
+            //    при этом выходит с кодом 18. Такую цель нельзя называть OK —
+            //    иначе глубокий разбор повторяет ту же ложь, что и проба.
+            CurlVerdict verdict = CurlCheck(host, timeoutSec);
+
+            if (verdict == CurlVerdict.Truncated)
+            {
+                detail = "заголовки пришли, тело оборвалось";
+                return BlockKind.Truncated;
+            }
+
+            if (verdict == CurlVerdict.Ok)
             {
                 detail = "открывается";
                 return BlockKind.Ok;
@@ -165,11 +183,23 @@ namespace AutoZapret.Diag
 
         // ------------------------------------------------------------------- dns
 
+        /// <summary>Что сказал curl: открылось, оборвалось на середине или не открылось вовсе.</summary>
+        private enum CurlVerdict
+        {
+            Failed,
+            Ok,
+            Truncated
+        }
+
         /// <summary>
         /// Проверка через curl: он резолвит сам, умеет -4 и не страдает от особенностей
         /// .NET-стека. Используется как «источник правды» о доступности.
+        ///
+        /// Код возврата обязателен: http_code 200 при оборванном теле — это не
+        /// «открывается». Правило общее с пробой (<see cref="ConnectivityProbe.IsTruncated"/>),
+        /// чтобы диагностика и перебор не расходились в оценке одного и того же.
         /// </summary>
-        private static bool CurlSaysOk(string host, int timeoutSec)
+        private static CurlVerdict CurlCheck(string host, int timeoutSec)
         {
             try
             {
@@ -177,7 +207,7 @@ namespace AutoZapret.Diag
                 {
                     FileName = "curl.exe",
                     Arguments = "-4 -s -o NUL --max-time " + timeoutSec +
-                                " -w \"%{http_code}\" https://" + host + "/",
+                                " -w \"%{http_code}|%{size_download}\" https://" + host + "/",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
@@ -191,19 +221,29 @@ namespace AutoZapret.Diag
                     if (!p.WaitForExit(timeoutSec * 1000 + 2000))
                     {
                         try { p.Kill(); } catch { }
-                        return false;
+                        return CurlVerdict.Failed;
                     }
 
-                    int status;
-                    if (!int.TryParse(stdout.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out status))
-                        return false;
+                    string[] parts = stdout.Trim().Split('|');
 
-                    return status >= 200 && status < 500;
+                    int status = 0;
+                    long size = 0;
+
+                    if (parts.Length > 0) int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out status);
+                    if (parts.Length > 1) long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out size);
+
+                    int exit;
+                    try { exit = p.ExitCode; } catch { exit = -1; }
+
+                    if (ConnectivityProbe.IsTruncated(exit, status, size)) return CurlVerdict.Truncated;
+                    if (ConnectivityProbe.IsSuccess(exit, status, size)) return CurlVerdict.Ok;
+
+                    return CurlVerdict.Failed;
                 }
             }
             catch
             {
-                return false;
+                return CurlVerdict.Failed;
             }
         }
 

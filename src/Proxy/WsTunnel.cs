@@ -200,17 +200,24 @@ namespace AutoZapret.Proxy
         /// <summary>
         /// Открывает туннель и возвращает TLS-поток уже к Telegram.
         /// Возвращает null (и текст ошибки), если релей не ответил.
+        ///
+        /// `relayPort` — порт самого РЕЛЕЯ (443 — TLS, 80 — без TLS), а не
+        /// порт Telegram: `targetPort` остаётся 443 всегда. 0 — взять из
+        /// адреса релея (`wss://` → 443, `ws://` → 80).
         /// </summary>
         public static SslStream Connect(string relay, string targetHost, int targetPort,
                                         int timeoutMs, out TcpClient tcp, out string error,
-                                        string upstreamSocks = null)
+                                        string upstreamSocks = null, int relayPort = 0)
         {
             tcp = null;
             error = null;
 
             Uri uri;
 
-            if (!BuildUri(relay, targetHost, targetPort, out uri, out error)) return null;
+            if (!BuildUri(relay, targetHost, targetPort, out uri, out error, relayPort)) return null;
+
+            // Порт самого релея: у `ws://` по умолчанию 80, у `wss://` — 443.
+            int connectPort = ResolvePort(uri);
 
             TcpClient client = null;
             WsClient ws = null;
@@ -231,7 +238,7 @@ namespace AutoZapret.Proxy
                     if (Socks5Client.TryParse(upstreamSocks, out proxyHost, out proxyPort))
                     {
                         client = Socks5Client.Connect(proxyHost, proxyPort, uri.Host,
-                                                      uri.Port <= 0 ? 443 : uri.Port,
+                                                      connectPort,
                                                       timeoutMs, out socksError);
                     }
                     else
@@ -244,7 +251,7 @@ namespace AutoZapret.Proxy
                     client = new TcpClient();
                     client.NoDelay = true;
 
-                    IAsyncResult ar = client.BeginConnect(uri.Host, uri.Port <= 0 ? 443 : uri.Port, null, null);
+                    IAsyncResult ar = client.BeginConnect(uri.Host, connectPort, null, null);
 
                     if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
                     {
@@ -263,7 +270,15 @@ namespace AutoZapret.Proxy
                 }
 
                 // Релей может быть и `ws://` (свой сервер в локальной сети,
-                // отладка). Тогда TLS до релея не нужен — только до Telegram.
+                // отладка, а теперь и запасной порт 80). Тогда TLS до релея
+                // не нужен — только до Telegram.
+                //
+                // ВАЖНО про 80: сертификат релея там не проверяется, потому
+                // что TLS нет вовсе. Это осознанно: замер 30.11.2026 показал,
+                // что 443 до Cloudflare режут таймаутом, а 80 отвечает за
+                // 100 мс. Содержимое всё равно зашифровано MTProto
+                // (obfuscated2), а TLS до самого Telegram идёт ПОВЕРХ туннеля
+                // и проверяется строго — подмена видна на этой проверке.
                 Stream outerStream = client.GetStream();
 
                 if (uri.Scheme.Equals("wss", StringComparison.OrdinalIgnoreCase))
@@ -272,9 +287,34 @@ namespace AutoZapret.Proxy
                     // Worker или свой сервер, а не Telegram (см. ValidateRelay).
                     SslStream outer = new SslStream(client.GetStream(), false, GatewayCheck.ValidateRelay);
 
+                    // Рукопожатие ограничено по времени: у SslStream своих
+                    // таймаутов нет, он берёт их у сокета, а у NetworkStream
+                    // по умолчанию их нет вовсе. Без этого «TCP прошёл, TLS
+                    // режут» стоит ~19 с на попытку (замер 30.11.2026), и
+                    // запасной порт 80 проверялся бы уже после того, как
+                    // Telegram показал «соединение…».
+                    NetworkStream rawOuter = (NetworkStream)client.GetStream();
+                    rawOuter.ReadTimeout = timeoutMs;
+                    rawOuter.WriteTimeout = timeoutMs;
+
                     try
                     {
-                        outer.AuthenticateAsClient(uri.Host);
+                        try
+                        {
+                            outer.AuthenticateAsClient(uri.Host);
+                        }
+                        finally
+                        {
+                            // Снятие таймаутов — в try: закрытый сокет не
+                            // должен подменять настоящую причину отказа
+                            // (ObjectDisposedException вместо текста TLS).
+                            try
+                            {
+                                rawOuter.ReadTimeout = Timeout.Infinite;
+                                rawOuter.WriteTimeout = Timeout.Infinite;
+                            }
+                            catch { }
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -398,6 +438,10 @@ namespace AutoZapret.Proxy
         /// Нужна отдельно от прокси: человек вводит домен воркера и хочет
         /// узнать, работает ли он, а не ждать, пока Telegram напишет
         /// «соединение…».
+        ///
+        /// Пробуем оба порта (443 → 80): релей может быть жив, а 443 до него
+        /// режут таймаутом (замер 30.11.2026). Проверка только по 443 в этом
+        /// случае объявляет рабочий релей сломанным.
         /// </summary>
         public static string Probe(string relay, string domain, int timeoutMs, int port = 443)
         {
@@ -405,15 +449,35 @@ namespace AutoZapret.Proxy
 
             if (relays.Count == 0) return "релей не задан";
 
+            // Свой порт (не 443) — это осознанный выбор человека, второй не
+            // подставляем: он проверяет именно то, что указал.
+            int[] ports = port == PortPlan.Tls
+                ? PortPlan.Attempts(PortPlan.Remembered())
+                : new int[] { port };
+
             string last = "релей не задан";
 
             foreach (string item in relays)
             {
-                string error = ProbeOne(item, domain, timeoutMs, port);
+                foreach (int candidatePort in ports)
+                {
+                    string error = ProbeOne(item, domain, timeoutMs, candidatePort);
 
-                if (error == null) return null;
+                    if (error == null)
+                    {
+                        PortPlan.Remember(candidatePort);
+                        return null;
+                    }
 
-                last = relays.Count > 1 ? (Describe(item) + ": " + error) : error;
+                    string line = relays.Count > 1 ? (Describe(item) + ": " + error) : error;
+
+                    // Порт называем, только если пробовали не один: иначе это
+                    // шум, а при двух попытках он объясняет, что не сработало.
+                    if (ports.Length > 1)
+                        line += " (порт " + PortPlan.Describe(candidatePort) + ")";
+
+                    last = line;
+                }
             }
 
             return last;
@@ -495,8 +559,13 @@ namespace AutoZapret.Proxy
 
         /// <summary>
         /// Собирает адрес: `cdn.example.workers.dev` -> `wss://cdn.example.workers.dev/?host=...&amp;port=443`.
+        ///
+        /// `relayPort` задаёт транспорт до САМОГО релея: 443 — `wss://` (TLS),
+        /// 80 — `ws://` (без TLS). 0 — как написано в адресе (или `wss://`,
+        /// если схемы нет).
         /// </summary>
-        public static bool BuildUri(string relay, string targetHost, int targetPort, out Uri uri, out string error)
+        public static bool BuildUri(string relay, string targetHost, int targetPort, out Uri uri, out string error,
+                                    int relayPort = 0)
         {
             uri = null;
             error = null;
@@ -511,21 +580,56 @@ namespace AutoZapret.Proxy
 
             // Принимаем и «голый» домен, и полный адрес: человек копирует из
             // панели Cloudflare кто что — `cdn.x.workers.dev` или `wss://...`.
-            if (!value.StartsWith("wss://", StringComparison.OrdinalIgnoreCase) &&
-                !value.StartsWith("ws://", StringComparison.OrdinalIgnoreCase))
+            // Схему отделяем, потому что дальше её может задать relayPort.
+            string scheme = "";
+
+            if (value.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
             {
-                value = "wss://" + value;
+                scheme = "wss";
+                value = value.Substring("wss://".Length);
+            }
+            else if (value.StartsWith("ws://", StringComparison.OrdinalIgnoreCase))
+            {
+                scheme = "ws";
+                value = value.Substring("ws://".Length);
             }
 
-            while (value.EndsWith("/", StringComparison.Ordinal)) value = value.Substring(0, value.Length - 1);
+            // Явный порт сильнее того, что написано в адресе: вызывающий
+            // знает, что пробует (443 → TLS, 80 → без TLS), а в сохранённом
+            // адресе мог остаться `:8443` с прошлой настройки.
+            if (relayPort == PortPlan.Plain) scheme = "ws";
+            else if (relayPort == PortPlan.Tls) scheme = "wss";
+            else if (scheme.Length == 0) scheme = "wss";
 
-            char separator = value.IndexOf('?') >= 0 ? '&' : '?';
+            // Путь и свой query сохраняем: у воркера с проверкой KEY они часть
+            // протокола, и «терять» их нельзя — это выглядит как «релей лёг».
+            int slash = value.IndexOf('/');
 
-            value += separator +
-                     "host=" + Uri.EscapeDataString(targetHost ?? "") +
-                     "&port=" + targetPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string authority = slash >= 0 ? value.Substring(0, slash) : value;
+            string rest = slash >= 0 ? value.Substring(slash) : "/";
 
-            if (!Uri.TryCreate(value, UriKind.Absolute, out uri) ||
+            if (relayPort > 0) authority = StripPort(authority);
+
+            if (authority.Length == 0)
+            {
+                error = "неверный адрес релея: " + relay;
+                return false;
+            }
+
+            // Порт пишем только если он не стандартный для схемы: `ws://host:80`
+            // и `wss://host:443` — шум, а `ws://host:8080` — намерение.
+            int defaultPort = scheme == "ws" ? PortPlan.Plain : PortPlan.Tls;
+
+            if (relayPort > 0 && relayPort != defaultPort)
+                authority += ":" + relayPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            char separator = rest.IndexOf('?') >= 0 ? '&' : '?';
+
+            string url = scheme + "://" + authority + rest + separator +
+                         "host=" + Uri.EscapeDataString(targetHost ?? "") +
+                         "&port=" + targetPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri) ||
                 string.IsNullOrEmpty(uri.Host))
             {
                 uri = null;
@@ -534,6 +638,36 @@ namespace AutoZapret.Proxy
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Порт релея из адреса. У `ws://` по умолчанию 80, у `wss://` — 443.
+        ///
+        /// Своя функция, потому что `Uri.Port` для неизвестной схемы отдаёт -1,
+        /// и подстановка «-1 → 443» увела бы `ws://` на TLS-порт.
+        /// </summary>
+        public static int ResolvePort(Uri uri)
+        {
+            if (uri == null) return PortPlan.Tls;
+            if (uri.Port > 0) return uri.Port;
+
+            return uri.Scheme.Equals("ws", StringComparison.OrdinalIgnoreCase)
+                ? PortPlan.Plain
+                : PortPlan.Tls;
+        }
+
+        /// <summary>Убирает порт из authority: `host:8443` → `host`, `[::1]:443` → `[::1]`.</summary>
+        private static string StripPort(string authority)
+        {
+            if (string.IsNullOrEmpty(authority)) return authority;
+
+            int bracket = authority.LastIndexOf(']');
+            int colon = authority.LastIndexOf(':');
+
+            if (bracket >= 0) return colon > bracket ? authority.Substring(0, bracket + 1) : authority;
+            if (colon > 0) return authority.Substring(0, colon);
+
+            return authority;
         }
 
         /// <summary>Короткий хост релея для логов: без схемы и без секрета в query.</summary>

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -41,6 +42,18 @@ namespace AutoZapret.Diag
         public bool Ok;
         public int Status;
         public int ElapsedMs;
+
+        /// <summary>Сколько байт тела реально пришло (curl: %{size_download}).</summary>
+        public long Size;
+
+        /// <summary>
+        /// Сервер ответил (заголовки и статус есть), но тело оборвалось.
+        ///
+        /// Отдельный признак, а не просто «не ok»: обрезка на 16–20 КБ — это
+        /// подпись DPI, и по ней один адрес из двух дальше не проверяют, а
+        /// человеку в отчёте нужно сказать «ответ обрезан», а не «нет ответа».
+        /// </summary>
+        public bool Truncated;
 
         /// <summary>Короткая причина отказа: «таймаут», «DNS», «TLS», «сброс».</summary>
         public string Error = "";
@@ -90,7 +103,12 @@ namespace AutoZapret.Diag
             {
                 if (r.Ok) continue;
 
-                string reason = string.IsNullOrEmpty(r.Error) ? "нет ответа" : r.Error;
+                // Обрезка группируется по причине, а не по числу байт: иначе
+                // «ответ обрезан (16384 байт) ×1, ответ обрезан (17250 байт) ×1»
+                // выглядит как две разные проблемы, хотя это одна и та же.
+                string reason = r.Truncated
+                    ? "ответ обрезан"
+                    : (string.IsNullOrEmpty(r.Error) ? "нет ответа" : r.Error);
 
                 int n;
                 if (!byReason.TryGetValue(reason, out n)) n = 0;
@@ -112,8 +130,11 @@ namespace AutoZapret.Diag
     /// и не страдает от .NET-предпочтения IPv6, из-за которого Invoke-WebRequest
     /// падает там, где браузер открывает сайт.
     ///
-    /// Важно: успех = код 2xx-4xx. 404 на корне CDN — это нормально (сервер ответил),
-    /// а вот таймаут/000 — это блокировка.
+    /// Важно: успех = код 2xx-4xx И дочитанное тело. 404 на корне CDN — это
+    /// нормально (сервер ответил), а вот таймаут/000 — это блокировка.
+    /// Обрезанный ответ (curl 18 при http_code 200) успехом НЕ считается:
+    /// сервер ответил заголовками, но страница не догрузилась — снаружи это
+    /// «перебор сказал 6/6, поставил — видео не играет».
     /// </summary>
     public sealed class ConnectivityProbe
     {
@@ -288,7 +309,10 @@ namespace AutoZapret.Diag
                 if (r.Ok) return r;
                 if (first == null) first = r;
 
-                bool dpi = r.Error == "TLS" || r.Error == "сброс" ||
+                // Обрезка — тоже подпись DPI: пакеты дошли, обход не сработал.
+                // Второй адрес ничего не изменит, а два таймаута подряд стоят времени.
+                bool dpi = r.Truncated ||
+                           r.Error == "TLS" || r.Error == "сброс" ||
                            r.Error == "сертификат" || r.Error == "пустой ответ";
 
                 if (dpi) return r;
@@ -348,21 +372,39 @@ namespace AutoZapret.Diag
                     sw.Stop();
                     result.ElapsedMs = (int)sw.ElapsedMilliseconds;
 
+                    // Порядок полей задаётся в CurlArguments: код|время|байты|ошибка.
                     string[] parts = stdout.Trim().Split('|');
                     int status = 0;
-                    if (parts.Length > 0) int.TryParse(parts[0], out status);
-                    result.Status = status;
+                    long size = 0;
 
-                    // 200-499 = сервер ответил. 000 = не достучались.
-                    result.Ok = status >= 200 && status < 500;
+                    if (parts.Length > 0) int.TryParse(parts[0], out status);
+                    if (parts.Length > 2)
+                        long.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out size);
+
+                    result.Status = status;
+                    result.Size = size;
+
+                    // errormsg — последнее поле, поэтому склеиваем остаток:
+                    // сообщение curl само может содержать '|'.
+                    string detail = parts.Length > 3
+                        ? string.Join("|", parts, 3, parts.Length - 3).Trim()
+                        : "";
+
+                    int exit = SafeExitCode(p);
+
+                    // 18 = CURLE_PARTIAL_FILE: заголовки пришли (http_code 200),
+                    // а тело оборвалось. Раньше читался только http_code, и такая
+                    // стратегия считалась рабочей — перебор говорил «6/6»,
+                    // а у человека не грузилось видео.
+                    result.Truncated = IsTruncated(exit, status, size);
+                    result.Ok = IsSuccess(exit, status, size);
 
                     if (!result.Ok)
                     {
-                        string detail = parts.Length > 2 ? parts[2].Trim() : "";
-
-                        result.Error = status == 0
-                            ? CurlReason(SafeExitCode(p), detail)
-                            : "HTTP " + status;
+                        if (result.Truncated)
+                            result.Error = TruncationText(size);
+                        else
+                            result.Error = status == 0 ? CurlReason(exit, detail) : "HTTP " + status;
                     }
 
                     return result;
@@ -386,8 +428,12 @@ namespace AutoZapret.Diag
         /// </summary>
         private static string CurlArguments(string url, string host, IPAddress ip, int timeoutSec)
         {
+            // size_download нужен, чтобы отличить «тело оборвалось» (curl 18)
+            // от «сервер ответил пустым телом» и назвать реальное число байт.
+            // Порядок полей разбирается в RunCurl по индексам — менять его
+            // можно только вместе с разбором.
             string common = "-4 -s -o NUL --noproxy \"*\" --max-time " + timeoutSec +
-                            " -w \"%{http_code}|%{time_total}|%{errormsg}\"";
+                            " -w \"%{http_code}|%{time_total}|%{size_download}|%{errormsg}\"";
 
             if (!string.IsNullOrEmpty(host) && ip != null)
                 return common + " --resolve \"" + host + ":443:" + ip + "\" \"" + url + "\"";
@@ -417,6 +463,7 @@ namespace AutoZapret.Diag
             {
                 case 6: return "DNS";
                 case 7: return "нет подключения";
+                case 18: return "ответ обрезан";
                 case 28: return "таймаут";
                 case 35: return "TLS";
                 case 52: return "пустой ответ";
@@ -429,6 +476,53 @@ namespace AutoZapret.Diag
             if (!string.IsNullOrEmpty(detail)) return detail;
             return exitCode < 0 ? "нет ответа" : "curl " + exitCode;
         }
+
+        /// <summary>
+        /// Ответ обрезан? Чистая функция — её проверяет selftest на
+        /// подготовленных числах, а не на живой сети (сегодня она может
+        /// не обрезать, и тогда проверка ничего не докажет).
+        ///
+        /// curl с кодом 18 (CURLE_PARTIAL_FILE) означает: заголовки дошли
+        /// (http_code при этом печатается 200), а тело оборвалось. Раньше
+        /// читался только http_code, и такая стратегия объявлялась рабочей.
+        ///
+        /// Смотрим именно на код возврата, а не на размер: `204 No Content`
+        /// и ответ на `HEAD` дают size_download = 0 законно, и «ноль байт»
+        /// обрезкой не является. status в решении участвует только чтобы не
+        /// переименовать в «обрезку» случай, когда заголовков не было вовсе:
+        /// там причина из CurlReason точнее.
+        /// </summary>
+        public static bool IsTruncated(int exitCode, int status, long size)
+        {
+            if (exitCode != CurlPartialFile) return false;
+            return status > 0;
+        }
+
+        /// <summary>
+        /// Успех пробы: сервер ответил кодом 2xx-4xx И тело дочитано.
+        ///
+        /// Чистая функция, потому что именно здесь и жила ошибка «обрезанный
+        /// ответ = успех». Перебор стратегий и подбор фейка смотрят только на
+        /// <see cref="ProbeResult.Ok"/>, поэтому правило обязано быть одно и
+        /// проверяться без сети.
+        /// </summary>
+        public static bool IsSuccess(int exitCode, int status, long size)
+        {
+            if (IsTruncated(exitCode, status, size)) return false;
+            return status >= 200 && status < 500;
+        }
+
+        /// <summary>
+        /// Причина обрезки словами, с числом реально полученных байт.
+        /// Чистая — проверяется в selftest вместе с <see cref="IsTruncated"/>.
+        /// </summary>
+        public static string TruncationText(long size)
+        {
+            return "ответ обрезан (получено " + size.ToString(CultureInfo.InvariantCulture) + " байт)";
+        }
+
+        /// <summary>Код возврата curl: передача оборвалась на середине тела.</summary>
+        private const int CurlPartialFile = 18;
 
         // ----------------------------------------------------------------- http
 
@@ -444,11 +538,38 @@ namespace AutoZapret.Diag
                     using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, target.Url))
                     using (HttpResponseMessage response = Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).GetAwaiter().GetResult())
                     {
+                        result.Status = (int)response.StatusCode;
+
+                        // Тело дочитываем целиком, хотя содержимое нам не нужно.
+                        // С ResponseHeadersRead обрыв на 16–20 КБ не виден вовсе:
+                        // заголовки уже пришли, статус 200 — и проба объявляет
+                        // успех. Это та же ложь, что и с curl без кода возврата.
+                        long size = 0;
+                        bool cut = false;
+
+                        try
+                        {
+                            using (Stream body = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                                cut = !ReadBody(body, BodyLimitBytes, cts.Token, out size);
+                        }
+                        catch (IOException) { cut = true; }
+                        catch (HttpRequestException) { cut = true; }
+
                         sw.Stop();
                         result.ElapsedMs = (int)sw.ElapsedMilliseconds;
-                        result.Status = (int)response.StatusCode;
-                        result.Ok = result.Status >= 200 && result.Status < 500;
-                        if (!result.Ok) result.Error = "HTTP " + result.Status;
+                        result.Size = size;
+
+                        // Правило то же, что и у curl: обрыв посреди тела —
+                        // это «ответ обрезан», а не успех. Кода 18 здесь нет,
+                        // его роль играет пойманный обрыв чтения, поэтому
+                        // подставляем тот же код в общую чистую функцию.
+                        result.Truncated = IsTruncated(cut ? CurlPartialFile : 0, result.Status, size);
+                        result.Ok = IsSuccess(cut ? CurlPartialFile : 0, result.Status, size);
+
+                        if (!result.Ok)
+                            result.Error = result.Truncated
+                                ? TruncationText(size)
+                                : "HTTP " + result.Status;
                     }
                 }
             }
@@ -461,6 +582,38 @@ namespace AutoZapret.Diag
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// Сколько тела вообще дочитываем в запасном пути. Обрезка случается
+        /// на 16–20 КБ, то есть задолго до предела: он нужен лишь чтобы проба
+        /// не качала гигабайт, если curl недоступен и цель — большая раздача.
+        /// </summary>
+        private const long BodyLimitBytes = 8L * 1024 * 1024;
+
+        /// <summary>
+        /// Дочитывает тело, считая байты. false — передача оборвалась на
+        /// середине (это и есть обрезка), true — тело прочитано до конца или
+        /// упёрлось в предел.
+        /// </summary>
+        private static bool ReadBody(Stream body, long limit, CancellationToken token, out long bytes)
+        {
+            bytes = 0;
+            byte[] buffer = new byte[16 * 1024];
+
+            try
+            {
+                while (true)
+                {
+                    int read = body.ReadAsync(buffer, 0, buffer.Length, token).GetAwaiter().GetResult();
+                    if (read <= 0) return true;
+
+                    bytes += read;
+                    if (bytes >= limit) return true;
+                }
+            }
+            catch (IOException) { return false; }
+            catch (ObjectDisposedException) { return false; }
         }
 
         /// <summary>

@@ -49,16 +49,49 @@ namespace AutoZapret.Zapret
 
         public List<StrategyProfile> Profiles = new List<StrategyProfile>();
 
-        /// <summary>Полный список аргументов для winws.exe (global + профили через --new).</summary>
+        /// <summary>
+        /// Полный список аргументов для winws.exe (global + профили через --new).
+        ///
+        /// Здесь же расширяется L7-фильтр Discord-профилей (см. L7Filter):
+        /// первый пакет голосового Discord — bencode, движок метит его как
+        /// `dht`, и без `dht` в фильтре профиль `--filter-l7=discord,stun`
+        /// пакет не видит. Правка в этой точке, а не в assets/strategies,
+        /// потому что каталог сверен с чужими .bat токен в токен.
+        /// </summary>
         public List<string> BuildArguments(Dictionary<string, string> placeholders)
         {
             List<string> result = new List<string>();
             foreach (string a in GlobalArgs) result.Add(Substitute(a, placeholders));
 
+            bool v2 = string.Equals(Engine, "v2", StringComparison.OrdinalIgnoreCase);
+
+            // Значение фейка DHT — КОНСТАНТА, а не результат поиска по диску.
+            //
+            // Раньше здесь стоял `L7Filter.EnsureFakeDht()`, который проверял
+            // `File.Exists` и при первом вызове копировал 98 байт в `engine\bin`.
+            // Из-за этого `BuildArguments` зависел от состояния файловой системы:
+            // на машине разработчика (движок установлен) в аргументах появлялся
+            // `--dpi-desync-fake-dht=${BIN}/dht_find_node.bin`, а на чистом клоне
+            // и в проверке «selftest без движка» — не появлялся вовсе.
+            //
+            // Снаружи это выглядело так: одна и та же стратегия даёт РАЗНЫЕ
+            // аргументы в зависимости от того, скачан движок или нет, и
+            // сравнение с чужими `.bat` начинает расходиться. Проверить такое
+            // поведение тестом нельзя — тест сам зависит от диска.
+            //
+            // Теперь аргументы детерминированы: флаг есть всегда, файл обязан
+            // лежать в `engine\bin`. За наличие файла отвечает `Preflight`
+            // (он и так проверяет каждый `.bin`), а за копирование из
+            // `assets\fakes` — `L7Filter.EnsureFakeDht()` при старте движка.
+            // Для v2 файл не нужен вовсе — там фейк задаётся блобом.
+            string fakeDht = v2 ? null : L7Filter.FakeDhtPlaceholder;
+
             for (int i = 0; i < Profiles.Count; i++)
             {
                 if (i > 0) result.Add("--new");
-                foreach (string a in Profiles[i].Args) result.Add(Substitute(a, placeholders));
+
+                List<string> args = L7Filter.ApplyToProfile(Profiles[i].Args, v2, fakeDht);
+                foreach (string a in args) result.Add(Substitute(a, placeholders));
             }
             return result;
         }

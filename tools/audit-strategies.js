@@ -52,6 +52,45 @@ if (!fs.existsSync(path.join(engineDir, "bin", "winws.exe"))) {
   process.exit(0);
 }
 
+// ---- ЖЁСТКИЙ СТОП БЕЗ ПРАВ АДМИНИСТРАТОРА
+//
+// У `winws.exe` и `winws2.exe` в манифесте `requestedExecutionLevel
+// level="requireAdministrator"` (проверено по самим бинарникам). Значит КАЖДЫЙ
+// запуск — даже `--dry-run` — поднимает окно UAC. Аудит делает по одному
+// запуску на стратегию: 141 стратегия v1 + 26 v2 = 167 окон подряд.
+//
+// Именно это и случилось: скрипт запустили напрямую без прав, и человек
+// получил больше двухсот запросов UAC, которые пришлось отменять вручную.
+// Работать в это время невозможно, а отмена окна выглядит как поломка.
+//
+// Проверка обязана стоять ДО первого spawnSync. Раньше здесь только печаталась
+// подсказка (elevationHint) в конце отчёта — то есть ровно после того, как все
+// окна уже показаны. Подсказка после беды не нужна.
+//
+// `net session` возвращает 0 только для elevated-процесса. Это дешевле, чем
+// поднимать PowerShell ради `IsInRole`.
+function isElevated() {
+  if (process.platform !== "win32") return true;
+
+  try {
+    const probe = spawnSync("net", ["session"], { stdio: "ignore", windowsHide: true });
+    return probe.status === 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+if (!isElevated()) {
+  console.error("");
+  console.error("[СТОП] аудит не запущен: " + elevationHint);
+  console.error("");
+  console.error("       Прямой запуск без прав администратора даёт ОДНО окно UAC");
+  console.error("       на каждую стратегию (их 167). Отменять их по одному —");
+  console.error("       не работа. Запустите tools\\audit.cmd.");
+  console.error("");
+  process.exit(2);
+}
+
 // Плейсхолдеры — те же, что подставляет программа (EngineLocator.BuildPlaceholders)
 const vars = {
   BIN: path.join(engineDir, "bin"),

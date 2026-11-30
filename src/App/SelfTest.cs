@@ -87,6 +87,9 @@ namespace AutoZapret.App
                 Section("парсер стратегий");
                 TestStrategies();
 
+                Section("L7-фильтр Discord (первый пакет = DHT)");
+                TestDiscordL7Filter();
+
                 Section("свои стратегии и .bat");
                 TestCustomStrategies();
 
@@ -95,6 +98,9 @@ namespace AutoZapret.App
 
                 Section("цели проверки из своего списка");
                 TestProbeTargets();
+
+                Section("обрезка ответа в пробе");
+                TestProbeTruncation();
 
                 Section("квотирование аргументов");
                 TestCommandLine();
@@ -194,6 +200,9 @@ namespace AutoZapret.App
 
                 Section("публичный пул CfProxy");
                 TestCfProxyPool();
+
+                Section("прокси: запасной порт 80");
+                TestPlainPortFallback();
 
                 Section("служба");
                 TestServiceManager();
@@ -1031,6 +1040,295 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// L7-фильтр Discord: первый пакет голосового Discord — bencode, движок
+        /// метит его как `dht`, поэтому профиль `--filter-l7=discord,stun` его
+        /// не видит, и фейк не отправляется.
+        ///
+        /// Проверяем чистую функцию (без движка) и то, что она реально доехала
+        /// до собранных аргументов. Второе важнее первого: функция может быть
+        /// правильной, но не вызываться ниоткуда — снаружи это ровно тот же
+        /// «обход не работает».
+        /// </summary>
+        private static void TestDiscordL7Filter()
+        {
+            // --- чистая функция
+            Check("l7: discord,stun получает dht",
+                AutoZapret.Zapret.L7Filter.Expand("discord,stun") == "discord,stun,dht,unknown",
+                AutoZapret.Zapret.L7Filter.Expand("discord,stun"));
+
+            Check("l7: quic не трогаем",
+                AutoZapret.Zapret.L7Filter.Expand("quic") == "quic",
+                AutoZapret.Zapret.L7Filter.Expand("quic"));
+
+            // stun без discord не расширяем: bencode — это Discord IP discovery,
+            // а stun-профиль может стоять и ради NAT в играх. Расширение там
+            // добавило бы трафик и ничего не починило.
+            Check("l7: stun без discord не трогаем",
+                AutoZapret.Zapret.L7Filter.Expand("stun") == "stun",
+                AutoZapret.Zapret.L7Filter.Expand("stun"));
+
+            Check("l7: tls не трогаем",
+                AutoZapret.Zapret.L7Filter.Expand("tls") == "tls",
+                AutoZapret.Zapret.L7Filter.Expand("tls"));
+
+            string once = AutoZapret.Zapret.L7Filter.Expand("discord,stun");
+            Check("l7: повторный вызов не дублирует dht",
+                AutoZapret.Zapret.L7Filter.Expand(once) == once, once);
+
+            // Уже расширенный автором набор (general (EXP).bat) не должен
+            // получить второй `unknown`.
+            Check("l7: unknown не дублируется",
+                AutoZapret.Zapret.L7Filter.Expand("discord,stun,unknown") == "discord,stun,unknown,dht",
+                AutoZapret.Zapret.L7Filter.Expand("discord,stun,unknown"));
+
+            // --- zapret2: тип payload называется иначе
+            Check("payload: discord_ip_discovery получает dht",
+                AutoZapret.Zapret.L7Filter.ExpandPayload("discord_ip_discovery,stun") ==
+                "discord_ip_discovery,stun,dht",
+                AutoZapret.Zapret.L7Filter.ExpandPayload("discord_ip_discovery,stun"));
+
+            Check("payload: quic_initial не трогаем",
+                AutoZapret.Zapret.L7Filter.ExpandPayload("quic_initial") == "quic_initial",
+                AutoZapret.Zapret.L7Filter.ExpandPayload("quic_initial"));
+
+            // --- v1: без файла движок шлёт 64 нуля, и это не bencode
+            const string FakeDht = "${BIN}/dht_find_node.bin";
+
+            List<string> v1 = AutoZapret.Zapret.L7Filter.ApplyToProfile(
+                new List<string>
+                {
+                    "--filter-udp=19294-19344,50000-50100",
+                    "--filter-l7=discord,stun",
+                    "--dpi-desync=fake",
+                    "--dpi-desync-fake-discord=${BIN}/ACTIVE_DISCORD_UDP.bin",
+                    "--dpi-desync-repeats=6"
+                }, false, FakeDht);
+
+            Check("v1: фильтр расширен в аргументах",
+                v1.Contains("--filter-l7=discord,stun,dht,unknown"),
+                string.Join(" ", v1.ToArray()));
+
+            Check("v1: fake-dht указывает на настоящий bencode-фейк",
+                v1.Contains("--dpi-desync-fake-dht=" + FakeDht),
+                string.Join(" ", v1.ToArray()));
+
+            // Профиль без fake (udplen, split) файл фейка не получает: он там
+            // не нужен, а лишняя опция — повод для вопросов при разборе.
+            List<string> noFake = AutoZapret.Zapret.L7Filter.ApplyToProfile(
+                new List<string> { "--filter-l7=discord,stun", "--dpi-desync=udplen" }, false, FakeDht);
+
+            Check("v1: без dpi-desync=fake файл не дописывается",
+                !noFake.Exists(a => a.StartsWith("--dpi-desync-fake-dht", StringComparison.OrdinalIgnoreCase)),
+                string.Join(" ", noFake.ToArray()));
+
+            // Файла нет ни в engine\bin, ни в assets\fakes — опцию не
+            // дописываем. Иначе winws отказался бы стартовать на
+            // «нет такого файла», и виноватой была бы стратегия.
+            List<string> noFile = AutoZapret.Zapret.L7Filter.ApplyToProfile(
+                new List<string> { "--filter-l7=discord,stun", "--dpi-desync=fake" }, false, null);
+
+            Check("v1: без файла фейка стратегия не ломается",
+                noFile.Contains("--filter-l7=discord,stun,dht,unknown") &&
+                !noFile.Exists(a => a.StartsWith("--dpi-desync-fake-dht", StringComparison.OrdinalIgnoreCase)),
+                string.Join(" ", noFile.ToArray()));
+
+            // Уже указанный fake-dht не перебиваем: автор мог выбрать другой файл.
+            List<string> explicitDht = AutoZapret.Zapret.L7Filter.ApplyToProfile(
+                new List<string>
+                {
+                    "--filter-l7=discord,stun",
+                    "--dpi-desync=fake",
+                    "--dpi-desync-fake-dht=${BIN}/dht_get_peers.bin"
+                }, false, FakeDht);
+
+            Check("v1: свой fake-dht сохраняется",
+                explicitDht.Exists(a => a == "--dpi-desync-fake-dht=${BIN}/dht_get_peers.bin") &&
+                !explicitDht.Exists(a => a.EndsWith("dht_find_node.bin", StringComparison.OrdinalIgnoreCase)),
+                string.Join(" ", explicitDht.ToArray()));
+
+            // --- v2: фейк задаётся в Lua, отдельной опции fake-dht там нет
+            List<string> v2 = AutoZapret.Zapret.L7Filter.ApplyToProfile(
+                new List<string>
+                {
+                    "--filter-l7=discord,stun",
+                    "--payload=discord_ip_discovery,stun",
+                    "--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6"
+                }, true, null);
+
+            Check("v2: фильтр и payload расширены",
+                v2.Contains("--filter-l7=discord,stun,dht,unknown") &&
+                v2.Contains("--payload=discord_ip_discovery,stun,dht"),
+                string.Join(" ", v2.ToArray()));
+
+            Check("v2: опцию из winws1 не подсовываем",
+                !v2.Exists(a => a.StartsWith("--dpi-desync-fake-dht", StringComparison.OrdinalIgnoreCase)),
+                "ok");
+
+            // --- опция должна существовать в самом движке
+            //
+            // Флаг, которого нет в бинарнике, — это отказ запуска, а не игнор:
+            // winws не «пропустит» незнакомую опцию. Проверять по номеру
+            // версии нельзя (версии zapret и сборок не совпадают), поэтому
+            // ищем литерал в exe — так же, как tools\check-options.js.
+            AutoZapret.Zapret.EngineLocator engine = new AutoZapret.Zapret.EngineLocator();
+
+            if (!engine.HasV1)
+            {
+                Skip("движок знает --dpi-desync-fake-dht", "движок v1 не установлен");
+            }
+            else
+            {
+                Check("движок знает --dpi-desync-fake-dht",
+                    engine.SupportsOption(AutoZapret.Zapret.EngineKind.V1,
+                        AutoZapret.Zapret.L7Filter.FakeDhtOption),
+                    AutoZapret.Zapret.L7Filter.FakeDhtOption);
+            }
+
+            // --- доехало ли до BuildArguments
+            AutoZapret.Zapret.Strategy strategy = new AutoZapret.Zapret.Strategy { Engine = "v1" };
+            strategy.Profiles.Add(new AutoZapret.Zapret.StrategyProfile
+            {
+                Name = "L7 discord,stun",
+                Args = new List<string>
+                {
+                    "--filter-udp=19294-19344,50000-50100",
+                    "--filter-l7=discord,stun",
+                    "--dpi-desync=fake",
+                    "--dpi-desync-fake-stun=${BIN}/ACTIVE_DISCORD_UDP.bin"
+                }
+            });
+
+            List<string> built = strategy.BuildArguments(new Dictionary<string, string>
+            {
+                { "BIN", @"C:\engine\bin" },
+                { "LISTS", @"C:\engine\lists" }
+            });
+
+            Check("BuildArguments: dht в фильтре",
+                built.Contains("--filter-l7=discord,stun,dht,unknown"),
+                string.Join(" ", built.ToArray()));
+
+            Check("BuildArguments: путь фейка раскрыт",
+                built.Contains("--dpi-desync-fake-dht=C:\\engine\\bin/dht_find_node.bin"),
+                string.Join(" ", built.ToArray()));
+
+            // Исходные аргументы стратегии не должны измениться: иначе экспорт
+            // .bat зашивал бы правку в данные и расходился с источником.
+            Check("BuildArguments: данные стратегии не меняются",
+                strategy.Profiles[0].Args.Contains("--filter-l7=discord,stun"),
+                string.Join(" ", strategy.Profiles[0].Args.ToArray()));
+
+            // --- каталог стратегий: после сборки аргументов dht есть у всех
+            // Discord-профилей и ни у кого лишнего
+            //
+            // Читаем файлы кэша напрямую, а не через ZapretService: сервису
+            // нужен движок, а проверка должна работать и на чистом клоне.
+            AutoZapret.Zapret.StrategyStore store = new AutoZapret.Zapret.StrategyStore();
+
+            int loaded = 0;
+            foreach (string name in new string[] { "strategies.v1.json", "strategies.v2.json" })
+            {
+                string path = Path.Combine(Paths.StrategiesDir, name);
+                if (File.Exists(path) && store.Load(path)) loaded++;
+            }
+
+            if (loaded == 0)
+            {
+                Skip("каталог: dht у Discord-профилей", "кэша стратегий нет");
+            }
+            else
+            {
+                Dictionary<string, string> ph = new Dictionary<string, string>
+                {
+                    { "BIN", @"C:\engine\bin" },
+                    { "LISTS", @"C:\engine\lists" },
+                    { "LUA", @"C:\engine\lua" },
+                    { "GAME_TCP", "12" },
+                    { "GAME_UDP", "12" }
+                };
+
+                int discordProfiles = 0, missingDht = 0, extraDht = 0;
+
+                foreach (AutoZapret.Zapret.Strategy s in store.All)
+                {
+                    bool v2Engine = string.Equals(s.Engine, "v2", StringComparison.OrdinalIgnoreCase);
+                    List<string> args = s.BuildArguments(ph);
+
+                    bool hasDiscord = false, hasDht = false;
+
+                    foreach (string a in args)
+                    {
+                        if (a.StartsWith("--filter-l7=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string value = a.Substring("--filter-l7=".Length);
+                            if (value.IndexOf("discord", StringComparison.OrdinalIgnoreCase) >= 0) hasDiscord = true;
+                            if (value.IndexOf("dht", StringComparison.OrdinalIgnoreCase) >= 0) hasDht = true;
+                        }
+                        if (a.StartsWith("--payload=", StringComparison.OrdinalIgnoreCase) &&
+                            a.IndexOf("discord_ip_discovery", StringComparison.OrdinalIgnoreCase) >= 0)
+                            hasDiscord = true;
+                    }
+
+                    if (hasDiscord) discordProfiles++;
+                    if (hasDiscord && !hasDht) missingDht++;
+                    if (!hasDiscord && hasDht) extraDht++;
+                }
+
+                Check("каталог: Discord-профили найдены", discordProfiles > 0, discordProfiles + " шт.");
+                Check("каталог: у всех Discord-профилей есть dht", missingDht == 0,
+                    missingDht + " без dht из " + discordProfiles);
+                Check("каталог: dht не появился там, где нет Discord", extraDht == 0, extraDht + " лишних");
+
+                // Файл фейка должен существовать, иначе winws откажется
+                // стартовать на «нет такого файла», а виноватой будет стратегия.
+                // Проверяем ровно тот путь, которым идёт приложение:
+                // EnsureFakeDht дотягивает файл из assets\fakes, если движок
+                // его не поставил (engine\ в git нет, assets\fakes — есть).
+                //
+                // НО: если каталога движка нет вовсе (чистый клон, проверка
+                // «selftest без движка»), копировать некуда, и это НЕ провал.
+                // «Нет файла» и «нет движка» — разные вещи; второе не ошибка.
+                if (!Directory.Exists(Paths.EngineBinDir))
+                {
+                    Skip("dht-фейк разрешается в путь", "движок не установлен");
+                    Skip("dht-фейк лежит в engine\\bin", "движок не установлен");
+                    Skip("dht-фейк — настоящий bencode", "движок не установлен");
+                }
+                else
+                {
+                    string resolved = AutoZapret.Zapret.L7Filter.EnsureFakeDht();
+
+                    Check("dht-фейк разрешается в путь", !string.IsNullOrEmpty(resolved),
+                        string.IsNullOrEmpty(resolved)
+                            ? "нет " + AutoZapret.Zapret.L7Filter.FakeDhtFile +
+                              " ни в engine\\bin, ни в assets\\fakes"
+                            : resolved);
+
+                    if (!string.IsNullOrEmpty(resolved))
+                    {
+                        string dhtPath = System.IO.Path.Combine(Paths.EngineBinDir,
+                            AutoZapret.Zapret.L7Filter.FakeDhtFile);
+
+                        Check("dht-фейк лежит в engine\\bin",
+                            System.IO.File.Exists(dhtPath),
+                            System.IO.File.Exists(dhtPath) ? dhtPath : "НЕТ " + dhtPath);
+
+                        if (System.IO.File.Exists(dhtPath))
+                        {
+                            // Содержимое важнее имени: 64 нуля тоже «файл есть»,
+                            // но DPI не разберёт их как bencode.
+                            AutoZapret.Payloads.Payload p = AutoZapret.Payloads.PayloadValidator.Inspect(dhtPath);
+
+                            Check("dht-фейк — настоящий bencode",
+                                p.Valid && p.Kind == AutoZapret.Payloads.PayloadKind.Dht,
+                                p.Valid ? p.Kind.ToString() : p.InvalidReason);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Экспорт в .bat, импорт своих .bat и подбор фейка.
         ///
         /// Проверяем ровно то, что ломается молча:
@@ -1734,6 +2032,74 @@ namespace AutoZapret.App
                 }
                 catch { }
             }
+        }
+
+        /// <summary>
+        /// Обрезанный ответ не считается успехом.
+        ///
+        /// Проверяем на подготовленных числах, а не на живой сети: сегодня
+        /// провайдер может не обрезать, и тогда тест «прошёл» бы, ничего не
+        /// проверив. Именно здесь и жила ошибка: curl отдаёт http_code 200 и
+        /// код возврата 18 (partial file), а читался только http_code — и
+        /// перебор объявлял стратегию рабочей, хотя страница не догрузилась.
+        /// </summary>
+        private static void TestProbeTruncation()
+        {
+            // главный случай: заголовки пришли, тело оборвалось на 16 КБ
+            Check("обрезка: curl 18 при 200 — не успех",
+                !Diag.ConnectivityProbe.IsSuccess(18, 200, 16384), "exit 18, 200, 16384 байт");
+
+            Check("обрезка: curl 18 при 200 опознан как обрезка",
+                Diag.ConnectivityProbe.IsTruncated(18, 200, 16384), "exit 18, 200");
+
+            // обычный успех: тело дочитано до конца
+            Check("обрезка: curl 0 при 200 и 5000 байт — успех",
+                Diag.ConnectivityProbe.IsSuccess(0, 200, 5000), "exit 0, 200, 5000 байт");
+
+            // 204 No Content: ноль байт — это норма, а не обрезка
+            Check("обрезка: 204 с нулём байт — успех",
+                Diag.ConnectivityProbe.IsSuccess(0, 204, 0), "exit 0, 204, 0 байт");
+
+            // пустое тело при 200 — тоже не обрезка: решает код возврата, а не размер
+            Check("обрезка: 200 с нулём байт — успех",
+                Diag.ConnectivityProbe.IsSuccess(0, 200, 0), "exit 0, 200, 0 байт");
+
+            Check("обрезка: 200 с нулём байт не считается обрезкой",
+                !Diag.ConnectivityProbe.IsTruncated(0, 200, 0), "exit 0, 200, 0 байт");
+
+            // 404 на корне CDN — сервер ответил, это успех пробы (как и раньше)
+            Check("обрезка: 404 остаётся успехом пробы",
+                Diag.ConnectivityProbe.IsSuccess(0, 404, 120), "exit 0, 404");
+
+            // а вот 404 с оборванным телом — уже нет
+            Check("обрезка: 404 при curl 18 — не успех",
+                !Diag.ConnectivityProbe.IsSuccess(18, 404, 900), "exit 18, 404");
+
+            // причины другого рода не должны «позеленеть» от новой правки
+            Check("обрезка: таймаут остаётся провалом",
+                !Diag.ConnectivityProbe.IsSuccess(28, 0, 0), "exit 28");
+
+            Check("обрезка: 500 остаётся провалом",
+                !Diag.ConnectivityProbe.IsSuccess(0, 500, 10), "exit 0, 500");
+
+            // причина называет реальное число байт: без него «ответ обрезан»
+            // не отличить от «не открылось вовсе»
+            string text = Diag.ConnectivityProbe.TruncationText(16384);
+
+            Check("обрезка: в причине есть число байт",
+                text.IndexOf("16384", StringComparison.Ordinal) >= 0 &&
+                text.IndexOf("обрезан", StringComparison.Ordinal) >= 0,
+                text);
+
+            // Глубокий разбор обязан называть обрезку обрезкой, а не «открывается»:
+            // иначе экран «Глубокая проверка» повторяет ту же ложь.
+            Check("обрезка: глубокий разбор не считает её OK",
+                !Diag.BlockKindText.IsOk(Diag.BlockKind.Truncated) &&
+                Diag.BlockKindText.Short(Diag.BlockKind.Truncated) == "TRUNC",
+                Diag.BlockKindText.Short(Diag.BlockKind.Truncated));
+
+            Check("обрезка: для неё есть совет по стратегиям",
+                Diag.BlockKindText.Suggest(Diag.BlockKind.Truncated).Length > 0, "ok");
         }
 
         private static void TestCommandLine()
@@ -7600,11 +7966,24 @@ namespace AutoZapret.App
                     voice.Technique.Kind == AutoZapret.Zapret.Own.Technique.Fake,
                     voice.Technique == null ? "?" : voice.Technique.Describe());
 
-                Check("совместимость: у голоса есть fake-payload",
-                    !string.IsNullOrEmpty(voice.Technique.FakeFile),
-                    voice.Technique.FakeFile.Length > 0
-                        ? System.IO.Path.GetFileName(voice.Technique.FakeFile)
-                        : "нет (сгенерируем STUN)");
+                // Файл фейка лежит в engine\bin. На чистом клоне (и в проверке
+                // «selftest без движка») его нет, и `File.Exists` в WinwsCompat
+                // честно оставляет FakeFile пустым — это не поломка разбора, а
+                // отсутствие данных. Без этой развилки проверка объявляла
+                // провал там, где всё правильно (ровно та грабля из AGENTS.md:
+                // «нет файла» и «нет движка» — разные вещи).
+                if (!Directory.Exists(Paths.EngineDir))
+                {
+                    Skip("совместимость: у голоса есть fake-payload", "движок не установлен");
+                }
+                else
+                {
+                    Check("совместимость: у голоса есть fake-payload",
+                        voice.Technique != null && !string.IsNullOrEmpty(voice.Technique.FakeFile),
+                        voice.Technique != null && voice.Technique.FakeFile.Length > 0
+                            ? System.IO.Path.GetFileName(voice.Technique.FakeFile)
+                            : "нет (сгенерируем STUN)");
+                }
 
                 Check("совместимость: голос не выброшен",
                     !compat.Dropped.Exists(d => d.IndexOf("stun", StringComparison.OrdinalIgnoreCase) >= 0),
@@ -8101,6 +8480,113 @@ namespace AutoZapret.App
                 "# комментарий\nvirkgj.com\n\nvirkgj.com\nvmmzovy.com\n");
 
             Check("CfProxy: разбор списка без дублей", parsed.Count == 2, parsed.Count + " шт.");
+        }
+
+        /// <summary>
+        /// Запасной порт 80 для публичного пула CfProxy и своего релея.
+        ///
+        /// Правила проверяем без сети: сеть в selftest бывает любой, а порядок
+        /// «443 → 80 → стоп» обязан работать всегда. Основание — живой замер
+        /// 30.11.2026: один и тот же домен на 443 даёт таймаут 8015 мс, на 80 —
+        /// 101 Switching Protocols за 103 мс. Несколько часов раньше 443
+        /// отвечал, то есть режут его волнами — отсюда перебор, а не «переезд».
+        /// </summary>
+        private static void TestPlainPortFallback()
+        {
+            AutoZapret.Proxy.PortPlan.Reset();
+
+            Check("порты: по умолчанию 443",
+                AutoZapret.Proxy.PortPlan.NextPort(false) == 443,
+                AutoZapret.Proxy.PortPlan.NextPort(false).ToString());
+
+            Check("порты: после отказа 443 берём 80",
+                AutoZapret.Proxy.PortPlan.NextPort(true) == 80,
+                AutoZapret.Proxy.PortPlan.NextPort(true).ToString());
+
+            int[] order = AutoZapret.Proxy.PortPlan.Attempts(0);
+
+            Check("порты: без памяти 443 первым, 80 вторым",
+                order.Length == 2 && order[0] == 443 && order[1] == 80,
+                string.Join(",", order));
+
+            // Главное свойство: перебор КОНЕЧЕН. После 443 идёт 80, после 80 —
+            // конец (0). Без этого «оба порта отказали» превращалось бы в
+            // бесконечный цикл на каждое соединение.
+            int afterTls = AutoZapret.Proxy.PortPlan.After(443);
+            int afterPlain = AutoZapret.Proxy.PortPlan.After(afterTls);
+
+            Check("порты: перебор заканчивается, а не ходит по кругу",
+                afterTls == 80 && afterPlain == 0,
+                "443 -> " + afterTls + " -> " + afterPlain);
+
+            Check("порты: на 80 TLS не поднимаем",
+                !AutoZapret.Proxy.PortPlan.UsesTls(80) &&
+                AutoZapret.Proxy.PortPlan.UsesTls(443),
+                AutoZapret.Proxy.PortPlan.Describe(80) + " / " + AutoZapret.Proxy.PortPlan.Describe(443));
+
+            // ---- память о рабочем порте
+            AutoZapret.Proxy.PortPlan.Remember(80);
+
+            Check("порты: рабочий 80 запоминается",
+                AutoZapret.Proxy.PortPlan.Remembered() == 80,
+                AutoZapret.Proxy.PortPlan.Remembered().ToString());
+
+            int[] remembered = AutoZapret.Proxy.PortPlan.Attempts(
+                AutoZapret.Proxy.PortPlan.Remembered());
+
+            Check("порты: запомненный 80 идёт первым, 443 остаётся вторым",
+                remembered.Length == 2 && remembered[0] == 80 && remembered[1] == 443,
+                string.Join(",", remembered));
+
+            AutoZapret.Proxy.PortPlan.Reset();
+
+            Check("порты: сброс возвращает 443 первым",
+                AutoZapret.Proxy.PortPlan.Remembered() == 0 &&
+                AutoZapret.Proxy.PortPlan.Attempts(
+                    AutoZapret.Proxy.PortPlan.Remembered())[0] == 443,
+                "443");
+
+            // ---- адрес релея на запасном порту
+            Uri uri;
+            string error;
+
+            bool ok = AutoZapret.Proxy.WsTunnel.BuildUri(
+                "cdn.example.workers.dev", "kws2.web.telegram.org", 443, out uri, out error, 80);
+
+            Check("релей: запасной порт 80 даёт ws, а не wss",
+                ok && uri != null && uri.Scheme == "ws" && uri.Host == "cdn.example.workers.dev",
+                uri == null ? error : uri.ToString());
+
+            Check("релей: порт Telegram остаётся 443 в query",
+                uri != null && uri.Query.IndexOf("port=443", StringComparison.Ordinal) >= 0,
+                uri == null ? "" : uri.Query);
+
+            Check("релей: ws:// резолвится в 80, а не в 443",
+                uri != null && AutoZapret.Proxy.WsTunnel.ResolvePort(uri) == 80,
+                uri == null ? "" : AutoZapret.Proxy.WsTunnel.ResolvePort(uri).ToString());
+
+            // В сохранённом адресе мог остаться свой порт (`:8443`). Явный
+            // порт попытки обязан его перекрыть, иначе «пробуем 443» уходит
+            // совсем не туда, а в журнале будет «443».
+            ok = AutoZapret.Proxy.WsTunnel.BuildUri(
+                "wss://cdn.example.workers.dev:8443/tunnel?key=abc", "kws2.web.telegram.org", 443,
+                out uri, out error, 443);
+
+            Check("релей: явный порт перекрывает старый в адресе",
+                ok && uri != null && uri.Port == 443 && uri.Scheme == "wss" &&
+                uri.Query.IndexOf("key=abc", StringComparison.Ordinal) >= 0,
+                uri == null ? error : uri.ToString());
+
+            // А без выбора порта свой `ws://` (локальный сервер, отладка)
+            // остаётся `ws://` — превращать его в TLS нельзя.
+            ok = AutoZapret.Proxy.WsTunnel.BuildUri(
+                "ws://localhost:8080", "kws2.web.telegram.org", 443, out uri, out error);
+
+            Check("релей: свой ws:// не превращается в wss",
+                ok && uri != null && uri.Scheme == "ws" && uri.Port == 8080,
+                uri == null ? error : uri.ToString());
+
+            AutoZapret.Proxy.PortPlan.Reset();
         }
 
         private static void TestDnsSafety()

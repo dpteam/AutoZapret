@@ -30,6 +30,17 @@ namespace AutoZapret.Diag
             public string Network = "";
             public List<string> Blocked = new List<string>();
             public List<string> Working = new List<string>();
+
+            /// <summary>
+            /// Цели, где сервер ответил, но тело оборвалось.
+            ///
+            /// Они попадают и в Blocked (работать с ними нельзя), но отдельным
+            /// списком, потому что причина другая: это не «нет ответа» и не
+            /// «DNS», а обрезка на 16–20 КБ. В диагностическом архиве видно
+            /// именно это, иначе человек ищет не ту проблему.
+            /// </summary>
+            public List<string> Truncated = new List<string>();
+
             public int OkCount;
             public int Total;
 
@@ -63,6 +74,10 @@ namespace AutoZapret.Diag
                 List<object> working = new List<object>();
                 foreach (string s in Working) working.Add(s);
                 root["working"] = working;
+
+                List<object> truncated = new List<object>();
+                foreach (string s in Truncated) truncated.Add(s);
+                root["truncated"] = truncated;
 
                 List<object> targets = new List<object>();
 
@@ -108,6 +123,14 @@ namespace AutoZapret.Diag
                     {
                         string str = o as string;
                         if (str != null) s.Working.Add(str);
+                    }
+
+                List<object> truncated = Json.GetArray(root, "truncated");
+                if (truncated != null)
+                    foreach (object o in truncated)
+                    {
+                        string str = o as string;
+                        if (str != null) s.Truncated.Add(str);
                     }
 
                 List<object> targets = Json.GetArray(root, "targets");
@@ -254,6 +277,11 @@ namespace AutoZapret.Diag
             {
                 if (r.Ok) snapshot.Working.Add(r.Name);
                 else snapshot.Blocked.Add(r.Name);
+
+                // Обрезка — не «заблокировано» в буквальном смысле, и это надо
+                // назвать: иначе в отчёте причина выглядит как «нет ответа»,
+                // и человек ищет блокировку там, где её нет.
+                if (r.Truncated) snapshot.Truncated.Add(r.Name);
 
                 if (verbose)
                     Console.WriteLine("  " + (r.Ok ? "[ok]  " : "[БЛОК]") + " " + r.Name.PadRight(14) + r.ToLine());

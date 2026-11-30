@@ -530,6 +530,10 @@ namespace AutoZapret.Proxy
                 Cooldowns.Clear();
                 Verified.Clear();
             }
+
+            // Память о рабочем порте — свойство ПРОШЛОЙ сети: там резали 443,
+            // здесь он может работать, и начинать с 80 без причины незачем.
+            PortPlan.Reset();
         }
 
         /// <summary>
@@ -555,10 +559,25 @@ namespace AutoZapret.Proxy
 
             int alive = 0;
 
+            // 443 отказал хотя бы раз в этом проходе — дальше начинаем с 80.
+            // Иначе проверка 20 доменов стоила бы 20 × 4 с на заведомо
+            // бесполезные попытки по заблокированному порту.
+            bool httpsFailed = false;
+
             foreach (string domain in snapshot)
             {
-                if (ProbeWs(HostFor(dc, domain), timeoutMs)) { MarkGood(domain); alive++; }
-                else MarkBad(domain);
+                int port;
+
+                if (ProbeWs(HostFor(dc, domain), timeoutMs, out port, httpsFailed))
+                {
+                    MarkGood(domain);
+                    alive++;
+                }
+                else
+                {
+                    MarkBad(domain);
+                    httpsFailed = true;
+                }
             }
 
             Log.Info("PROXY", "CfProxy: проверено " + snapshot.Count + ", рабочих " + alive);
@@ -569,16 +588,49 @@ namespace AutoZapret.Proxy
         }
 
         /// <summary>
-        /// Проверка: TLS + WS-апгрейд на /apiws. true — домен действительно
-        /// прослойка и пускает.
+        /// Проверка: WS-апгрейд на /apiws. true — домен действительно прослойка
+        /// и пускает.
         ///
-        /// Сертификат проверяем как у релея (валидная цепочка, имя любое):
-        /// это сертификат Cloudflare для домена прослойки, а не Telegram.
+        /// Портов два, и это не «на всякий случай». Замер 30.11.2026: на 443
+        /// тот же домен отдаёт таймаут (8016 мс), а на 80 — 101 Switching
+        /// Protocols за 97 мс. Проверка только по 443 объявляла рабочий домен
+        /// мёртвым, и человек видел «пул недоступен» при живом резерве.
+        ///
+        /// На 443 сертификат проверяем как у релея (валидная цепочка, имя
+        /// любое): это сертификат Cloudflare для домена прослойки, а не
+        /// Telegram. На 80 TLS нет вовсе, проверять нечего.
         /// </summary>
         public static bool ProbeWs(string host, int timeoutMs)
         {
+            int port;
+            return ProbeWs(host, timeoutMs, out port, false);
+        }
+
+        /// <summary>
+        /// То же, но сообщает порт, который ответил (0 — не ответил никто).
+        /// `httpsFailed` — в этом проходе 443 уже отказал, начинаем с 80.
+        /// </summary>
+        public static bool ProbeWs(string host, int timeoutMs, out int port, bool httpsFailed)
+        {
+            port = 0;
+
             if (string.IsNullOrEmpty(host)) return false;
 
+            foreach (int candidate in PortPlan.Attempts(
+                         httpsFailed ? PortPlan.Plain : PortPlan.Remembered()))
+            {
+                if (!ProbeWsPort(host, candidate, timeoutMs)) continue;
+
+                PortPlan.Remember(candidate);
+                port = candidate;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool ProbeWsPort(string host, int port, int timeoutMs)
+        {
             TcpClient client = null;
 
             try
@@ -586,25 +638,28 @@ namespace AutoZapret.Proxy
                 client = new TcpClient();
                 client.NoDelay = true;
 
-                IAsyncResult ar = client.BeginConnect(host, 443, null, null);
+                IAsyncResult ar = client.BeginConnect(host, port, null, null);
 
                 if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return false;
 
                 client.EndConnect(ar);
 
-                System.Net.Security.SslStream ssl =
-                    new System.Net.Security.SslStream(client.GetStream(), false, GatewayCheck.ValidateRelay);
+                Stream stream = client.GetStream();
 
-                ssl.AuthenticateAsClient(host);
+                // На 80 TLS не поднимаем: там его нет.
+                if (PortPlan.UsesTls(port))
+                {
+                    System.Net.Security.SslStream ssl =
+                        new System.Net.Security.SslStream(stream, false, GatewayCheck.ValidateRelay);
+
+                    ssl.AuthenticateAsClient(host);
+                    stream = ssl;
+                }
 
                 string error;
-                WsClient ws = WsClient.Connect(ssl, host, DcTable.WsPath, timeoutMs, out error);
+                WsClient ws = WsClient.Connect(stream, host, DcTable.WsPath, timeoutMs, out error);
 
-                if (ws == null)
-                {
-                    try { ssl.Dispose(); } catch { }
-                    return false;
-                }
+                if (ws == null) return false;
 
                 ws.Close();
                 return true;

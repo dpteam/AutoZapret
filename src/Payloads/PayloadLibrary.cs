@@ -12,7 +12,8 @@ namespace AutoZapret.Payloads
         Unknown,
         TlsClientHello,
         QuicInitial,
-        Stun
+        Stun,
+        Dht
     }
 
     public sealed class Payload
@@ -44,6 +45,7 @@ namespace AutoZapret.Payloads
                 case PayloadKind.TlsClientHello: return "TLS";
                 case PayloadKind.QuicInitial: return "QUIC";
                 case PayloadKind.Stun: return "STUN";
+                case PayloadKind.Dht: return "DHT";
                 default: return "?";
             }
         }
@@ -61,6 +63,8 @@ namespace AutoZapret.Payloads
     ///   TLS ClientHello: 16 03 xx LL LL | 01 LL LL ...
     ///   QUIC Initial:    C0..CF 00000001 ... (long header, version 1, Initial)
     ///   STUN:            LL LL (кратно 4) 21 12 A4 42 ...
+    ///   DHT:             bencode, начинается с `d1`, кончается `e` (так же,
+    ///                    как IsDhtD1 в zapret)
     /// </summary>
     public static class PayloadValidator
     {
@@ -129,6 +133,18 @@ namespace AutoZapret.Payloads
                 }
 
                 return PayloadKind.QuicInitial;
+            }
+
+            // DHT (bencode). Первый UDP-пакет голосового Discord — именно такой:
+            // `d1:ad2:i...e` (IP discovery). В zapret его распознаёт IsDhtD1 —
+            // ровно те же три условия, и по ним же он получает метку DHT, а не
+            // discord. Без этого вида файл dht_find_node.bin считался бы
+            // «неизвестным форматом», и проверка «все фейки валидны» краснела
+            // бы на настоящем фейке из апстрима.
+            if (data.Length >= 7 &&
+                data[0] == (byte)'d' && data[1] == (byte)'1' && data[data.Length - 1] == (byte)'e')
+            {
+                return PayloadKind.Dht;
             }
 
             // STUN

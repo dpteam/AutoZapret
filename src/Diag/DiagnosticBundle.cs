@@ -718,6 +718,13 @@ namespace AutoZapret.Diag
                 sb.AppendLine();
                 sb.AppendLine("доступно: " + string.Join(", ", snapshot.Working.ToArray()));
                 sb.AppendLine("заблокировано: " + string.Join(", ", snapshot.Blocked.ToArray()));
+
+                // Обрезка на 16–20 КБ лечится не той же стратегией, что отказ
+                // соединения, поэтому её надо видеть отдельно, а не искать
+                // причину в списке «заблокировано».
+                if (snapshot.Truncated.Count > 0)
+                    sb.AppendLine("ответ обрезан (страница не догрузилась): " +
+                                  string.Join(", ", snapshot.Truncated.ToArray()));
             }
             catch (Exception ex)
             {

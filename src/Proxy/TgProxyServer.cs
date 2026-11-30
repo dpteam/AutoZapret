@@ -101,6 +101,15 @@ namespace AutoZapret.Proxy
         private static bool _loggedExtendedSecret;
 
         /// <summary>
+        /// Домены пула CfProxy, про путь к которым уже написали в журнал.
+        /// Писать на каждое соединение нельзя: при живом Telegram это строка
+        /// на каждую сессию, и нужная («через порт 80 (без TLS)») тонет в шуме.
+        /// </summary>
+        private static readonly object _cfRouteLogGate = new object();
+        private static readonly HashSet<string> _cfRouteLogged =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
         /// Локальный SOCKS5 обхода («127.0.0.1:1080»). Пусто — ходим напрямую.
         ///
         /// Нужно на Android: там обход это локальный SOCKS5, а не перехват
@@ -529,6 +538,11 @@ namespace AutoZapret.Proxy
                 string relayDomain = relayDomains[0];
                 DateTime relayStarted = DateTime.UtcNow;
 
+                // 443 уже отказал у одного релея — у следующего начинаем с 80.
+                // Тот же принцип, что в пуле CfProxy: сеть режет порт, а не
+                // конкретный домен, и платить таймаут за каждый адрес незачем.
+                bool relayHttpsFailed = false;
+
                 // Релеев может быть несколько (через запятую): один воркер
                 // удалили или заблокировали — идём к следующему. Порядок — как
                 // ввёл человек: он знает, какой у него основной.
@@ -536,34 +550,57 @@ namespace AutoZapret.Proxy
                 {
                     if ((DateTime.UtcNow - relayStarted).TotalSeconds > RoutesBudgetSec) break;
 
-                    TcpClient relayTcp = null;
-                    string relayError;
+                    string relayError = "";
 
-                    SslStream telegram = WsTunnel.Connect(relayItem, relayDomain, 443,
-                        ConnectTimeoutMs * 2, out relayTcp, out relayError, _upstreamSocks);
+                    // Портов два, и оба настоящие. 443 — нормальный путь (TLS до
+                    // релея), 80 — запасной: замер 30.11.2026 показал, что до
+                    // Cloudflare по 443 не проходит TCP вовсе (таймаут 8 с),
+                    // а по 80 тот же адрес отвечает 101 за 100 мс. Порядок
+                    // начинает с запомненного рабочего, по умолчанию с 443.
+                    int[] relayPorts = PortPlan.Attempts(
+                        relayHttpsFailed ? PortPlan.Plain : PortPlan.Remembered());
 
-                    if (telegram != null)
+                    foreach (int relayPort in relayPorts)
                     {
-                        string wsError;
-                        WsClient relayWs = WsClient.Connect(telegram, relayDomain, path, ConnectTimeoutMs, out wsError);
+                        if ((DateTime.UtcNow - relayStarted).TotalSeconds > RoutesBudgetSec) break;
 
-                        if (relayWs != null)
+                        TcpClient relayTcp = null;
+                        string portError;
+
+                        SslStream telegram = WsTunnel.Connect(relayItem, relayDomain, 443,
+                            ConnectTimeoutMs * 2, out relayTcp, out portError, _upstreamSocks, relayPort);
+
+                        if (telegram != null)
                         {
-                            tcp = relayTcp;
-                            tls = null;      // закрывается вместе с туннелем
+                            string wsError;
+                            WsClient relayWs = WsClient.Connect(telegram, relayDomain, path, ConnectTimeoutMs, out wsError);
 
-                            UpstreamRoutes.Remember(dc, isMedia, relayDomain);
+                            if (relayWs != null)
+                            {
+                                tcp = relayTcp;
+                                tls = null;      // закрывается вместе с туннелем
 
-                            Log.Debug("PROXY", "через релей " + WsTunnel.Describe(relayItem) +
-                                               " -> " + relayDomain + path);
-                            return relayWs;
+                                PortPlan.Remember(relayPort);
+                                UpstreamRoutes.Remember(dc, isMedia, relayDomain);
+
+                                Log.Debug("PROXY", "через релей " + WsTunnel.Describe(relayItem) +
+                                                   " (порт " + PortPlan.Describe(relayPort) + ") -> " +
+                                                   relayDomain + path);
+                                return relayWs;
+                            }
+
+                            try { telegram.Dispose(); } catch { }
+                            portError = "апгрейд " + path + " не удался: " + wsError;
                         }
 
-                        try { telegram.Dispose(); } catch { }
-                        relayError = "апгрейд " + path + " не удался: " + wsError;
-                    }
+                        if (relayTcp != null) { try { relayTcp.Close(); } catch { } }
 
-                    if (relayTcp != null) { try { relayTcp.Close(); } catch { } }
+                        if (relayPort == PortPlan.Tls) relayHttpsFailed = true;
+
+                        relayError = relayError.Length == 0
+                            ? portError
+                            : relayError + "; порт " + relayPort + ": " + portError;
+                    }
 
                     // Не MarkDown: «релей не ответил» — это не «Telegram недоступен».
                     // Прямой путь может работать, и запрещать его из-за релея нельзя.
@@ -688,11 +725,35 @@ namespace AutoZapret.Proxy
                     // перехватчик давали «успешный» TLS, а потом
                     // «неизвестный proto tag». Человек искал причину в
                     // стратегии, хотя соединение ушло не в Telegram.
+                    //
+                    // Рукопожатие ограничено по времени: у SslStream своих
+                    // таймаутов нет, и без этого «TCP прошёл, а TLS режут»
+                    // стоило 18 963 мс на домен (замер 30.11.2026 на
+                    // заблокированном 443) — весь бюджет перебора уходил на
+                    // одну попытку.
                     ssl = new SslStream(candidate.GetStream(), false, GatewayCheck.ValidateTelegram);
+
+                    System.Net.Sockets.NetworkStream rawTelegram = (System.Net.Sockets.NetworkStream)candidate.GetStream();
+                    rawTelegram.ReadTimeout = ConnectTimeoutMs;
+                    rawTelegram.WriteTimeout = ConnectTimeoutMs;
 
                     try
                     {
-                        ssl.AuthenticateAsClient(domain);
+                        try
+                        {
+                            ssl.AuthenticateAsClient(domain);
+                        }
+                        finally
+                        {
+                            // см. комментарий в TryCfProxyPort: закрытый сокет
+                            // не должен подменять причину отказа
+                            try
+                            {
+                                rawTelegram.ReadTimeout = System.Threading.Timeout.Infinite;
+                                rawTelegram.WriteTimeout = System.Threading.Timeout.Infinite;
+                            }
+                            catch { }
+                        }
                     }
                     catch (Exception tlsEx)
                     {
@@ -804,7 +865,7 @@ namespace AutoZapret.Proxy
         }
 
         /// <summary>
-        /// Попробовать публичный пул CfProxy: TLS + WS-апгрейд к
+        /// Попробовать публичный пул CfProxy: WS-апгрейд к
         /// `kws{dc}.«домен-прослойки»`.
         ///
         /// Отличия от своего релея, и оба важны:
@@ -813,6 +874,11 @@ namespace AutoZapret.Proxy
         ///   * сертификат принадлежит домену прослойки, а не Telegram,
         ///     поэтому проверяется цепочка, а не имя. Требовать здесь
         ///     `telegram.org` — значит отвергнуть рабочий путь.
+        ///
+        /// Портов два: 443 (TLS) и 80 (без TLS). Замер 30.11.2026 на одном и
+        /// том же адресе: `:443` — таймаут 8015 мс, `:80` — 101 Switching
+        /// Protocols за 103 мс. Поэтому отказ на 443 сам по себе НЕ повод
+        /// помечать домен плохим: он плохой, только если отказали оба порта.
         /// </summary>
         private WsClient TryCfProxy(int dc, bool isMedia, string path, out string error)
         {
@@ -834,66 +900,182 @@ namespace AutoZapret.Proxy
             DateTime started = DateTime.UtcNow;
             string last = "";
 
+            // 443 уже отказал в ЭТОМ проходе — значит сеть режет именно его,
+            // и следующий домен начинаем с 80. Замер 30.11.2026: 443 отдаёт
+            // таймаут на каждом домене, то есть без этого флага проход из трёх
+            // доменов стоит 3 × 4 с на заведомо бесполезные попытки (первый
+            // живой проход занял 19 с вместо 4).
+            bool httpsFailedThisPass = false;
+
             foreach (string host in hosts)
             {
                 if ((DateTime.UtcNow - started).TotalSeconds > RoutesBudgetSec) break;
-
-                TcpClient client = null;
-                System.Net.Security.SslStream ssl = null;
 
                 // Домен прослойки — часть хоста после первой точки.
                 int dot = host.IndexOf('.');
                 string baseDomain = dot > 0 ? host.Substring(dot + 1) : host;
 
-                try
+                string hostError = "";
+
+                int[] ports = PortPlan.Attempts(
+                    httpsFailedThisPass ? PortPlan.Plain : PortPlan.Remembered());
+
+                foreach (int port in ports)
                 {
-                    string connectError;
+                    if ((DateTime.UtcNow - started).TotalSeconds > RoutesBudgetSec) break;
 
-                    client = OpenTcp(host, 443, CfProxyPool.ProbeTimeoutMs, out connectError);
+                    DateTime attemptStarted = DateTime.UtcNow;
+                    WsClient ws = TryCfProxyPort(host, port, path, out hostError);
+                    int attemptMs = (int)(DateTime.UtcNow - attemptStarted).TotalMilliseconds;
 
-                    if (client == null)
+                    if (ws != null)
                     {
-                        last = host + ": " + connectError;
-                        CfProxyPool.MarkBad(baseDomain);
-                        continue;
+                        CfProxyPool.MarkGood(baseDomain);
+                        PortPlan.Remember(port);
+
+                        LogCfRoute(host, port);
+
+                        return ws;
                     }
 
-                    ssl = new System.Net.Security.SslStream(
-                        client.GetStream(), false, GatewayCheck.ValidateRelay);
+                    // Debug, а не Warn: при заблокированном 443 отказов будет
+                    // по одному на домен, и в журнале они нужны ровно тогда,
+                    // когда разбираются «почему пул не сработал и сколько это
+                    // стоило секунд».
+                    Log.Debug("PROXY", "CfProxy " + host + ":" + port + " не вышел за " + attemptMs +
+                                       " мс: " + hostError);
 
-                    ssl.AuthenticateAsClient(host);
-
-                    string wsError;
-                    WsClient ws = WsClient.Connect(ssl, host, path, ConnectTimeoutMs, out wsError);
-
-                    if (ws == null)
-                    {
-                        last = host + ": " + wsError;
-                        CfProxyPool.MarkBad(baseDomain);
-                        try { ssl.Dispose(); } catch { }
-                        client.Close();
-                        continue;
-                    }
-
-                    CfProxyPool.MarkGood(baseDomain);
-
-                    Log.Info("PROXY", "через публичный пул CfProxy: " + host + path);
-                    return ws;
+                    if (port == PortPlan.Tls) httpsFailedThisPass = true;
                 }
-                catch (Exception ex)
-                {
-                    last = host + ": " + ex.GetType().Name;
-                    CfProxyPool.MarkBad(baseDomain);
 
-                    if (ssl != null) { try { ssl.Dispose(); } catch { } }
-                    if (client != null) { try { client.Close(); } catch { } }
-                }
+                last = hostError;
+
+                // Оба порта отказали — только теперь карантин. Иначе один
+                // недоступный 443 выбрасывал бы рабочий домен на 30 секунд,
+                // и «пул не работает» было бы нашей же пометкой.
+                CfProxyPool.MarkBad(baseDomain);
             }
 
             error = "публичный пул CfProxy не сработал (" +
                     (last.Length > 0 ? last : "все домены в карантине") + ")";
 
             return null;
+        }
+
+        /// <summary>
+        /// Одна попытка к домену пула на одном порту: TCP → (TLS) → WS-апгрейд.
+        /// null — не вышло, причина в `error`.
+        ///
+        /// Вынесено отдельным методом, чтобы вызывающий видел РЕЗУЛЬТАТ порта,
+        /// а не разбирал `continue` внутри вложенного цикла: по нему решается,
+        /// начинать ли следующий домен сразу с 80.
+        /// </summary>
+        private WsClient TryCfProxyPort(string host, int port, string path, out string error)
+        {
+            error = "";
+
+            TcpClient client = null;
+            SslStream ssl = null;
+
+            try
+            {
+                string connectError;
+
+                client = OpenTcp(host, port, CfProxyPool.ProbeTimeoutMs, out connectError);
+
+                if (client == null)
+                {
+                    error = host + ":" + port + ": " + connectError;
+                    return null;
+                }
+
+                NetworkStream raw = client.GetStream();
+                Stream stream = raw;
+
+                // На 80 TLS не поднимаем ВООБЩЕ: там его нет, и попытка
+                // рукопожатия превратила бы рабочий путь в «апгрейд не
+                // удался». Содержимое всё равно зашифровано MTProto, а
+                // владелец воркера и так видит DC и объём — на 443 он
+                // видел то же самое.
+                if (PortPlan.UsesTls(port))
+                {
+                    ssl = new SslStream(stream, false, GatewayCheck.ValidateRelay);
+
+                    // Рукопожатие ограничено ПО ВРЕМЕНИ, и это не мелочь.
+                    //
+                    // У SslStream своих таймаутов нет: он берёт их у сокета, а
+                    // у NetworkStream по умолчанию их нет вовсе. TCP-таймаут в
+                    // OpenTcp ограничивает только connect. Замер 30.11.2026 на
+                    // заблокированном 443: попытка висела 18 963 мс и падала
+                    // IOException, то есть четыре секунды таймаута не
+                    // ограничивали ничего, и три домена стоили бы почти минуту.
+                    //
+                    // Ставим на время рукопожатия и сразу снимаем: дальше
+                    // таймауты задаёт WsClient (ему нужны свои, до 120 с на
+                    // ожидание данных от Telegram).
+                    raw.ReadTimeout = CfProxyPool.ProbeTimeoutMs;
+                    raw.WriteTimeout = CfProxyPool.ProbeTimeoutMs;
+
+                    try
+                    {
+                        ssl.AuthenticateAsClient(host);
+                    }
+                    finally
+                    {
+                        // Снятие таймаутов — в try: если сокет уже закрыт
+                        // (сервер оборвал на рукопожатии), присваивание бросит
+                        // ObjectDisposedException и подменит настоящую причину
+                        // отказа невнятной.
+                        try
+                        {
+                            raw.ReadTimeout = System.Threading.Timeout.Infinite;
+                            raw.WriteTimeout = System.Threading.Timeout.Infinite;
+                        }
+                        catch { }
+                    }
+
+                    stream = ssl;
+                }
+
+                string wsError;
+                WsClient ws = WsClient.Connect(stream, host, path, ConnectTimeoutMs, out wsError);
+
+                if (ws == null)
+                {
+                    error = host + ":" + port + ": " + wsError;
+
+                    if (ssl != null) { try { ssl.Dispose(); } catch { } }
+                    try { client.Close(); } catch { }
+                    return null;
+                }
+
+                return ws;
+            }
+            catch (Exception ex)
+            {
+                error = host + ":" + port + ": " + ex.GetType().Name;
+
+                if (ssl != null) { try { ssl.Dispose(); } catch { } }
+                if (client != null) { try { client.Close(); } catch { } }
+
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Один раз на домен: каким путём пошли. Писать это на КАЖДОЕ
+        /// соединение нельзя — при живом Telegram строк было бы по одной на
+        /// сессию, и нужная терялась бы в шуме.
+        /// </summary>
+        private static void LogCfRoute(string host, int port)
+        {
+            lock (_cfRouteLogGate)
+            {
+                if (!_cfRouteLogged.Add(host)) return;
+            }
+
+            Log.Info("PROXY", "пул CfProxy: " + host + " через порт " + port +
+                              (port == PortPlan.Plain ? " (без TLS)" : ""));
         }
 
         /// <summary>

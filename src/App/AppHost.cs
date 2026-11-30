@@ -4650,19 +4650,28 @@ namespace AutoZapret.App
                 bool working = snapshot.Working.Contains(target.Name);
                 if (!blocked && !working) continue;
 
+                // Обрезка — отдельная причина: сервер ответил, страница не
+                // догрузилась. Без этой строки человек видит «не работает» и
+                // меняет стратегию, хотя проблема в объёме ответа.
+                bool truncated = snapshot.Truncated.Contains(target.Name);
+
                 items.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "name", target.Name },
                     { "url", target.Url },
                     { "ok", working },
                     { "engine", target.Engine },
-                    { "detail", target.Engine == "proxy" && blocked ? "нужен прокси" : "" }
+                    { "detail", truncated
+                        ? "ответ обрезан"
+                        : (target.Engine == "proxy" && blocked ? "нужен прокси" : "") }
                 });
             }
 
             List<string> proxyOnly = snapshot.ProxyOnly();
             string summary = "работает " + snapshot.Working.Count + " из " + snapshot.Total +
                              ", заблокировано " + snapshot.Blocked.Count + " · сеть " + snapshot.Network;
+            if (snapshot.Truncated.Count > 0)
+                summary += " · ответ обрезан: " + string.Join(", ", snapshot.Truncated.ToArray());
             if (proxyOnly.Count > 0)
                 summary += " · zapret'ом не лечится: " + string.Join(", ", proxyOnly.ToArray());
 
