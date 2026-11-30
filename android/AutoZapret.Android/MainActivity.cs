@@ -25,7 +25,7 @@ namespace AutoZapret.Android
     /// </summary>
     [Activity(Label = "AutoZapret", MainLauncher = true,
               Theme = "@android:style/Theme.Material.NoActionBar")]
-    public sealed class MainActivity : Activity
+    public sealed partial class MainActivity : Activity
     {
         private WebView _web;
         private Socks5Proxy _proxy;
@@ -42,6 +42,18 @@ namespace AutoZapret.Android
         private volatile bool _busy;
         private volatile bool _checking;
         private volatile bool _tuning;
+
+        /// <summary>
+        /// Эта копия активности — владелец статических обработчиков.
+        ///
+        /// Нужно потому, что при смене конфигурации Android создаёт НОВУЮ
+        /// активность, а старую уничтожает ПОСЛЕ того, как новая уже
+        /// зарегистрировала свои обработчики. Если `OnDestroy` старой копии
+        /// слепо обнулит `LogSink`/`StateChanged`/`Forward`, новая останется
+        /// без журнала и без состояния — снаружи это «панель логов замолчала».
+        /// Поэтому обнуляет только владелец.
+        /// </summary>
+        private bool _ownsStatics;
 
         private const int VpnRequestCode = 1001;
         private const int NotificationRequestCode = 1002;
@@ -72,11 +84,22 @@ namespace AutoZapret.Android
 
             // Раз в секунду — свежие счётчики. UI-поток не трогаем: Deliver
             // сам переходит в него через RunOnUiThread.
-            _timer = new System.Threading.Timer(delegate { PushState(); }, null, 1000, 1000);
+            //
+            // Таймер СОЗДАЁТСЯ здесь, но не запускается: его включает
+            // `OnResume` и гасит `OnPause`. Раньше он тикал до `OnDestroy`,
+            // то есть и в фоне — замерено на телефоне: 2–3 % одного ядра в
+            // простое, при том что экрана человек не видит, и постоянная
+            // работа WebView-рендерера. Счётчики в фоне никому не нужны.
+            _timer = new System.Threading.Timer(delegate { PushState(); }, null,
+                                                Timeout.Infinite, Timeout.Infinite);
 
             // Лог сервиса (VPN) показываем в том же окне, что и лог SOCKS5:
             // иначе «VPN включён» есть только в logcat, а человек видит пусто.
             ZapretVpnService.LogSink = PushLog;
+
+            // С этого момента именно эта копия владеет статическими
+            // обработчиками — и только она имеет право их обнулить в OnDestroy.
+            _ownsStatics = true;
 
             // Сервис сам говорит, когда состояние изменилось. Без этого экран
             // показывал состояние ДО остановки: человек жмёт «выключить», а
@@ -117,6 +140,18 @@ namespace AutoZapret.Android
                     else if (action == CommandReceiver.ActionTune) RunTune();
 
                     PushLog("headless: " + action);
+                });
+            };
+
+            // Приёмник для adb-вызова любого действия моста. Нужен, чтобы
+            // диагностику можно было прогнать одной командой и прочитать
+            // результат в logcat, а не «нажать кнопку и посмотреть глазами».
+            CommandReceiver.InvokeBridge = delegate (string json)
+            {
+                RunOnUiThread(delegate
+                {
+                    try { OnMessage(json); }
+                    catch (Exception ex) { PushLog("INVOKE: " + ex.GetType().Name + ": " + ex.Message); }
                 });
             };
         }
@@ -584,11 +619,23 @@ namespace AutoZapret.Android
         protected override void OnResume()
         {
             base.OnResume();
+
+            // Экран виден — счётчики нужны. Сразу один тик, чтобы после
+            // возврата из фона не ждать секунду на устаревших цифрах.
+            try { if (_timer != null) _timer.Change(0, 1000); } catch { }
         }
 
         protected override void OnPause()
         {
             base.OnPause();
+
+            // Экран ушёл — тикать незачем. Раньше здесь было пусто, и таймер
+            // молотил до `OnDestroy`: замерено 2–3 % ядра в простое и живой
+            // WebView-рендерер, которого человек не видит.
+            //
+            // Состояние всё равно не теряется: сервис зовёт `StateChanged`,
+            // а `OnResume` при возврате сразу запрашивает свежие цифры.
+            try { if (_timer != null) _timer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
         }
 
         protected override void OnActivityResult(int requestCode, Result resultCode, Intent data)
@@ -828,10 +875,35 @@ namespace AutoZapret.Android
                     case "bundle.log":
                         {
                             // Голова списка техник для headless-режима.
-                            StringBuilder sb = new StringBuilder();
-                            sb.AppendLine("--- сводка для отчёта ---");
-                            sb.Append(AppInfo.Describe());
-                            PushLog(sb.ToString());
+                            //
+                            // В ФОНОВОМ потоке. `AppInfo.Describe()` внутри зовёт
+                            // `DnsState()` → 3 × `Dns.GetHostAddresses` + 3 ×
+                            // `Doh.Resolve`, а у DoH таймаут 4 с на соединение и
+                            // 4 с на чтение. На главном потоке это до 20+ секунд
+                            // заморозки: человек нажал «сводка для отчёта» и
+                            // получил ANR (замерено: ANR был, 26.11 21:26,
+                            // `Input dispatching timed out`).
+                            Thread worker = new Thread(delegate ()
+                            {
+                                try
+                                {
+                                    StringBuilder sb = new StringBuilder();
+                                    sb.AppendLine("--- сводка для отчёта ---");
+                                    sb.Append(AppInfo.Describe());
+
+                                    RunOnUiThread(delegate { PushLog(sb.ToString()); });
+                                }
+                                catch (Exception ex)
+                                {
+                                    string text = "сводка: " + ex.GetType().Name + ": " + ex.Message;
+                                    RunOnUiThread(delegate { PushLog(text); });
+                                }
+                            });
+
+                            worker.IsBackground = true;
+                            worker.Name = "bundle-log";
+                            worker.Start();
+
                             break;
                         }
 
@@ -869,6 +941,12 @@ namespace AutoZapret.Android
                         }
 
                     default:
+                        // Расширения живут в отдельных файлах (Diag/*Bridge.cs),
+                        // чтобы новая диагностика не правила этот switch.
+                        // Пока обработчика нет — честное «не поддерживается»,
+                        // а не тишина.
+                        if (Diag.DiagBridge.TryHandle(this, action, msg)) break;
+
                         PushLog("не поддерживается на Android: " + action);
                         break;
                 }
@@ -1324,7 +1402,20 @@ namespace AutoZapret.Android
         /// </summary>
         private void RunTune()
         {
-            if (_tuning) return;
+            // Ранний выход обязан ОТВЕТИТЬ, а не промолчать.
+            //
+            // Если предыдущий перебор не дошёл до `_tuning = false` (процесс
+            // приостановили, `NetworkTuner.Tune` завис), повторное нажатие
+            // раньше выходило молча: кнопка уже была серая из JS, ответа нет,
+            // и человек видел мёртвую кнопку до перезапуска приложения —
+            // при этом перебора не шло. Это ровно грабля «ранний return в
+            // фоновой операции» из AGENTS.md.
+            if (_tuning)
+            {
+                PushLog("подбор: уже идёт — дождитесь окончания");
+                SendTune(null, "перебор уже идёт, дождитесь окончания");
+                return;
+            }
 
             _tuning = true;
 
@@ -1502,12 +1593,71 @@ namespace AutoZapret.Android
             });
         }
 
+        // ------------------------------------------------- точки расширения
+        //
+        // Мосты в Diag/*Bridge.cs живут отдельными файлами: у них своя
+        // диагностика, свои проверки и свой владелец. Общий switch в OnMessage
+        // они не правят — иначе каждый новый экран давал бы конфликт в одном
+        // файле на 68 КБ, и правки терялись бы при слиянии.
+        //
+        // Эти две обёртки — единственное, что им нужно от активности: отдать
+        // строку в журнал и отдать объект на экран.
+
+        /// <summary>Строка в журнал (кольцевой буфер + logcat + экран).</summary>
+        internal void EmitLog(string line)
+        {
+            PushLog(line);
+        }
+
+        /// <summary>Сообщение на экран — тем же путём, что и остальные.</summary>
+        internal void EmitMessage(Org.Json.JSONObject msg)
+        {
+            if (msg == null) return;
+
+            Deliver(msg.ToString());
+        }
+
+        /// <summary>
+        /// Ответ на запрос: `type` = action + ".result", плюс поля из payload.
+        ///
+        /// Отдельный помощник, потому что терминальное сообщение обязательно:
+        /// если обработчик выйдет, не отправив его, кнопка в интерфейсе
+        /// останется в «…» навсегда — и это выглядит как «программа зависла».
+        /// </summary>
+        internal void EmitResult(string action, Org.Json.JSONObject payload)
+        {
+            Org.Json.JSONObject msg = payload ?? new Org.Json.JSONObject();
+            msg.Put("type", action + ".result");
+
+            Deliver(msg.ToString());
+        }
+
         // ----------------------------------------------------------- жизненный цикл
 
         protected override void OnDestroy()
         {
-            ZapretVpnService.LogSink = null;
-            ZapretVpnService.StateChanged = null;
+            // Снимаем ВСЁ, что держит статическую ссылку на эту активность.
+            //
+            // Раньше здесь обнулялись только два поля из четырёх, и
+            // `CommandReceiver.Forward` продолжал указывать на уничтоженную
+            // активность. После поворота экрана (или перезапуска из-за смены
+            // конфигурации) `adb ... VPN.ON` попадал в мёртвый объект:
+            // `RunOnUiThread` выполнялся, `PrepareVpn()` звал
+            // `StartActivityForResult` на destroyed activity, исключение никем
+            // не ловилось — и это необработанное исключение на главном потоке,
+            // то есть FATAL EXCEPTION, а не просто «команда не сработала».
+            //
+            // Обнуляем ТОЛЬКО если владелец — мы. При схеме relaunch (на
+            // телефоне она и идёт: три «Android-версия» в одном процессе)
+            // новая копия уже могла поставить свои обработчики, и затирать их
+            // нельзя — иначе панель логов и состояние кнопок замолкают.
+            if (_ownsStatics)
+            {
+                ZapretVpnService.LogSink = null;
+                ZapretVpnService.StateChanged = null;
+                CommandReceiver.Forward = null;
+                CommandReceiver.InvokeBridge = null;
+            }
 
             try { if (_timer != null) _timer.Dispose(); } catch { }
             try { if (_proxy != null) _proxy.Dispose(); } catch { }

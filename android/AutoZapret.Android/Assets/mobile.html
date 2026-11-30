@@ -11,7 +11,7 @@
     --input: #111520;
     --border: #1B2035;
     --text: #DDE4F5;
-    --muted: #6B7392;
+    --muted: #8A93B5;
     --dim: #3D4260;
     --blue: #55AAFF;
     --green: #00D68F;
@@ -32,7 +32,26 @@
     user-select: none;
   }
 
-  .wrap { padding: 18px 16px 28px; max-width: 720px; margin: 0 auto; }
+  /*
+    Отступы под системные полосы.
+
+    Страница открыта с `viewport-fit=cover`, то есть рисуется под статус-баром
+    и навигационной панелью. Без этого заголовок «AutoZapret» оказывался на
+    одном уровне с часами и батареей (замерено на телефоне: заголовок
+    y=44..123, статус-бар y=0..106 — иконки лежали на буквах), а сноска внизу
+    уходила под панель с кнопками.
+
+    env(safe-area-inset-*) отдаёт ровно эти высоты. На Android WebView они
+    приходят при `viewport-fit=cover`; если не пришли — остаётся обычный
+    padding, то есть хуже не становится.
+  */
+  .wrap {
+    padding: 18px 16px 28px;
+    padding-top: calc(18px + env(safe-area-inset-top, 0px));
+    padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+    max-width: 720px;
+    margin: 0 auto;
+  }
 
   h1 { font-size: 19px; font-weight: 600; margin: 0 0 2px; }
   .sub { color: var(--muted); font-size: 12px; margin: 0 0 16px; }
@@ -60,6 +79,10 @@
 
   input[type=number] {
     width: 92px;
+    /* 48dp — минимальный размер цели по Material. Было 37dp: человек с
+       крупным пальцем промахивался по «Пауза» и попадал в соседнее поле. */
+    min-height: 48px;
+    box-sizing: border-box;
     padding: 9px 10px;
     background: var(--input);
     color: var(--text);
@@ -67,6 +90,33 @@
     border-radius: 8px;
     font-size: 14px;
     font-family: inherit;
+  }
+
+  /*
+    Выпадающие списки. Отдельного правила у них не было вовсе, поэтому они
+    получали высоту по умолчанию — 43dp (замерено на устройстве). Роль
+    «список» скринридер тоже не видел: WebView отдавал их как
+    android.view.View без подсказки.
+  */
+  select {
+    min-height: 48px;
+    box-sizing: border-box;
+    padding: 9px 10px;
+    background: var(--input);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 14px;
+    font-family: inherit;
+  }
+
+  /* Чекбокс QUIC был 17×23dp, и его label не был связан с полем: попасть
+     можно было только случайно, а скринридер читал «флажок» без имени. */
+  input[type=checkbox] {
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    min-height: 22px;
   }
 
   button {
@@ -245,7 +295,7 @@
         <div class="label">Порт SOCKS5</div>
         <div class="hint">Telegram: Настройки → Прокси → SOCKS5</div>
       </div>
-      <input type="number" id="port" min="1024" max="65535" value="1080">
+      <input type="number" id="port" aria-label="Порт SOCKS5" min="1024" max="65535" value="1080">
     </div>
 
     <div class="row">
@@ -263,7 +313,7 @@
         <div class="label">Или профиль из zapret</div>
         <div class="hint" id="zapret-hint">переведённые стратегии winws — что выражается через сокеты</div>
       </div>
-      <select id="zapret" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit">
+      <select id="zapret" aria-label="Профиль из zapret" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit">
       </select>
     </div>
 
@@ -274,7 +324,7 @@
       </div>
     </div>
 
-    <select id="network-mode" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit;margin-bottom:4px">
+    <select id="network-mode" aria-label="Через какую сеть" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit;margin-bottom:4px">
       <option value="auto">Автоматически</option>
       <option value="wifi">Только Wi-Fi</option>
       <option value="mobile">Только мобильный интернет</option>
@@ -285,22 +335,27 @@
         <div class="label">Пауза между частями, мс</div>
         <div class="hint">0 — отправлять подряд</div>
       </div>
-      <input type="number" id="delay" min="0" max="1000" value="0">
+      <input type="number" id="delay" aria-label="Пауза между частями, мс" min="0" max="1000" value="0">
     </div>
 
-    <div class="row">
+    <!--
+      Чекбокс обёрнут в label: иначе попасть в поле 17×23dp можно только
+      случайно, а скринридер читает «флажок» без имени. Теперь вся строка —
+      цель нажатия, и имя приходит из текста.
+    -->
+    <label class="row" for="block-quic" style="cursor:pointer">
       <div>
         <div class="label">Закрыть QUIC (UDP 443)</div>
         <div class="hint">YouTube и Google идут по QUIC мимо обхода — отказ заставит их перейти на TCP</div>
       </div>
-      <input type="checkbox" id="block-quic" style="width:22px;height:22px">
-    </div>
+      <input type="checkbox" id="block-quic" aria-label="Закрыть QUIC (UDP 443)">
+    </label>
   </div>
 
   <div class="card">
     <div class="label" style="margin-bottom:8px">Какие приложения через обход</div>
 
-    <select id="app-mode" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit">
+    <select id="app-mode" aria-label="Какие приложения через обход" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit">
       <option value="all">Весь телефон</option>
       <option value="except">Все, кроме выбранных</option>
       <option value="only">Только выбранные</option>
@@ -919,6 +974,26 @@
     }
 
     send("tune.run");
+
+    // Возврат кнопки — по таймеру, как у «Проверить сейчас».
+    //
+    // Без него кнопка оставалась серой навсегда, если ответ не приходил:
+    // в C# `RunTune` при `_tuning == true` выходит с ранним `return` без
+    // единого сообщения (например, предыдущий перебор не дошёл до сброса
+    // флага). Человек нажимал «Подобрать», уходил, возвращался — и кнопка
+    // мертва до перезапуска приложения, причём перебора не идёт.
+    // Таймер с запасом: перебор честно долгий, ответ всё равно перебьёт его.
+    setTimeout(function () {
+      if (!btn.disabled) return;
+
+      btn.textContent = "Подобрать для этой сети";
+      btn.disabled = false;
+
+      if (detail && detail.className.indexOf("warn") >= 0) {
+        detail.className = "verdict";
+        detail.textContent = "перебор не ответил — попробуйте ещё раз";
+      }
+    }, 90000);
   });
 
   document.getElementById("tune-auto").addEventListener("change", function () {

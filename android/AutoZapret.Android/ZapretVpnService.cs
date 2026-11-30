@@ -1174,11 +1174,11 @@ namespace AutoZapret.Android
         }
 
         /// <summary>
-        /// Остановить ВСЁ, что держит сервис: туннель, SOCKS5, движок,
-        /// Telegram-прокси. Идемпотентно, безопасно при частично поднятом.
+        /// Остановить ВСЁ, что держит сервис: туннель, SOCKS5, движок.
+        /// Идемпотентно, безопасно при частично поднятом.
         ///
         /// ПОЧЕМУ БЕЗ РАННЕГО ВЫХОДА.
-        ///   Здесь стояло `if (!_running && _tun == null) return;`, а `_running`
+        ///   Здесь стояла проверка `_running` и `_tun` с возвратом, а `_running`
         ///   поднимается ТОЛЬКО в `StartTunnel`. В режиме «только прокси»
         ///   (`StartProxyOnly`) он остаётся false, туннеля нет — и `StopTunnel`
         ///   возвращался на первой строке, не погасив ни SOCKS5, ни движок, ни
@@ -1207,6 +1207,22 @@ namespace AutoZapret.Android
             // делегат остался бы ссылаться на мёртвый сервис.
             Socks5Proxy.ProtectFd = null;
 
+            // Уведомление снимаем ПЕРВЫМ делом, а не в конце.
+            //
+            // Замерено на телефоне: туннель падал за 0.5 с, `tun0` исчезал,
+            // VPN-ключ в статусбаре гас — а уведомление «Обход включён» с
+            // кнопкой висело ещё ~16 секунд. Человек нажимал «Выключить»,
+            // видел, что ничего не изменилось, и нажимал снова.
+            //
+            // Причина — порядок: `StopForeground` стоял после остановки
+            // движка и потоков, а там `Join(1500)` + `proxy.Stop()` (ещё
+            // 1500) + остановка `ciadpi`. Всё это время уведомление врало.
+            //
+            // Если Telegram-прокси остаётся жить, ниже выставляется НОВОЕ
+            // уведомление с честным текстом — поэтому снимать заранее
+            // безопасно.
+            try { StopForeground(StopForegroundFlags.Remove); } catch { }
+
             try { if (_thread != null) _thread.Join(1500); } catch { }
             try { if (_hevLogThread != null) _hevLogThread.Join(500); } catch { }
             try { if (_tun != null) _tun.Close(); } catch { }
@@ -1217,7 +1233,20 @@ namespace AutoZapret.Android
 
             TgProxyHost.UpdateUpstreamSocks("");
 
-            StopTgProxy();
+            // Telegram-прокси НЕ гасим.
+            //
+            // Раньше здесь стоял безусловный `StopTgProxy()`, и это прямо
+            // противоречило комментарию к `ActionTgProxyStart`: «выключить
+            // обход не должно гасить Telegram-прокси у того, кто им
+            // пользуется». Проверено на телефоне: `VPN.OFF` убил прокси,
+            // который был включён отдельно, — человек выключил обход и потерял
+            // связь в Telegram, не понимая, почему.
+            //
+            // Прокси живёт в том же сервисе, поэтому `StopSelf()` ниже всё
+            // равно его завершит — но завершит ПОСЛЕ того, как туннель погашен,
+            // и только если он не нужен сам по себе. Если нужен — сервис
+            // остаётся жить ради него (см. `ShouldKeepAlive`).
+            bool keepForProxy = TgProxyHost.IsRunning;
 
             try { _engine.Stop(); } catch { }
 
@@ -1225,7 +1254,19 @@ namespace AutoZapret.Android
 
             if (stale > 0) LogLine("добито остатков движка: " + stale);
 
-            try { StopForeground(StopForegroundFlags.Remove); } catch { }
+            if (keepForProxy)
+            {
+                // Туннель погашен, но прокси живёт. Уведомление обязано
+                // сказать правду: иначе в шторке висит «обход включён» при
+                // выключенном обходе — ровно та ложь, из-за которой человек
+                // ищет причину в стратегии.
+                try { StartForeground(NotificationId, BuildNotification("Telegram-прокси включён")); } catch { }
+
+                LogLine("Telegram-прокси оставлен включённым");
+                LogLine("VPN выключен");
+                NotifyState();
+                return;
+            }
 
             LogLine("VPN выключен");
             NotifyState();
@@ -1550,16 +1591,30 @@ namespace AutoZapret.Android
         /// </summary>
         private static void LogLine(string line)
         {
-            global::Android.Util.Log.Info("AutoZapret", line);
-
-            try { Log.Info("APP", line); } catch { }
-
+            // В logcat пишем ТОЛЬКО когда активность не слушает.
+            //
+            // `PushLog` в активности тоже зовёт `Log.Info("AutoZapret")`, поэтому
+            // при живом экране каждая строка сервиса попадала в logcat дважды:
+            // сначала отсюда, потом из sink. Замерено на телефоне — пары с
+            // разницей 1–2 мс. Побочный эффект был не косметический: кольцевой
+            // буфер журнала (800 строк) держал 400 реальных, то есть половина
+            // архива поддержки состояла из копий.
+            //
+            // Когда экрана нет (свернули, убили активность), sink == null —
+            // и logcat остаётся единственным местом, где строку можно увидеть
+            // через adb. Поэтому ветка не убирается, а становится запасной.
             Action<string> sink = LogSink;
 
-            if (sink != null)
+            if (sink == null)
+            {
+                global::Android.Util.Log.Info("AutoZapret", line);
+            }
+            else
             {
                 try { sink(line); } catch { }
             }
+
+            try { Log.Info("APP", line); } catch { }
         }
     }
 }

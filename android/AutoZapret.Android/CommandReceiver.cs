@@ -45,7 +45,7 @@ namespace AutoZapret.Android
     /// оттуда результат и забирается.
     /// </summary>
     [BroadcastReceiver(Enabled = true, Exported = true)]
-    [IntentFilter(new[] { ActionSet, ActionState, ActionCheck, ActionApps, ActionVpnOn, ActionVpnOff, ActionStopVpn, ActionDns, ActionTry, ActionProxy, ActionTgProxy, ActionTune })]
+    [IntentFilter(new[] { ActionSet, ActionState, ActionCheck, ActionApps, ActionVpnOn, ActionVpnOff, ActionStopVpn, ActionDns, ActionTry, ActionProxy, ActionTgProxy, ActionTune, ActionInvoke })]
     public sealed class CommandReceiver : BroadcastReceiver
     {
         public const string ActionSet = "ru.autozapret.android.SET";
@@ -76,6 +76,21 @@ namespace AutoZapret.Android
 
         /// <summary>Кнопка «Выключить» в уведомлении VPN-сервиса.</summary>
         public const string ActionStopVpn = ZapretVpnService.ActionStopBroadcast;
+
+        /// <summary>
+        /// Вызвать ЛЮБОЕ действие моста из adb, без интерфейса:
+        /// <c>am broadcast -a ru.autozapret.android.INVOKE --es json '{"action":"diag.deep"}'</c>
+        ///
+        /// Зачем. Диагностика — это десяток действий, и каждое надо проверить на
+        /// живом телефоне. Через интерфейс это значит «нажать кнопку и посмотреть
+        /// глазами»: медленно, и результат не сравнить между прогонами. Через
+        /// broadcast — одна команда и вывод в logcat, то есть проверяемо и
+        /// повторяемо.
+        /// </summary>
+        public const string ActionInvoke = "ru.autozapret.android.INVOKE";
+
+        /// <summary>Приёмник JSON-сообщения моста. Ставится активностью.</summary>
+        public static Action<string> InvokeBridge;
 
         /// <summary>
         /// Сюда активность кладёт свой обработчик, пока она жива.
@@ -145,6 +160,62 @@ namespace AutoZapret.Android
                         Say("VPN: " + (action == ActionVpnOn ? "включаю" : "выключаю") + " без активности");
 
                     RefreshTile(context);
+                    return;
+                }
+
+                if (action == ActionInvoke)
+                {
+                    // Единственный путь, которым диагностику можно прогнать
+                    // из adb. Результат уходит в logcat (PushLog) и на экран,
+                    // поэтому проверка повторяема и сравниваема.
+                    string json = intent.GetStringExtra("json") ?? "";
+                    Action<string> invoke = InvokeBridge;
+
+                    if (invoke == null)
+                    {
+                        Say("INVOKE: приложение не запущено (откройте его)");
+                        return;
+                    }
+
+                    if (json.Length == 0)
+                    {
+                        Say("INVOKE: пустой --es json");
+                        return;
+                    }
+
+                    // Проверяем, что это вообще JSON-объект с полем action.
+                    //
+                    // Без этого провал квотирования в `am broadcast --es json`
+                    // доходил до разбора как строка, `JSONObject` бросал
+                    // исключение, его ловил общий catch — и команда исчезала
+                    // без ответа. На телефоне это воспроизвелось дважды:
+                    //   ОШИБКА разбора сообщения: Unterminated string at
+                    //   character 43 of {"action\":\"diag.dns\",...}
+                    // Снаружи: «диагностика не работает» без причины.
+                    string problem = null;
+
+                    try
+                    {
+                        Org.Json.JSONObject probe = new Org.Json.JSONObject(json);
+
+                        if (string.IsNullOrEmpty(probe.OptString("action", "")))
+                            problem = "в JSON нет поля action";
+                    }
+                    catch (Exception ex)
+                    {
+                        problem = "не разобрать JSON: " + ex.Message;
+                    }
+
+                    if (problem != null)
+                    {
+                        // Показываем ровно то, что пришло: чаще всего это
+                        // лишние экранирующие слеши, и по тексту это видно.
+                        Say("INVOKE: " + problem);
+                        Say("INVOKE: получено: " + json);
+                        return;
+                    }
+
+                    invoke(json);
                     return;
                 }
 

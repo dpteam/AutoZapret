@@ -1,7 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
-  <application android:allowBackup="true" android:icon="@mipmap/appicon" android:label="@string/app_name" android:roundIcon="@mipmap/appicon_round" android:supportsRtl="true">
+  <!--
+    allowBackup="false" — не «на всякий случай», а требование.
+
+    В SharedPreferences("autozapret") лежит `tg_proxy_secret` (TgProxyHost.cs:135),
+    то есть 16 байт, которыми подписан доступ к нашему Telegram-прокси. При
+    allowBackup="true" (было) Android увозит SharedPreferences в облачный бэкап
+    Google: секрет покидает устройство и оказывается там, где мы его не
+    контролируем. Для VPN-приложения бэкапить нечего — все настройки
+    восстановимы, а секрет должен умереть вместе с установкой.
+
+    dataExtractionRules не нужен: при allowBackup="false" правила не читаются.
+  -->
+  <application android:allowBackup="false" android:icon="@mipmap/appicon" android:label="@string/app_name" android:roundIcon="@mipmap/appicon_round" android:supportsRtl="true">
     <!--
       Плитка в шторке (Quick Settings tile) объявлена НЕ здесь, а атрибутами
       на классе: android/AutoZapret.Android/TileService.cs

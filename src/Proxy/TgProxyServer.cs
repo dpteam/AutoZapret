@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -293,14 +294,32 @@ namespace AutoZapret.Proxy
                 _clients.Clear();
             }
 
-            // даём потокам завершиться, но не ждём вечно
+            // Даём потокам завершиться, но не ждём вечно.
+            //
+            // Бюджет ОБЩИЙ, а не на каждый поток. Раньше здесь стоял
+            // `Join(1500)` в цикле, и время росло линейно: два живых сеанса
+            // Telegram — 3 секунды, пять — 7.5. `Stop()` вызывается с главного
+            // потока (`ZapretVpnService.StopTunnel`), поэтому это было прямое
+            // «окно не отвечает»: ANR наступает через 5 секунд, а замер на
+            // телефоне показал 3.02 с тишины уже на двух сеансах.
+            //
+            // Сокеты уже закрыты строкой выше, поэтому потоки проснутся и
+            // выйдут сами. Ждать дольше — значит держать UI мёртвым ради
+            // аккуратности, которую никто не заметит.
             List<Thread> threads;
             lock (_gate) threads = new List<Thread>(_threads);
 
+            Stopwatch stopBudget = Stopwatch.StartNew();
+
             foreach (Thread thread in threads)
             {
-                try { thread.Join(1500); } catch { }
+                int left = TotalStopBudgetMs - (int)stopBudget.ElapsedMilliseconds;
+
+                if (left <= 0) break;
+
+                try { thread.Join(left); } catch { }
             }
+
             lock (_gate) _threads.Clear();
 
             lock (_gate)
@@ -316,6 +335,16 @@ namespace AutoZapret.Proxy
 
         /// <summary>Сколько раз подряд пересоздаём слушающий сокет, прежде чем сдаться.</summary>
         private const int RebuildAttempts = 5;
+
+        /// <summary>
+        /// Общий бюджет на ожидание потоков при `Stop()`, миллисекунды.
+        ///
+        /// Общий, а не на поток: `Stop()` вызывается с главного потока Android,
+        /// и ANR наступает через 5 с. Полторы секунды на все потоки — уже
+        /// половина бюджета, дальше ждать нельзя ни при каких обстоятельствах.
+        /// Сокеты к этому моменту закрыты, потоки выйдут сами.
+        /// </summary>
+        private const int TotalStopBudgetMs = 1500;
 
         /// <summary>
         /// Пауза между попытками занять порт заново. Не «на всякий случай»:

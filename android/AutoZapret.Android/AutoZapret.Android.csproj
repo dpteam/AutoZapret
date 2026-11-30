@@ -77,6 +77,19 @@
              Exclude="..\..\src\Core\AppInfo.cs;..\..\src\Core\SystemDns.cs;..\..\src\Core\BrowserDoh.cs;..\..\src\Core\SingleInstance.cs;..\..\src\Core\NetStats.cs" />
 
     <Compile Include="..\..\src\Proxy\*.cs" />
+    <Compile Include="..\..\src\Diag\ConnectivityProbe.cs" />
+    <Compile Include="..\..\src\Diag\DeepProbe.cs" />
+    <Compile Include="..\..\src\Diag\DnsCheck.cs" />
+    <Compile Include="..\..\src\Diag\EgressCheck.cs" />
+    <Compile Include="..\..\src\Diag\RouteProbe.cs" />
+    <Compile Include="..\..\src\Diag\Tcp16Test.cs" />
+    <Compile Include="..\..\src\Diag\TargetDiagnosis.cs" />
+    <Compile Include="..\..\src\Diag\DnsGuard.cs" />
+    <Compile Include="..\..\src\Diag\TgProxyProbe.cs" />
+
+    <!-- Мосты Android-диагностики лежат в Diag\ и подхватываются SDK
+         автоматически (это каталог проекта). Явный include давал бы
+         NETSDK1022 «повторяющиеся элементы Compile». -->
   </ItemGroup>
 
   <ItemGroup>
@@ -96,6 +109,17 @@
     </AndroidAsset>
     <AndroidAsset Include="..\..\assets\strategies\strategies.v2.json">
       <Link>strategies.v2.json</Link>
+    </AndroidAsset>
+
+    <!--
+      Цели для проверки обрыва по объёму (TCP16). Без этой записи файла в APK
+      НЕТ, и Diag\Tcp16Bridge молча уходит на встроенный урезанный список:
+      `Assets.Open` бросает исключение, `catch` его глушит, в журнал не пишется
+      ничего. Снаружи это «проверка работает», хотя проверяет не те цели.
+      Путь `diag/tcp16.json` — как его ждёт Tcp16Bridge.ReadAsset.
+    -->
+    <AndroidAsset Include="..\..\assets\diag\tcp16.json">
+      <Link>diag/tcp16.json</Link>
     </AndroidAsset>
 
     <!--
