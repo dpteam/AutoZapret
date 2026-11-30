@@ -56,6 +56,80 @@ namespace AutoZapret.Android
             }
         }
 
+        /// <summary>
+        /// Человеческое название режима — для журнала и отчёта.
+        ///
+        /// Зачем не печатать `all`/`only`/`except` как есть: человек читает
+        /// отчёт на телефоне и не обязан помнить, что `except` — это «все,
+        /// кроме выбранных». Один раз непонятая строка стоит дороже, чем
+        /// три строки перевода.
+        /// </summary>
+        public static string DescribeMode(string mode)
+        {
+            if (mode == ModeOnly) return "только выбранные";
+            if (mode == ModeExcept) return "все, кроме выбранных";
+
+            return "весь телефон";
+        }
+
+        /// <summary>
+        /// Оставить в списке только реально установленные приложения.
+        ///
+        /// ПОЧЕМУ ЭТО ОТДЕЛЬНЫЙ ШАГ, А НЕ `try/catch` ВОКРУГ Add*Application.
+        /// `AddAllowedApplication`/`AddDisallowedApplication` бросают
+        /// NameNotFoundException, если пакета нет: его удалили или переименовали.
+        /// Прежний код глушил это пустым `catch`, и приложение молча не
+        /// попадало в туннель (или молча из него не исключалось) — по
+        /// интерфейсу такого не видно вообще.
+        ///
+        /// Плюс это единственный способ отличить «человек ещё ничего не выбрал»
+        /// от «выбрал, но все выбранные удалены»: в обоих случаях применить
+        /// нечего, и сервис обязан отказаться, а не завернуть весь телефон.
+        ///
+        /// `skipped` (может быть null) получает пакеты, которых на устройстве
+        /// нет, — их сервис называет в журнале одной строкой каждый.
+        /// </summary>
+        public static List<string> ResolveInstalled(Context context, IEnumerable<string> packages, List<string> skipped)
+        {
+            List<string> result = new List<string>();
+
+            if (packages == null) return result;
+
+            PackageManager manager = context == null ? null : context.PackageManager;
+
+            foreach (string package in packages)
+            {
+                if (string.IsNullOrEmpty(package)) continue;
+
+                // Нет менеджера пакетов — не выдумываем отказ: пусть решает
+                // сам Builder, у него на этот случай есть свой catch.
+                bool exists = manager == null;
+
+                if (manager != null)
+                {
+                    try
+                    {
+                        manager.GetPackageInfo(package, 0);
+                        exists = true;
+                    }
+                    catch
+                    {
+                        // NameNotFoundException и любая ошибка доступа означают
+                        // одно и то же для нашей задачи: подтвердить установку
+                        // нельзя, значит пакет не применим.
+                        exists = false;
+                    }
+                }
+
+                if (exists) result.Add(package);
+                else if (skipped != null) skipped.Add(package);
+            }
+
+            result.Sort(StringComparer.Ordinal);
+
+            return result;
+        }
+
         public static HashSet<string> Parse(string value)
         {
             HashSet<string> result = new HashSet<string>(StringComparer.Ordinal);

@@ -501,9 +501,16 @@ namespace AutoZapret.Proxy
                 string item = part.Trim();
                 if (item.Length == 0) continue;
 
-                // сравниваем без схемы: `cdn.x.workers.dev` и `wss://cdn.x.workers.dev/`
-                // это один и тот же релей, и дублировать его в переборе глупо
+                // Сравниваем без схемы: `cdn.x.workers.dev`, `wss://cdn.x.workers.dev/`
+                // и `https://cdn.x.workers.dev/` — это один и тот же релей, и
+                // дублировать его в переборе глупо.
+                //
+                // `https://` обязателен в списке: адрес из панели Cloudflare
+                // человек копирует именно в таком виде, и без него тот же
+                // релей попадал в перебор дважды (как `https://x` и как `x`).
                 string key = item.ToLowerInvariant()
+                                 .Replace("https://", "")
+                                 .Replace("http://", "")
                                  .Replace("wss://", "")
                                  .Replace("ws://", "")
                                  .TrimEnd('/');
@@ -583,7 +590,21 @@ namespace AutoZapret.Proxy
             // Схему отделяем, потому что дальше её может задать relayPort.
             string scheme = "";
 
-            if (value.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+            if (value.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                // `https://` — это то, что человек копирует из панели Cloudflare
+                // и из адресной строки браузера. Внизу это `wss`: для воркера
+                // разницы нет, а без этой ветки `SplitRelays` резал адрес по
+                // `:`, и релей уезжал как хост `https`.
+                scheme = "wss";
+                value = value.Substring("https://".Length);
+            }
+            else if (value.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                scheme = "ws";
+                value = value.Substring("http://".Length);
+            }
+            else if (value.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
             {
                 scheme = "wss";
                 value = value.Substring("wss://".Length);

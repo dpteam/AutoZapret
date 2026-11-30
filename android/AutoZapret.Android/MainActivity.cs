@@ -9,6 +9,7 @@ using Android.OS;
 using Android.Webkit;
 using Android.Widget;
 using AutoZapret.Android.Engine;
+using AutoZapret.Proxy;
 using Java.Interop;
 
 namespace AutoZapret.Android
@@ -940,6 +941,191 @@ namespace AutoZapret.Android
                             break;
                         }
 
+                    // ---- мелкие действия моста
+                    //
+                    // Скопировать текст в буфер и открыть ссылку в браузере.
+                    // Живут здесь, а не в Diag/*Bridge.cs: это не диагностика,
+                    // а обычные действия экрана, и им нужен контекст активности.
+
+                    case "clipboard.set":
+                        {
+                            string clipText = msg.OptString("text", "");
+
+                            bool clipOk = SetClipboard(clipText);
+
+                            // Текст в журнал не пишем: в буфер кладут и секреты.
+                            PushLog("clipboard.set: " + (clipOk ? "скопировано" : "не удалось"));
+
+                            Org.Json.JSONObject clipPayload = new Org.Json.JSONObject();
+                            clipPayload.Put("ok", clipOk);
+
+                            EmitResult("clipboard.set", clipPayload);
+                            break;
+                        }
+
+                    case "open.url":
+                        {
+                            string url = msg.OptString("url", "");
+
+                            string urlError = OpenUrl(url);
+
+                            // Сам адрес в журнал не пишем: в нём бывают токены.
+                            PushLog("open.url: " + (urlError == null ? "открыл" : "отказ — " + urlError));
+
+                            Org.Json.JSONObject urlPayload = new Org.Json.JSONObject();
+                            urlPayload.Put("ok", urlError == null);
+                            if (urlError != null) urlPayload.Put("error", urlError);
+
+                            EmitResult("open.url", urlPayload);
+                            break;
+                        }
+
+                    // ---- Свой релей и пул CfProxy
+                    //
+                    // Реализовано было давно (ключи `tg_proxy_relay` и
+                    // `tg_proxy_cf` читает сервис), но записать их можно было
+                    // только broadcast-командой из adb — в интерфейсе полей не
+                    // существовало. То есть функция работала и была недостижима.
+                    case "tgproxy.settings":
+                        {
+                            string relayValue = msg.OptString("relay", "");
+                            bool cfProxyValue = msg.OptBoolean("cfProxy", true);
+
+                            Thread setThread = new Thread((ThreadStart)delegate
+                            {
+                                Org.Json.JSONObject payload = new Org.Json.JSONObject();
+
+                                try
+                                {
+                                    bool wasRunning = TgProxyHost.IsRunning;
+
+                                    string saveError = TgProxyHost.SaveSettings(this, relayValue, cfProxyValue);
+
+                                    payload.Put("ok", saveError == null);
+                                    payload.Put("relay", TgProxyHost.Relay(this));
+                                    payload.Put("cfProxy", TgProxyHost.CfProxyEnabled(this));
+
+                                    if (saveError != null)
+                                    {
+                                        payload.Put("error", saveError);
+                                        PushLog("Telegram-прокси: настройки не сохранены — " + saveError);
+                                    }
+                                    else
+                                    {
+                                        PushLog("Telegram-прокси: релей «" +
+                                                (TgProxyHost.Relay(this).Length == 0 ? "не задан" : WsTunnel.Describe(TgProxyHost.Relay(this))) +
+                                                "», публичный пул " + (cfProxyValue ? "разрешён" : "выключен") +
+                                                (wasRunning ? " · прокси перезапущен" : ""));
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    payload.Put("ok", false);
+                                    payload.Put("error", ex.GetType().Name + ": " + ex.Message);
+                                }
+
+                                EmitResult("tgproxy.settings", payload);
+                                PushTgProxy();
+                            });
+
+                            setThread.IsBackground = true;
+                            setThread.Name = "tg-settings";
+                            setThread.Start();
+
+                            break;
+                        }
+
+                    case "relay.test":
+                        {
+                            string relayValue = msg.OptString("relay", TgProxyHost.Relay(this));
+
+                            Thread relayThread = new Thread((ThreadStart)delegate
+                            {
+                                Org.Json.JSONObject payload = new Org.Json.JSONObject();
+                                System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+
+                                try
+                                {
+                                    PushLog("проверяю релей: " + (relayValue.Length == 0 ? "не задан" : WsTunnel.Describe(relayValue)));
+
+                                    string relayError = TgProxyHost.ProbeRelay(this, relayValue, 12000);
+
+                                    watch.Stop();
+
+                                    payload.Put("ok", relayError == null);
+                                    payload.Put("ms", (int)watch.ElapsedMilliseconds);
+                                    payload.Put("error", relayError ?? "");
+                                    payload.Put("relay", relayValue);
+
+                                    PushLog(relayError == null
+                                        ? "релей работает: /apiws поднялся за " + watch.ElapsedMilliseconds + " мс"
+                                        : "релей не прошёл: " + relayError);
+                                }
+                                catch (Exception ex)
+                                {
+                                    watch.Stop();
+                                    payload.Put("ok", false);
+                                    payload.Put("ms", (int)watch.ElapsedMilliseconds);
+                                    payload.Put("error", ex.GetType().Name + ": " + ex.Message);
+                                }
+
+                                EmitResult("relay.test", payload);
+                            });
+
+                            relayThread.IsBackground = true;
+                            relayThread.Name = "relay-test";
+                            relayThread.Start();
+
+                            break;
+                        }
+
+                    case "cfproxy.check":
+                        {
+                            Thread poolThread = new Thread((ThreadStart)delegate
+                            {
+                                Org.Json.JSONObject payload = new Org.Json.JSONObject();
+                                System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+
+                                try
+                                {
+                                    PushLog("проверяю публичный пул CfProxy: поднимаю WS на /apiws…");
+
+                                    int working;
+                                    int total;
+
+                                    string summary = TgProxyHost.ProbePool(6000, out working, out total);
+
+                                    watch.Stop();
+
+                                    payload.Put("ok", working > 0);
+                                    payload.Put("working", working);
+                                    payload.Put("total", total);
+                                    payload.Put("summary", summary ?? "");
+                                    payload.Put("ms", (int)watch.ElapsedMilliseconds);
+
+                                    PushLog("пул CfProxy: " + (summary ?? "нет сводки") +
+                                            " · проверено доменов: " + total);
+                                }
+                                catch (Exception ex)
+                                {
+                                    watch.Stop();
+                                    payload.Put("ok", false);
+                                    payload.Put("working", 0);
+                                    payload.Put("total", 0);
+                                    payload.Put("summary", ex.GetType().Name + ": " + ex.Message);
+                                    payload.Put("ms", (int)watch.ElapsedMilliseconds);
+                                }
+
+                                EmitResult("cfproxy.check", payload);
+                            });
+
+                            poolThread.IsBackground = true;
+                            poolThread.Name = "cfproxy-check";
+                            poolThread.Start();
+
+                            break;
+                        }
+
                     default:
                         // Расширения живут в отдельных файлах (Diag/*Bridge.cs),
                         // чтобы новая диагностика не правила этот switch.
@@ -1412,12 +1598,19 @@ namespace AutoZapret.Android
             // фоновой операции» из AGENTS.md.
             if (_tuning)
             {
-                PushLog("подбор: уже идёт — дождитесь окончания");
+                PushLog("подбор: уже идёт — остановите его или дождитесь окончания");
                 SendTune(null, "перебор уже идёт, дождитесь окончания");
                 return;
             }
 
             _tuning = true;
+
+            CancellationTokenSource cancel = new CancellationTokenSource();
+
+            // Токен кладём в ОБЩИЙ реестр длинных операций: тогда `diag.cancel`
+            // видит и перебор тоже, и одна кнопка «Остановить всё» гасит и
+            // диагностику, и подбор профиля.
+            Diag.DiagBridge.Register(TuneActionName, cancel);
 
             PushLog("подбор профиля: перебираю техники под текущую сеть…");
 
@@ -1428,14 +1621,25 @@ namespace AutoZapret.Android
 
                 try
                 {
-                    outcome = NetworkTuner.Tune(this, delegate (string line) { PushLog(line); });
+                    // Токен уходит ВНУТРЬ перебора: одна проба — до 3,5 с, и
+                    // без этого «Остановить» ждало бы её окончания.
+                    outcome = NetworkTuner.Tune(this, delegate (string line) { PushLog(line); },
+                                                cancel.Token);
                 }
                 catch (Exception ex)
                 {
                     failure = ex;
                 }
+                finally
+                {
+                    Diag.DiagBridge.Unregister(TuneActionName, cancel);
 
-                _tuning = false;
+                    // Источник НЕ освобождаем: отмена могла прийти в этот же
+                    // момент из `diag.cancel`, и `Cancel()` на освобождённом
+                    // объекте дал бы исключение у отправителя. Таймера внутри
+                    // `CancellationTokenSource` нет, освобождать нечего.
+                    _tuning = false;
+                }
 
                 if (failure != null)
                 {
@@ -1444,11 +1648,18 @@ namespace AutoZapret.Android
                     return;
                 }
 
+                // Отмена — НЕ ошибка. «остановлено, найдено N вариантов» и есть
+                // весь ответ; исключение сюда не бросаем намеренно, иначе
+                // интерфейс показал бы «не удалось», и человек решил бы, что
+                // программа сломалась.
                 PushLog("подбор: " + outcome.Detail);
 
                 SendTune(outcome, outcome.Detail);
             });
         }
+
+        /// <summary>Имя перебора в реестре отмены — то же, что уходит из интерфейса.</summary>
+        private const string TuneActionName = "tune.run";
 
         private void SendTune(TuneOutcome outcome, string detail)
         {
@@ -1456,6 +1667,12 @@ namespace AutoZapret.Android
             msg.Put("type", "tune");
             msg.Put("detail", detail ?? "");
             msg.Put("ok", outcome != null && outcome.Ok);
+
+            // Отдельным полем, а не «ok=false»: интерфейс обязан различать
+            // «остановили» и «не получилось», иначе найденное показывается
+            // как провал.
+            msg.Put("cancelled", outcome != null && outcome.Cancelled);
+            msg.Put("found", outcome != null ? outcome.Found : 0);
 
             Org.Json.JSONArray rows = new Org.Json.JSONArray();
 
@@ -1521,6 +1738,18 @@ namespace AutoZapret.Android
             // Через обход или напрямую — видно в состоянии, потому что это
             // ровно та разница, из-за которой на телефоне не работало.
             state.Put("viaSocks", ZapretVpnService.IsRunning);
+
+            // Путь прокси: свой релей и разрешение публичного пула.
+            //
+            // Без этих двух полей интерфейс не мог показать, что сейчас
+            // настроено, и после перезапуска приложения поля выглядели пустыми
+            // при живых настройках. `relay` — только ХОСТ, без секрета:
+            // `WsTunnel.Describe` отрезает путь и параметры.
+            string relayValue = TgProxyHost.Relay(this);
+
+            state.Put("relay", relayValue);
+            state.Put("relayHost", relayValue.Length == 0 ? "" : WsTunnel.Describe(relayValue));
+            state.Put("cfProxy", TgProxyHost.CfProxyEnabled(this));
 
             string error = TgProxyHost.LastError;
             state.Put("error", error ?? "");
@@ -1630,6 +1859,98 @@ namespace AutoZapret.Android
             msg.Put("type", action + ".result");
 
             Deliver(msg.ToString());
+        }
+
+        // ----------------------------------------------- мелкие действия моста
+
+        /// <summary>
+        /// Скопировать текст в буфер обмена.
+        ///
+        /// На Android 13+ система сама скрывает превью буфера и со временем
+        /// чистит его — отдельно ничего делать не нужно. Пустой текст тоже
+        /// допустим: это «очистить буфер».
+        /// </summary>
+        private bool SetClipboard(string text)
+        {
+            try
+            {
+                ClipboardManager clipboard = (ClipboardManager)GetSystemService(ClipboardService);
+
+                if (clipboard == null) return false;
+
+                clipboard.PrimaryClip = ClipData.NewPlainText("AutoZapret", text ?? "");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                PushLog("clipboard: " + ex.GetType().Name + ": " + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Открыть ссылку в браузере. Пускаем ТОЛЬКО `http://` и `https://`:
+        /// иначе через `intent://` и другие схемы можно запустить на телефоне
+        /// что угодно — это уже не «открыть ссылку», а выполнить действие.
+        /// Возвращает null при успехе, иначе причину отказа строкой.
+        /// </summary>
+        private string OpenUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return "пустой адрес";
+
+            global::Android.Net.Uri uri;
+
+            try { uri = global::Android.Net.Uri.Parse(url); }
+            catch { return "некорректный адрес"; }
+
+            if (uri == null) return "некорректный адрес";
+
+            string scheme = (uri.Scheme ?? "").ToLowerInvariant();
+
+            if (scheme != "http" && scheme != "https")
+                return "разрешены только http:// и https://";
+
+            try
+            {
+                Intent view = new Intent(Intent.ActionView, uri);
+                view.AddFlags(ActivityFlags.NewTask);
+                StartActivity(view);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex.GetType().Name + ": " + ex.Message;
+            }
+        }
+
+        /// <summary>
+        /// Показать свежее состояние Telegram-прокси. Нужно после смены секрета:
+        /// иначе в интерфейсе осталась бы старая ссылка, человек скопировал бы
+        /// её и получил «неизвестный proto tag».
+        /// </summary>
+        internal void RefreshTgProxyUi()
+        {
+            PushTgProxy();
+        }
+
+        /// <summary>
+        /// Попросить системное разрешение на VPN (кнопка «исправить» в проверках
+        /// окружения). Только согласие: включать VPN — отдельное действие
+        /// человека, и решает это `OnActivityResult`.
+        /// </summary>
+        internal void RequestVpnConsent()
+        {
+            try
+            {
+                Intent prepare = VpnService.Prepare(this);
+
+                if (prepare != null) StartActivityForResult(prepare, VpnRequestCode);
+                else PushLog("разрешение VPN уже выдано");
+            }
+            catch (Exception ex)
+            {
+                PushLog("разрешение VPN: " + ex.GetType().Name + ": " + ex.Message);
+            }
         }
 
         // ----------------------------------------------------------- жизненный цикл

@@ -269,6 +269,108 @@
 
   .verdict.bad { color: var(--accent-red, #E74C3C); }
   .verdict.ok { color: var(--accent-green, #00D68F); }
+
+  /*
+    Диагностика.
+
+    Восемь кнопок подряд — на телефоне это самая частая цель промаха, поэтому
+    min-height 48dp у каждой и у поля: 48dp — минимум по Material, а общее
+    правило `button` выше высоту не задаёт вовсе (замерено на устройстве:
+    кнопки выходили 43dp).
+  */
+  .diag-input {
+    width: 100%;
+    min-height: 48px;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    background: var(--input);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 14px;
+    font-family: inherit;
+  }
+
+  .diag-input::placeholder { color: var(--dim); }
+
+  .diag-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .diag-grid button {
+    width: 100%;
+    min-height: 48px;
+    padding: 12px 10px;
+    font-size: 13.5px;
+    line-height: 1.3;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--input);
+    color: var(--text);
+  }
+
+  .diag-grid button:disabled { color: var(--muted); }
+
+  /* Результат можно выделить и скопировать: в нём бывает путь к архиву и
+     адреса, которые человек пересылает в поддержку руками. */
+  .diag-out { margin-top: 12px; user-select: text; }
+  .diag-out:empty { display: none; }
+
+  .diag-head {
+    font-size: 13.5px;
+    font-weight: 600;
+    margin-bottom: 8px;
+  }
+
+  .diag-big {
+    font-size: 19px;
+    font-weight: 600;
+    margin: 2px 0 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .diag-table {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--input);
+    overflow: hidden;
+    margin-top: 8px;
+  }
+
+  .diag-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+
+  .diag-row:last-child { border-bottom: none; }
+
+  .diag-row .n {
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .diag-row .v {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .diag-line {
+    margin-top: 8px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .diag-line:first-child { margin-top: 0; }
 </style>
 </head>
 <body>
@@ -436,10 +538,93 @@
     </div>
 
     <div class="verdict" id="tg-note"></div>
+
+    <div class="row" style="display:block;margin-top:12px">
+      <div style="margin-bottom:8px">
+        <div class="label">Свой релей</div>
+        <div class="hint">адрес вашего воркера в Cloudflare. Пусто — путь выберется сам: публичный пул, затем напрямую</div>
+      </div>
+      <input type="text" id="tg-relay" class="diag-input" aria-label="Адрес своего релея"
+             placeholder="https://my-worker.workers.dev" autocomplete="off"
+             autocapitalize="off" spellcheck="false" inputmode="url">
+    </div>
+
+    <label class="row" for="tg-cf" style="cursor:pointer">
+      <div>
+        <div class="label">Публичный пул CfProxy</div>
+        <div class="hint">чужие домены-прослойки. Если свой релей работает — можно выключить</div>
+      </div>
+      <input type="checkbox" id="tg-cf" aria-label="Разрешить публичный пул CfProxy">
+    </label>
+
+    <div class="diag-grid" style="margin-top:10px">
+      <button type="button" id="tg-relay-test" aria-label="Проверить релей сквозным запросом">Проверить релей</button>
+      <button type="button" id="tg-cf-check" aria-label="Проверить публичный пул CfProxy">Проверить пул</button>
+    </div>
+
+    <div class="verdict" id="tg-path-note"></div>
+  </div>
+
+  <div class="card" id="diag-card">
+    <div class="label" style="margin-bottom:8px">Диагностика</div>
+    <div class="hint" style="margin-bottom:10px">
+      Показывает, что именно мешает: обрыв рукопожатия, фильтр по имени,
+      подмена DNS. Каждая проверка отвечает словами, а не «не работает».
+    </div>
+
+    <div class="row" style="display:block">
+      <div style="margin-bottom:8px">
+        <div class="label">Имя хоста</div>
+        <div class="hint">для глубокой проверки, типа маршрута и DNS. Пустое поле — встроенные цели</div>
+      </div>
+      <input type="text" id="diag-host" class="diag-input" aria-label="Имя хоста для диагностики"
+             placeholder="youtube.com" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
+    </div>
+
+    <div class="diag-grid">
+      <button type="button" id="diag-deep" aria-label="Глубокая проверка: стадии рукопожатия по целям">Глубокая проверка</button>
+      <button type="button" id="diag-route" aria-label="Тип маршрута к имени хоста">Тип маршрута</button>
+      <button type="button" id="diag-dns" aria-label="Сравнить системный DNS с DoH">DNS</button>
+      <button type="button" id="diag-egress" aria-label="Проверить адреса выхода резолверов">Выход резолверов</button>
+      <button type="button" id="diag-tcp16" aria-label="Проверить обрыв соединения по объёму">Обрыв по объёму</button>
+      <button type="button" id="diag-proxy" aria-label="Проверить Telegram-прокси сквозным запросом">Проверить прокси</button>
+      <button type="button" id="diag-speed" aria-label="Замерить скорость скачивания">Скорость</button>
+      <button type="button" id="diag-bundle" aria-label="Собрать архив поддержки и показать содержимое">Архив поддержки</button>
+    </div>
+
+    <!--
+      «Остановить всё» появляется только когда что-то идёт: постоянная серая
+      кнопка рядом с восемью рабочими читается как «выключено по умолчанию»,
+      и её перестают замечать. Тот же приём у кнопки подбора — во время
+      работы она становится остановкой.
+    -->
+    <button type="button" id="diag-cancel" class="vpn"
+            aria-label="Остановить все идущие проверки и подбор профиля"
+            style="display:none;margin-top:10px">Остановить всё</button>
+
+    <div class="diag-out" id="diag-out" aria-live="polite"></div>
+  </div>
+
+  <div class="card" id="env-card">
+    <div class="label" style="margin-bottom:8px">Проверки окружения</div>
+    <div class="hint" style="margin-bottom:10px">
+      Причина №1 «вчера работало, сегодня нет»: система выгрузила сервис,
+      отозвала разрешение или включился чужой VPN. Каждый пункт проверяется
+      фактом, а где можно — есть кнопка «исправить».
+    </div>
+
+    <button class="vpn" id="env-run" style="width:100%" aria-label="Проверить окружение">Проверить окружение</button>
+
+    <div class="check" id="env-list"></div>
+    <div class="verdict" id="env-note"></div>
   </div>
 
   <div class="card">
     <div class="label" style="margin-bottom:8px">Лог</div>
+    <div style="display:flex;gap:8px;margin-bottom:10px">
+      <button class="vpn" id="log-load" style="flex:1;min-height:48px" aria-label="Загрузить журнал из памяти">Загрузить из памяти</button>
+      <button class="vpn" id="log-clear" style="flex:1;min-height:48px" aria-label="Очистить журнал">Очистить</button>
+    </div>
     <div class="log" id="log"></div>
   </div>
 
@@ -615,6 +800,27 @@
     else if (msg.type === "tune-state") renderTuneState(msg);
     else if (msg.type === "zapret-presets") renderZapret(msg);
     else if (msg.type === "tgproxy") renderTgProxy(msg);
+    else if (msg.type === "diag.deep.result") renderDiagDeep(msg);
+    else if (msg.type === "diag.deep.progress") renderDiagProgress(msg);
+    else if (msg.type === "diag.probe.result") renderDiagProbe(msg);
+    else if (msg.type === "diag.tcp16.result") renderDiagTcp16(msg);
+    else if (msg.type === "diag.route.result") renderDiagRoute(msg);
+    else if (msg.type === "diag.dns.result") renderDiagDns(msg);
+    else if (msg.type === "diag.egress.result") renderDiagEgress(msg);
+    else if (msg.type === "diag.bundle.result") renderDiagBundle(msg);
+    else if (msg.type === "proxy.test.result") renderDiagProxy(msg);
+    else if (msg.type === "net.speed.result") renderDiagSpeed(msg);
+    else if (msg.type === "diag.cancel.result") renderDiagCancel(msg);
+    else if (msg.type === "env.check.result") renderEnvCheck(msg);
+    else if (msg.type === "env.fix.result") renderEnvFix(msg);
+    else if (msg.type === "logs.get.result") renderLogsGet(msg);
+    else if (msg.type === "logs.clear.result") renderLogsClear(msg);
+    else if (msg.type === "open.url.result") renderOpenUrl(msg);
+    else if (msg.type === "secret.regenerate.result") renderSecret(msg);
+    else if (msg.type === "clipboard.set.result") { /* у копирования нет своего экрана */ }
+    else if (msg.type === "tgproxy.settings.result") renderTgSettings(msg);
+    else if (msg.type === "relay.test.result") renderRelayTest(msg);
+    else if (msg.type === "cfproxy.check.result") renderCfPoolCheck(msg);
   };
 
   // Состояние Telegram-прокси и ссылка для Telegram.
@@ -632,6 +838,8 @@
 
     tgRunning = on;
     tgLink = msg.link || "";
+    tgRelay = msg.relay || "";
+    tgCfProxy = msg.cfProxy === undefined ? true : !!msg.cfProxy;
 
     if (btn) {
       btn.classList.toggle("on", on);
@@ -654,6 +862,84 @@
         note.textContent = "";
         note.className = "verdict";
       }
+    }
+
+    // Поля пути (свой релей, публичный пул) заполняем из состояния — но
+    // ТОЛЬКО когда человек их не правит. Иначе ответ сервиса затрёт ввод
+    // прямо под пальцем: `PushTgProxy` зовётся раз в секунду и после каждого
+    // действия, и поле «прыгало» бы назад.
+    syncTgPath(false);
+  }
+
+  // Заполнить поля пути значениями из C#, если человек их сейчас не меняет.
+  //
+  // force = true — заполнить принудительно (первый показ экрана).
+  function syncTgPath(force) {
+    var relay = document.getElementById("tg-relay");
+    var cf = document.getElementById("tg-cf");
+
+    if (relay && (force || document.activeElement !== relay)) relay.value = tgRelay;
+    if (cf && (force || document.activeElement !== cf)) cf.checked = tgCfProxy;
+  }
+
+  // ---- Свой релей и публичный пул
+  //
+  // Раньше это можно было задать только командой из adb: ключи
+  // `tg_proxy_relay` и `tg_proxy_cf` читает сервис, но полей в интерфейсе
+  // не существовало. Функция работала и была недостижима.
+
+  function tgPathNote(text, kind) {
+    var note = document.getElementById("tg-path-note");
+    if (!note) return;
+
+    note.textContent = text || "";
+    note.className = "verdict" + (kind ? " " + kind : "");
+  }
+
+  function renderTgSettings(msg) {
+    tgRelay = msg.relay || "";
+    tgCfProxy = !!msg.cfProxy;
+
+    syncTgPath(true);
+
+    if (msg.ok) {
+      tgPathNote("сохранено" + (tgRunning ? " · прокси перезапущен" : ""), "");
+    } else {
+      tgPathNote(msg.error || "не удалось сохранить", "bad");
+    }
+  }
+
+  function renderRelayTest(msg) {
+    var btn = document.getElementById("tg-relay-test");
+
+    if (btn) {
+      btn.textContent = "Проверить релей";
+      btn.disabled = false;
+    }
+
+    if (msg.ok) {
+      tgPathNote("релей работает · /apiws за " + (msg.ms || 0) + " мс", "ok");
+    } else {
+      tgPathNote("релей не прошёл: " + (msg.error || "нет ответа"), "bad");
+    }
+  }
+
+  function renderCfPoolCheck(msg) {
+    var btn = document.getElementById("tg-cf-check");
+
+    if (btn) {
+      btn.textContent = "Проверить пул";
+      btn.disabled = false;
+    }
+
+    // Пул — запасной путь. «0 рабочих» здесь не катастрофа: если свой релей
+    // задан и работает, пул и не нужен. Поэтому предупреждаем, а не пугаем.
+    if (msg.ok) {
+      tgPathNote("пул: рабочих " + (msg.working || 0) + " из " + (msg.total || 0), "ok");
+    } else {
+      tgPathNote("пул не отвечает" +
+                 (msg.total ? " (" + (msg.working || 0) + " из " + msg.total + ")" : "") +
+                 (msg.summary ? ": " + msg.summary : ""), "warn");
     }
   }
 
@@ -722,18 +1008,43 @@
   }
 
   function renderTune(msg) {
-    var btn = document.getElementById("tune-run");
     var detail = document.getElementById("tune-detail");
 
-    if (btn) {
-      btn.textContent = "Подобрать для этой сети";
-      btn.disabled = false;
-    }
+    // Кнопка возвращается и снова означает «Подобрать».
+    tuneSetRunning(false);
 
     if (detail) {
-      detail.className = "verdict " + (msg.ok ? "ok" : "bad");
+      // «Остановлено» — не ошибка: найденное показывается предупреждающим
+      // цветом, а настоящий провал остаётся красным. Иначе человек, нажавший
+      // «Остановить», читает «не удалось» и делает вывод, что обход не
+      // работает вовсе.
+      detail.className = msg.cancelled
+        ? "verdict warn"
+        : "verdict " + (msg.ok ? "ok" : "bad");
+
       detail.textContent = msg.detail || "";
     }
+  }
+
+  // Кнопка подбора: во время работы это «Остановить», и это ТОТ ЖЕ элемент.
+  // Второй кнопки нет намеренно — человек уже держит палец здесь, а новая
+  // кнопка рядом требует искать её глазами.
+  function tuneSetRunning(state) {
+    tuneRunning = state;
+
+    var btn = document.getElementById("tune-run");
+    if (!btn) return;
+
+    btn.disabled = false;
+    btn.textContent = state ? "Остановить" : "Подобрать для этой сети";
+
+    // Имя для скринридера: без него TalkBack прочитает «Остановить» без
+    // объекта — «остановить что?». У обычной подписи объекта хватает, у
+    // «Остановить» — нет.
+    if (state) btn.setAttribute("aria-label", "Остановить подбор профиля");
+    else btn.removeAttribute("aria-label");
+
+    diagUpdateCancel();
   }
 
   function renderBundle(msg) {
@@ -836,6 +1147,570 @@
     });
   }
 
+  // ---- Диагностика
+  //
+  // Восемь действий диагностики работают в C# (Diag/*Bridge.cs), но из
+  // интерфейса были недоступны: вызвать их можно было только через
+  // `adb shell am broadcast`. Здесь — экран, который их показывает.
+  //
+  // ПРАВИЛО ВОЗВРАТА КНОПКИ. Ранний `return` в фоновой операции оставляет
+  // кнопку в «…» навсегда — на Android это уже случилось с `tune.run`.
+  // Поэтому у каждой кнопки ровно два пути назад: `diagDone` (пришёл любой
+  // ответ, включая `ok:false` и ошибку) и страховочный таймер `diagArm`
+  // (ответа нет вовсе). Оба идут через `diagPending`, третьего состояния нет.
+
+  var diagPending = {};
+
+  // Идёт перебор профиля. Живёт здесь, а не у кнопки подбора, потому что от
+  // него зависит общая кнопка «Остановить всё» в карточке диагностики:
+  // перебор — такая же долгая операция, и гасить его надо тем же действием.
+  var tuneRunning = false;
+
+  // Запас сверх настоящих таймаутов в C#. Ответ приходит раньше; таймер —
+  // последняя страховка, а не «ожидаемое время работы».
+  var DIAG_BUDGET = {
+    "diag.deep": 90000,    // 6 целей, 3 потока, до 6 с на стадию
+    "diag.route": 40000,   // три соединения по 8 с
+    "diag.dns": 30000,
+    "diag.egress": 35000,  // UDP 2.5 с + ожидание DoH 8 с
+    "diag.tcp16": 45000,
+    "proxy.test": 70000,   // чтение ответа до 45 с
+    "net.speed": 80000,    // бюджет 25 с, плюс запасной замер напрямую
+    "diag.bundle": 45000
+  };
+
+  var DIAG_WAIT = {
+    "diag.deep": "идёт проверка целей, это занимает до минуты…",
+    "diag.route": "открываю TCP и TLS, это занимает до 20 секунд…",
+    "diag.dns": "сравниваю системный DNS с DoH…",
+    "diag.egress": "спрашиваю адреса выхода резолверов…",
+    "diag.tcp16": "проверяю обрыв по объёму…",
+    "proxy.test": "сквозной запрос к Telegram, до минуты…",
+    "net.speed": "качаю 2 МБ, до минуты…",
+    "diag.bundle": "собираю архив…"
+  };
+
+  // Вердикты DNS словами. Значения приходят из `DnsCheck.Judge`, и
+  // показывать их как есть (`differs`, `no-doh`) значит заставить человека
+  // гадать. `differs` отделён от `stub` намеренно: у крупных сайтов geo-DNS.
+  var DIAG_DNS_VERDICTS = {
+    "ok": "совпадает — подмены не видно",
+    "differs": "адреса разные — обычно geo-DNS, а не подмена",
+    "stub": "заглушка в ответе — DNS подменяют",
+    "no-system": "системный DNS не ответил",
+    "no-answer": "ни один резолвер не ответил",
+    "doh-unavailable": "DoH недоступен — сравнивать не с чем"
+  };
+
+  function diagNode(tag, cls, value) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (value !== undefined && value !== null && value !== "") node.textContent = String(value);
+    return node;
+  }
+
+  function diagHost() {
+    var field = document.getElementById("diag-host");
+    return field ? field.value.trim() : "";
+  }
+
+  function diagBegin(action, btnId, busyText) {
+    var btn = document.getElementById(btnId);
+    if (!btn) return null;
+
+    // Подпись запоминаем в атрибуте при первом нажатии: если ответ не
+    // придёт и таймер вернёт кнопку, второй раз она восстановится уже из
+    // сохранённого текста, а не из «…».
+    if (!btn.getAttribute("data-label")) btn.setAttribute("data-label", btn.textContent);
+
+    var previous = diagPending[action];
+    if (previous && previous.timer) clearTimeout(previous.timer);
+
+    var entry = {
+      btn: btn,
+      label: btn.getAttribute("data-label"),
+      timer: 0
+    };
+
+    btn.disabled = true;
+    btn.textContent = busyText;
+    diagPending[action] = entry;
+
+    diagUpdateCancel();
+
+    return entry;
+  }
+
+  function diagDone(action) {
+    var entry = diagPending[action];
+    if (!entry) return false;
+
+    if (entry.timer) { clearTimeout(entry.timer); entry.timer = 0; }
+
+    entry.btn.disabled = false;
+    entry.btn.textContent = entry.label;
+
+    delete diagPending[action];
+
+    diagUpdateCancel();
+
+    return true;
+  }
+
+  // Общая кнопка «Остановить всё»: одна на все проверки и на подбор профиля.
+  //
+  // Почему одна, а не по кнопке на каждую проверку: пока проверок идёт две,
+  // остановить нужно обе, а гадать, какая из них виновата в тишине, человек
+  // не должен. Видимость зависит от того, есть ли что останавливать, —
+  // кнопка не висит включённой вхолостую.
+  function diagUpdateCancel() {
+    var btn = document.getElementById("diag-cancel");
+    if (!btn) return;
+
+    var busy = Object.keys(diagPending).length > 0 || tuneRunning;
+
+    btn.style.display = busy ? "" : "none";
+    btn.disabled = !busy;
+  }
+
+  function diagArm(action, budget) {
+    var entry = diagPending[action];
+    if (!entry) return;
+
+    entry.timer = setTimeout(function () {
+      // Ответ пришёл — `diagDone` уже снял таймер и удалил запись.
+      if (!diagPending[action]) return;
+
+      diagDone(action);
+
+      var out = diagClear("");
+      if (out) {
+        out.appendChild(diagNode("div", "diag-line warn",
+          "Проверка не ответила за " + Math.round(budget / 1000) +
+          " с. Попробуйте ещё раз — причина может быть в сети."));
+      }
+    }, budget);
+  }
+
+  function diagClear(title) {
+    var out = document.getElementById("diag-out");
+    if (!out) return null;
+
+    out.innerHTML = "";
+    if (title) out.appendChild(diagNode("div", "diag-head", title));
+
+    return out;
+  }
+
+  function diagNote(value, cls) {
+    return diagNode("div", "diag-line " + (cls || ""), value);
+  }
+
+  function diagTable(rows) {
+    var table = diagNode("div", "diag-table");
+
+    rows.forEach(function (row) {
+      var line = diagNode("div", "diag-row");
+      line.appendChild(diagNode("div", "n", row.name));
+      line.appendChild(diagNode("div", "v " + (row.cls || ""), row.value));
+      table.appendChild(line);
+    });
+
+    return table;
+  }
+
+  function diagAddresses(list) {
+    var items = list || [];
+    return items.length === 0 ? "нет ответа" : items.join(", ");
+  }
+
+  // Глубокая проверка: «цель → вердикт → время», под списком совет по первой
+  // проблемной цели. Совет берём у C#: он знает, какая техника лечит именно
+  // этот тип блокировки, и повторять это в разметке — второй источник правды.
+  function renderDiagDeep(msg) {
+    diagDone("diag.deep");
+
+    var out = diagClear("Глубокая проверка");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || "проверка не удалась", "bad"));
+      return;
+    }
+
+    var items = msg.items || [];
+
+    if (items.length === 0) {
+      out.appendChild(diagNote("ни одной цели проверить не удалось", "warn"));
+      return;
+    }
+
+    var rows = items.map(function (item) {
+      var word = item.ok ? "открывается" : "блокировка";
+      var shortText = item.short || item.kind || "";
+
+      return {
+        name: item.host || "?",
+        value: word + (shortText ? " · " + shortText : "") + " · " + (item.ms || 0) + " мс",
+        cls: item.ok ? "ok" : "bad"
+      };
+    });
+
+    out.appendChild(diagTable(rows));
+
+    if (msg.note) out.appendChild(diagNote(msg.note, ""));
+
+    var problem = null;
+
+    for (var i = 0; i < items.length; i++) {
+      if (!items[i].ok) { problem = items[i]; break; }
+    }
+
+    if (problem && problem.suggest) {
+      out.appendChild(diagNote("Совет для «" + (problem.host || "цели") + "»: " + problem.suggest, "warn"));
+    } else if (!problem) {
+      out.appendChild(diagNote("Все цели открываются — блокировки не видно", "ok"));
+    }
+  }
+
+  // Прогресс по целям. Кнопку здесь НЕ трогаем: терминальное сообщение
+  // вернёт её само, а промежуточное — только текст. Иначе быстрый прогресс
+  // «включал» бы кнопку посреди работы.
+  function renderDiagProgress(msg) {
+    if (!diagPending["diag.deep"]) return;
+
+    var out = document.getElementById("diag-out");
+    if (!out) return;
+
+    var line = document.getElementById("diag-progress");
+
+    if (!line) {
+      line = diagNode("div", "diag-line");
+      line.id = "diag-progress";
+      out.appendChild(line);
+    }
+
+    line.className = "diag-line";
+    line.textContent = "проверяю " + (msg.done || 0) + " из " + (msg.total || 0) +
+                       ": " + (msg.host || "") + " — " + (msg.short || "") +
+                       " (" + (msg.ms || 0) + " мс)";
+  }
+
+  function renderDiagProbe(msg) {
+    var out = diagClear("Проверка адреса");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.note || msg.error || "не удалось проверить адрес", "bad"));
+      return;
+    }
+
+    out.appendChild(diagNode("div", "diag-big " + (msg.blocked ? "bad" : "ok"),
+      msg.blocked ? "блокировка" : "открывается"));
+
+    if (msg.reason) out.appendChild(diagNote(msg.reason, ""));
+    if (msg.status) out.appendChild(diagNote("HTTP " + msg.status + " · " + (msg.ms || 0) + " мс", ""));
+    if (msg.redirectTo) out.appendChild(diagNote("перенаправление: " + msg.redirectTo, "warn"));
+  }
+
+  function renderDiagTcp16(msg) {
+    diagDone("diag.tcp16");
+
+    var out = diagClear("Обрыв по объёму");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || msg.verdict || "проверка не удалась", "bad"));
+      return;
+    }
+
+    var cls = msg.detected > 0 ? "bad" : (msg.timedOut > 0 ? "warn" : "ok");
+
+    out.appendChild(diagNote(msg.verdict || "", cls));
+    out.appendChild(diagNote("прошли " + (msg.passed || 0) + " из " + (msg.total || 0) +
+                             " · таймаутов " + (msg.timedOut || 0) +
+                             " · обрывов " + (msg.detected || 0) +
+                             (msg.ms ? " · " + msg.ms + " мс" : ""), ""));
+
+    var rows = (msg.items || []).map(function (item) {
+      var word = item.kind === "Ok" ? "прошло"
+               : item.kind === "Detected" ? "обрыв"
+               : item.kind === "Timeout" ? "таймаут"
+               : (item.kind || "неизвестно");
+
+      return {
+        name: (item.id || item.ip || "?") + (item.id && item.ip ? " · " + item.ip : ""),
+        value: word + " · " + fmtBytes(item.bytes) + " · " + (item.ms || 0) + " мс",
+        cls: item.kind === "Ok" ? "ok" : (item.kind === "Detected" ? "bad" : "warn")
+      };
+    });
+
+    if (rows.length > 0) out.appendChild(diagTable(rows));
+    if (msg.source) out.appendChild(diagNote("источник целей: " + msg.source, ""));
+  }
+
+  function renderDiagRoute(msg) {
+    diagDone("diag.route");
+
+    var out = diagClear("Тип маршрута");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || "не удалось проверить маршрут", "bad"));
+      return;
+    }
+
+    var kind = msg.kind || "";
+    var cls = kind === "Works" ? "ok"
+            : (kind === "SniFilter" || kind === "TlsBlocked") ? "warn"
+            : "bad";
+
+    out.appendChild(diagNode("div", "diag-big " + cls, kind || "вердикт"));
+
+    if (msg.russian) out.appendChild(diagNote(msg.russian, cls));
+    if (msg.suggest) out.appendChild(diagNote("Что делать: " + msg.suggest, "warn"));
+
+    var rows = [];
+
+    if (msg.ip) rows.push({ name: "адрес", value: msg.ip + (msg.port ? ":" + msg.port : "") });
+    rows.push({ name: "TCP", value: msg.tcpOk ? "соединяется" : "не открывается", cls: msg.tcpOk ? "ok" : "bad" });
+
+    if (msg.tcpOk) {
+      rows.push({
+        name: "TLS со своим именем",
+        value: msg.rightOk ? "поднимается" : "не поднимается",
+        cls: msg.rightOk ? "ok" : "bad"
+      });
+    }
+
+    if (msg.rtt) rows.push({ name: "отклик", value: msg.rtt + " мс" });
+
+    out.appendChild(diagTable(rows));
+
+    if (msg.reason) out.appendChild(diagNote(msg.reason, ""));
+  }
+
+  function renderDiagDns(msg) {
+    diagDone("diag.dns");
+
+    var out = diagClear("DNS");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || "проверка DNS не удалась", "bad"));
+      return;
+    }
+
+    var verdict = msg.verdict || "";
+    var cls = verdict === "ok" ? "ok"
+            : (verdict === "stub" || msg.suspicious) ? "bad"
+            : "warn";
+
+    out.appendChild(diagTable([
+      { name: "системный DNS", value: diagAddresses(msg.system), cls: (msg.system || []).length ? "" : "bad" },
+      { name: "DoH", value: diagAddresses(msg.doh), cls: (msg.doh || []).length ? "" : "bad" },
+      { name: "вердикт", value: DIAG_DNS_VERDICTS[verdict] || verdict || "неизвестно", cls: cls }
+    ]));
+
+    if (msg.reason) out.appendChild(diagNote(msg.reason, ""));
+    if (msg.note) out.appendChild(diagNote(msg.note, ""));
+  }
+
+  function renderDiagEgress(msg) {
+    diagDone("diag.egress");
+
+    var out = diagClear("Выход резолверов");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || "проверка не удалась", "bad"));
+      return;
+    }
+
+    var intercepted = !!msg.collision || !!msg.dohConfirms;
+
+    out.appendChild(diagNote(
+      intercepted ? "перехват DNS виден: резолверы выходят не оттуда, откуда должны"
+                  : "перехвата не видно: адреса выхода совпадают с ожидаемыми",
+      intercepted ? "bad" : "ok"));
+
+    if (msg.summary) out.appendChild(diagNote(msg.summary, ""));
+
+    var rows = (msg.resolvers || []).map(function (item) {
+      return {
+        name: item.name || item.server || "?",
+        value: "UDP " + (item.udpEgress || "нет ответа") +
+               " / DoH " + (item.dohEgress || "нет ответа") +
+               " · " + (item.sameSubnet ? "одна подсеть" : "разные подсети"),
+        cls: item.sameSubnet ? "" : "warn"
+      };
+    });
+
+    if (rows.length > 0) out.appendChild(diagTable(rows));
+    if (msg.note) out.appendChild(diagNote(msg.note, ""));
+  }
+
+  function renderDiagProxy(msg) {
+    diagDone("proxy.test");
+
+    var out = diagClear("Проверка Telegram-прокси");
+    if (!out) return;
+
+    var tail = "за " + (msg.ms || 0) + " мс" +
+               (msg.port ? " · порт " + msg.port : "") +
+               (msg.viaSocks ? " · через обход" : " · напрямую");
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || "прокси не ответил", "bad"));
+      out.appendChild(diagNote(tail, ""));
+      return;
+    }
+
+    out.appendChild(diagNode("div", "diag-big ok", msg.answer || "ответ получен"));
+    out.appendChild(diagNote(tail, ""));
+  }
+
+  function renderDiagSpeed(msg) {
+    diagDone("net.speed");
+
+    var out = diagClear("Скорость");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || msg.note || "замер не удался", "bad"));
+      return;
+    }
+
+    out.appendChild(diagNode("div", "diag-big ok",
+      Number(msg.mbps || 0).toFixed(1) + " Мбит/с"));
+
+    out.appendChild(diagNote("скачано " + fmtBytes(msg.bytes) + " за " + (msg.ms || 0) + " мс" +
+      (msg.viaVpn ? " · через обход" : " · напрямую"), ""));
+
+    if (msg.host) out.appendChild(diagNote("источник: " + msg.host, ""));
+    if (msg.note) out.appendChild(diagNote(msg.note, ""));
+  }
+
+  function renderDiagBundle(msg) {
+    diagDone("diag.bundle");
+
+    var out = diagClear("Архив поддержки");
+    if (!out) return;
+
+    if (!msg.ok) {
+      out.appendChild(diagNote(msg.error || msg.note || "архив не собрался", "bad"));
+      return;
+    }
+
+    out.appendChild(diagNode("div", "diag-big ok", fmtBytes(msg.size)));
+    out.appendChild(diagNote("файлов: " + (msg.files || 0) + " · " + (msg.path || ""), ""));
+
+    var rows = (msg.items || []).map(function (item) {
+      return { name: item.name || "?", value: fmtBytes(item.size) };
+    });
+
+    if (rows.length > 0) out.appendChild(diagTable(rows));
+    if (msg.note) out.appendChild(diagNote(msg.note, ""));
+  }
+
+  // Ответ на «Остановить всё». Экран НЕ чистим: если человек остановил одну
+  // проверку, результат соседней ему ещё нужен, а «остановлено» — это строка,
+  // а не новый экран.
+  //
+  // Пустой список `cancelled` — не поломка и не молчание: это честный ответ
+  // «отменять было нечего». Молчать здесь нельзя, иначе нажатие выглядит как
+  // мёртвая кнопка, и человек жмёт её ещё пять раз.
+  function renderDiagCancel(msg) {
+    var names = msg.cancelled || [];
+
+    diagUpdateCancel();
+
+    var out = document.getElementById("diag-out");
+    if (!out) return;
+
+    if (names.length === 0) {
+      out.appendChild(diagNote(msg.note || "нечего отменять", "warn"));
+      return;
+    }
+
+    out.appendChild(diagNote("останавливаю: " + names.join(", "), "warn"));
+  }
+
+  // Запуск одной проверки. Имя хоста нужно не всем: «обрыв по объёму»,
+  // «выход резолверов», прокси и скорость от него не зависят, а пустое поле
+  // для глубокой проверки означает «встроенные цели» — это не ошибка ввода.
+  function diagStart(action, btnId, busyText) {
+    var host = diagHost();
+
+    if ((action === "diag.route" || action === "diag.dns") && host.length === 0) {
+      var out = diagClear("");
+      if (out) out.appendChild(diagNote("Сначала введите имя хоста — например youtube.com", "warn"));
+
+      var field = document.getElementById("diag-host");
+      if (field) field.focus();
+
+      // Кнопку не трогали — она осталась нажимаемой. Это не «зависла».
+      return;
+    }
+
+    if (!diagBegin(action, btnId, busyText)) return;
+
+    var payload = {};
+
+    if (action === "diag.deep") {
+      if (host.length > 0) payload.hosts = [host];
+    } else if (action === "diag.route" || action === "diag.dns") {
+      payload.host = host;
+    } else if (action === "diag.tcp16") {
+      payload.count = 6;
+    } else if (action === "net.speed") {
+      payload.mb = 2;
+    }
+
+    var box = diagClear("");
+    if (box) box.appendChild(diagNote(DIAG_WAIT[action] || "идёт проверка…", "warn"));
+
+    send(action, payload);
+
+    diagArm(action, DIAG_BUDGET[action] || 45000);
+  }
+
+  [
+    { id: "diag-deep", action: "diag.deep", busy: "Проверяю…" },
+    { id: "diag-route", action: "diag.route", busy: "Проверяю…" },
+    { id: "diag-dns", action: "diag.dns", busy: "Проверяю…" },
+    { id: "diag-egress", action: "diag.egress", busy: "Проверяю…" },
+    { id: "diag-tcp16", action: "diag.tcp16", busy: "Проверяю…" },
+    { id: "diag-proxy", action: "proxy.test", busy: "Проверяю…" },
+    { id: "diag-speed", action: "net.speed", busy: "Замеряю…" },
+    { id: "diag-bundle", action: "diag.bundle", busy: "Собираю…" }
+  ].forEach(function (item) {
+    var btn = document.getElementById(item.id);
+    if (!btn) return;
+
+    btn.addEventListener("click", function () {
+      diagStart(item.action, item.id, item.busy);
+    });
+  });
+
+  // Общая остановка. `what` не передаём: гасим всё, что сейчас идёт, — в этом
+  // и смысл кнопки. Ответ `diag.cancel.result` придёт всегда, даже когда
+  // отменять нечего, и вернёт кнопку по `diagUpdateCancel`.
+  var diagCancelButton = document.getElementById("diag-cancel");
+
+  if (diagCancelButton) {
+    diagCancelButton.addEventListener("click", function () {
+      diagCancelButton.disabled = true;
+
+      send("diag.cancel");
+
+      // Страховка на случай моста, который ещё не умеет отмену и не пришлёт
+      // своего терминального сообщения: иначе кнопка останется выключенной
+      // и будет выглядеть сломанной.
+      setTimeout(diagUpdateCancel, 4000);
+    });
+  }
+
   document.getElementById("power").addEventListener("click", function () {
     if (busy) return;
 
@@ -852,6 +1727,8 @@
 
   var tgRunning = false;
   var tgLink = "";
+  var tgRelay = "";
+  var tgCfProxy = true;
 
   var tgBtn = document.getElementById("tg-run");
 
@@ -898,6 +1775,69 @@
       blockQuic: !!document.getElementById("block-quic").checked
     });
   }
+
+  // ---- Свой релей и публичный пул: сохранение и проверки
+  //
+  // Сохраняем по `change`, а не по кнопке: на телефоне кнопка «Сохранить»
+  // для одного поля — лишний шаг, а `change` приходит ровно тогда, когда
+  // человек закончил ввод.
+  document.getElementById("tg-relay").addEventListener("change", function () {
+    send("tgproxy.settings", {
+      relay: document.getElementById("tg-relay").value,
+      cfProxy: !!document.getElementById("tg-cf").checked
+    });
+  });
+
+  document.getElementById("tg-cf").addEventListener("change", function () {
+    send("tgproxy.settings", {
+      relay: document.getElementById("tg-relay").value,
+      cfProxy: !!document.getElementById("tg-cf").checked
+    });
+  });
+
+  // Проверки. Обе кнопки блокируются на время работы и возвращаются ЛЮБЫМ
+  // ответом (render*), а таймер — последняя страховка, если ответа нет
+  // вовсе. Правило проекта: ранний `return` в фоновой операции оставляет
+  // кнопку в «…» навсегда.
+  document.getElementById("tg-relay-test").addEventListener("click", function () {
+    var btn = document.getElementById("tg-relay-test");
+    var relay = document.getElementById("tg-relay").value;
+
+    if (!relay.trim()) {
+      tgPathNote("сначала впишите адрес релея", "warn");
+      return;
+    }
+
+    btn.textContent = "Проверяю…";
+    btn.disabled = true;
+    tgPathNote("поднимаю TCP, TLS и WebSocket до релея…", "warn");
+
+    send("relay.test", { relay: relay });
+
+    window.setTimeout(function () {
+      if (!btn.disabled) return;
+      btn.textContent = "Проверить релей";
+      btn.disabled = false;
+      tgPathNote("релей не ответил за отведённое время", "bad");
+    }, 45000);
+  });
+
+  document.getElementById("tg-cf-check").addEventListener("click", function () {
+    var btn = document.getElementById("tg-cf-check");
+
+    btn.textContent = "Проверяю…";
+    btn.disabled = true;
+    tgPathNote("перебираю публичные домены, это занимает до полуминуты…", "warn");
+
+    send("cfproxy.check");
+
+    window.setTimeout(function () {
+      if (!btn.disabled) return;
+      btn.textContent = "Проверить пул";
+      btn.disabled = false;
+      tgPathNote("пул не ответил за отведённое время", "warn");
+    }, 60000);
+  });
 
   document.getElementById("port").addEventListener("change", save);
   document.getElementById("delay").addEventListener("change", save);
@@ -965,8 +1905,30 @@
     var btn = document.getElementById("tune-run");
     var detail = document.getElementById("tune-detail");
 
-    btn.textContent = "Перебираю…";
-    btn.disabled = true;
+    // Второе нажатие во время перебора = остановка.
+    //
+    // Одна кнопка, два смысла: «Подобрать» и «Остановить» — это состояние
+    // перебора, а не два элемента. Раньше кнопка на время работы просто
+    // выключалась, и прекратить перебор можно было только закрытием
+    // приложения — вместе с уже найденным.
+    if (tuneRunning) {
+      btn.disabled = true;
+      btn.textContent = "Останавливаю…";
+      btn.setAttribute("aria-label", "Идёт остановка подбора профиля");
+
+      if (detail) {
+        detail.className = "verdict warn";
+        detail.textContent = "останавливаю, найденное покажу…";
+      }
+
+      // `what` — имя перебора в реестре длинных операций. Ответ придёт
+      // обычным сообщением `tune` с `cancelled: true`, и кнопку вернёт
+      // `renderTune`.
+      send("diag.cancel", { what: "tune.run" });
+      return;
+    }
+
+    tuneSetRunning(true);
 
     if (detail) {
       detail.className = "verdict warn";
@@ -984,10 +1946,9 @@
     // мертва до перезапуска приложения, причём перебора не идёт.
     // Таймер с запасом: перебор честно долгий, ответ всё равно перебьёт его.
     setTimeout(function () {
-      if (!btn.disabled) return;
+      if (!tuneRunning) return;
 
-      btn.textContent = "Подобрать для этой сети";
-      btn.disabled = false;
+      tuneSetRunning(false);
 
       if (detail && detail.className.indexOf("warn") >= 0) {
         detail.className = "verdict";
@@ -999,6 +1960,179 @@
   document.getElementById("tune-auto").addEventListener("change", function () {
     send("tune.auto", { enabled: !!document.getElementById("tune-auto").checked });
   });
+
+  // ---- Проверки окружения
+
+  function renderEnvCheck(msg) {
+    var list = document.getElementById("env-list");
+    var note = document.getElementById("env-note");
+    var btn = document.getElementById("env-run");
+
+    if (btn) { btn.disabled = false; btn.textContent = "Проверить окружение"; }
+
+    if (!list) return;
+
+    list.innerHTML = "";
+
+    if (!msg.ok) {
+      if (note) { note.className = "verdict bad"; note.textContent = msg.error || "проверка не удалась"; }
+      return;
+    }
+
+    var items = msg.items || [];
+    var bad = 0;
+
+    items.forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = "row2";
+
+      var left = document.createElement("div");
+      left.className = "prov";
+      left.style.flex = "1";
+
+      var head = document.createElement("div");
+
+      var icon = document.createElement("span");
+      icon.className = item.ok ? "ok" : "bad";
+      icon.textContent = item.ok ? "✓ " : "✗ ";
+
+      head.appendChild(icon);
+      head.appendChild(document.createTextNode(item.title || item.id || "?"));
+
+      var detail = document.createElement("div");
+      detail.className = "hint";
+      detail.textContent = item.detail || "";
+
+      left.appendChild(head);
+      left.appendChild(detail);
+      row.appendChild(left);
+
+      if (!item.ok) bad++;
+
+      // Кнопка «исправить» — только там, где C# сказал, ЧТО нажать. Для
+      // движка и архитектуры её нет: это не настройка, а состояние сборки.
+      if (item.fix) {
+        var fix = document.createElement("button");
+        fix.className = "vpn";
+        fix.style.minHeight = "48px";
+        fix.style.padding = "10px 14px";
+        fix.style.whiteSpace = "nowrap";
+        fix.textContent = item.fix;
+        fix.setAttribute("aria-label", item.fix + ": " + (item.title || item.id || ""));
+        fix.addEventListener("click", function () { send("env.fix", { id: item.id }); });
+
+        row.appendChild(fix);
+      }
+
+      list.appendChild(row);
+    });
+
+    if (note) {
+      note.className = "verdict " + (bad === 0 ? "ok" : "warn");
+      note.textContent = bad === 0 ? "всё в порядке" : ("проблем: " + bad + " — нажмите «исправить»");
+    }
+  }
+
+  function renderEnvFix(msg) {
+    var note = document.getElementById("env-note");
+    if (!note) return;
+
+    if (!msg.ok) {
+      note.className = "verdict bad";
+      note.textContent = msg.error || "не удалось открыть настройки";
+      return;
+    }
+
+    note.className = "verdict";
+    note.textContent = "открыл настройки — исправьте там и нажмите «Проверить окружение» снова";
+  }
+
+  // ---- Журнал
+
+  function renderLogsGet(msg) {
+    var log = document.getElementById("log");
+    if (!log) return;
+
+    log.innerHTML = "";
+
+    (msg.lines || []).forEach(function (line) {
+      var div = document.createElement("div");
+
+      if (line.indexOf("WARN") >= 0) div.className = "w";
+      if (line.indexOf("ERROR") >= 0) div.className = "e";
+
+      div.textContent = line;
+      log.appendChild(div);
+    });
+
+    while (log.childNodes.length > 200) log.removeChild(log.firstChild);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function renderLogsClear(msg) {
+    var log = document.getElementById("log");
+    if (!log) return;
+
+    log.innerHTML = "";
+
+    var div = document.createElement("div");
+    div.textContent = "— журнал очищен —";
+    log.appendChild(div);
+  }
+
+  // ---- Служебные ответы без своего экрана
+
+  function renderOpenUrl(msg) {
+    if (msg && msg.ok) return;
+    appendLog("открыть ссылку не вышло: " + ((msg && msg.error) || "неизвестная причина"));
+  }
+
+  function renderSecret(msg) {
+    if (msg && msg.ok) {
+      appendLog("секрет Telegram-прокси сменён" +
+                (msg.port ? " · порт " + msg.port : "") +
+                (msg.note ? " · " + msg.note : ""));
+    } else {
+      appendLog("сменить секрет не удалось: " + ((msg && msg.error) || "неизвестная причина"));
+    }
+  }
+
+  var envRun = document.getElementById("env-run");
+
+  if (envRun) {
+    envRun.addEventListener("click", function () {
+      envRun.disabled = true;
+      envRun.textContent = "Проверяю…";
+
+      var list = document.getElementById("env-list");
+      if (list) list.innerHTML = "";
+
+      var note = document.getElementById("env-note");
+      if (note) { note.className = "verdict"; note.textContent = ""; }
+
+      send("env.check");
+
+      // Страховка: если ответ почему-то не придёт, кнопка не должна остаться
+      // мёртвой до перезапуска приложения.
+      setTimeout(function () {
+        if (!envRun.disabled) return;
+        envRun.disabled = false;
+        envRun.textContent = "Проверить окружение";
+      }, 10000);
+    });
+  }
+
+  var logLoad = document.getElementById("log-load");
+
+  if (logLoad) {
+    logLoad.addEventListener("click", function () { send("logs.get"); });
+  }
+
+  var logClear = document.getElementById("log-clear");
+
+  if (logClear) {
+    logClear.addEventListener("click", function () { send("logs.clear"); });
+  }
 
   send("ready");
   send("apps.list");

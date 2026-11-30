@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 using Android.App;
@@ -157,6 +158,42 @@ namespace AutoZapret.Android
 
         /// <summary>Прокси, который поднят внутри сервиса — чтобы UI видел счётчики.</summary>
         public static Socks5Proxy Running { get; private set; }
+
+        // ------------------------------------ что ФАКТИЧЕСКИ применено к туннелю
+
+        /// <summary>
+        /// Режим приложений, применённый к РАБОТАЮЩЕМУ туннелю.
+        ///
+        /// ПОЧЕМУ ЭТО ОТДЕЛЬНОЕ ПОЛЕ, А НЕ ЧТЕНИЕ НАСТРОЕК.
+        /// Правила VpnService фиксируются в момент `Establish()` и живут до
+        /// перезапуска туннеля. Смена режима в настройках работающий туннель не
+        /// меняет — это проверено на телефоне:
+        ///   `ip route get 1.1.1.1 uid 10250` → всё ещё физическая сеть,
+        ///   `ip route get 1.1.1.1 uid 2000`  → всё ещё tun0,
+        /// то есть режим остался `except`, хотя в настройках уже стоял `all`.
+        /// STATE при этом читал настройки и отвечал «режим приложений=all» —
+        /// отчёт врал о том, что реально происходит с трафиком.
+        ///
+        /// Пустая строка — туннель не поднят, применять было нечего.
+        /// </summary>
+        public static string AppliedAppMode { get; private set; } = "";
+
+        /// <summary>
+        /// Список, фактически применённый к туннелю.
+        ///
+        /// Массив создаётся заново при каждом старте и после этого не меняется,
+        /// поэтому читать его из другого потока (broadcast STATE) безопасно:
+        /// присваивание ссылки атомарно, а содержимое не мутируется.
+        /// </summary>
+        public static string[] AppliedAppList { get; private set; } = new string[0];
+
+        /// <summary>
+        /// Причина, по которой последний запуск VPN не состоялся (пустой `only`,
+        /// не удалось поднять туннель и т.п.). Живёт до следующего успешного
+        /// старта: STATE обязан её называть, иначе «не включается» выглядит как
+        /// немая кнопка.
+        /// </summary>
+        public static string LastStartProblem { get; private set; } = "";
 
         /// <summary>Куда писать строки лога для интерфейса (ставит MainActivity).</summary>
         public static Action<string> LogSink;
@@ -354,6 +391,42 @@ namespace AutoZapret.Android
 
             int port = prefs.GetInt("port", 1080);
 
+            // ---- какие приложения пускать в туннель
+            //
+            // Читаем и ПРОВЕРЯЕМ ДО запуска прокси, прогрева и движка: отказ
+            // должен стоить ноль. Иначе «не включили» успевает поднять SOCKS5,
+            // снять ClientHello и запустить ciadpi, а потом всё это гасится —
+            // снаружи это выглядит как мигание обхода.
+            string mode = AppSelection.LoadMode(this);
+
+            List<string> skipped = new List<string>();
+            List<string> selected = mode == AppSelection.ModeAll
+                ? new List<string>()
+                : AppSelection.ResolveInstalled(this, AppSelection.LoadApps(this), skipped);
+
+            foreach (string missing in skipped)
+                LogLine("приложение " + missing + " не найдено, пропущено");
+
+            // «Только выбранные» без единого применимого приложения — это НЕ
+            // «весь телефон».
+            //
+            // Раньше здесь стояло `mode = ModeAll`, и человек, выбравший узкий
+            // туннель и ещё не успевший отметить приложения, получал
+            // противоположное: весь телефон шёл через VPN. Для split tunneling
+            // это худший исход — именно ради «банк не пускать через обход»
+            // режим и существует. Поэтому отказываемся включать VPN и говорим
+            // причину: журнал, уведомление, STATE.
+            if (mode == AppSelection.ModeOnly && selected.Count == 0)
+            {
+                int wanted = AppSelection.LoadApps(this).Count;
+
+                AbortStart(wanted == 0
+                    ? "режим «только выбранные», но ни одно приложение не выбрано"
+                    : "режим «только выбранные», но ни одно из выбранных приложений не найдено");
+
+                return;
+            }
+
             _proxy = new Socks5Proxy();
             _proxy.Config.Port = port;
             _proxy.Config.DelayMs = prefs.GetInt("delay", 0);
@@ -409,8 +482,7 @@ namespace AutoZapret.Android
 
             if (error != null)
             {
-                LogLine("SOCKS5 не запустился: " + error);
-                StopSelf();
+                AbortStart("SOCKS5 не запустился: " + error);
                 return;
             }
 
@@ -504,11 +576,16 @@ namespace AutoZapret.Android
             }
 
             // ---- какие приложения пускать в туннель
-            string mode = AppSelection.LoadMode(this);
-            System.Collections.Generic.HashSet<string> selected = AppSelection.LoadApps(this);
-
-            if (mode == AppSelection.ModeOnly && selected.Count == 0)
-                mode = AppSelection.ModeAll;   // «только выбранные» без выбора = весь телефон
+            //
+            // `mode` и `selected` уже проверены в начале старта: сюда доходят
+            // только реально установленные приложения, а `only` без единого
+            // применимого пакета до этой точки не доживает (см. AbortStart).
+            //
+            // `applied` — то, что Builder ПРИНЯЛ. Он может отказать и на
+            // существующем пакете (например, пакет удалили между проверкой и
+            // этим вызовом), поэтому применяемым считаем ровно добавленное, а
+            // не «что было в настройках».
+            List<string> applied = new List<string>();
 
             if (mode == AppSelection.ModeOnly)
             {
@@ -516,8 +593,18 @@ namespace AutoZapret.Android
                 // иначе SOCKS-соединение к 127.0.0.1 уйдёт в собственный туннель.
                 foreach (string package in selected)
                 {
-                    try { builder.AddAllowedApplication(package); }
-                    catch { }
+                    try
+                    {
+                        builder.AddAllowedApplication(package);
+                        applied.Add(package);
+                    }
+                    catch (Exception ex)
+                    {
+                        // Не падаем (пакет мог исчезнуть — это нормально), но и
+                        // не молчим: иначе приложение тихо остаётся вне туннеля,
+                        // и человек ищет причину в технике обхода.
+                        LogLine("приложение " + package + " не добавлено в туннель: " + ex.GetType().Name);
+                    }
                 }
             }
             else
@@ -530,10 +617,28 @@ namespace AutoZapret.Android
                 {
                     foreach (string package in selected)
                     {
-                        try { builder.AddDisallowedApplication(package); }
-                        catch { }
+                        try
+                        {
+                            builder.AddDisallowedApplication(package);
+                            applied.Add(package);
+                        }
+                        catch (Exception ex)
+                        {
+                            LogLine("приложение " + package + " не исключено из туннеля: " + ex.GetType().Name);
+                        }
                     }
                 }
+            }
+
+            // Белый список, из которого не удалось добавить ни одного пакета,
+            // Android трактует как «ограничений нет» — то есть пустит в туннель
+            // ВЕСЬ телефон. Это ровно та подмена смысла, от которой мы ушли на
+            // входе; здесь ловим её повторно, потому что между проверкой и этим
+            // местом пакет мог быть удалён.
+            if (mode == AppSelection.ModeOnly && applied.Count == 0)
+            {
+                AbortStart("ни одно выбранное приложение не удалось добавить в туннель");
+                return;
             }
 
             if (Build.VERSION.SdkInt >= BuildVersionCodes.Q)
@@ -543,10 +648,9 @@ namespace AutoZapret.Android
 
             if (_tun == null)
             {
-                LogLine("VPN не разрешён системой");
-                StopUnderlyingWatch();
-                _proxy.Stop();
-                StopSelf();
+                // Причина та же, что и у остальных отказов: система не дала
+                // поднять туннель (разрешение отозвано, политика прошивки).
+                AbortStart("система не разрешила VPN (проверьте разрешение в настройках)");
                 return;
             }
 
@@ -581,6 +685,18 @@ namespace AutoZapret.Android
             IsRunning = true;
             Running = _proxy;
 
+            // Запоминаем ПРИМЕНЁННОЕ, а не прочитанное из настроек.
+            //
+            // С этого момента и до остановки туннеля это единственная правда о
+            // том, что происходит с трафиком: правила VpnService зафиксированы
+            // в Establish(). Настройки могут поменяться в любой момент, и STATE
+            // обязан отличать «записано» от «действует» — иначе он говорит
+            // «весь телефон», пока трафик идёт по старому режиму (проверено на
+            // телефоне: `ip route get` показывал прежний маршрут).
+            AppliedAppMode = mode;
+            AppliedAppList = applied.ToArray();
+            LastStartProblem = "";
+
             _thread = new Thread(delegate () { TunnelLoop(_tun.Fd, config); })
             {
                 IsBackground = true,
@@ -592,7 +708,10 @@ namespace AutoZapret.Android
             StartHevLogReader(hevLog);
 
             LogLine("VPN включён: tun → SOCKS5 127.0.0.1:" + port + ", " + _proxy.Config.Describe() +
-                    ", режим приложений: " + mode +
+                    ", режим приложений: " + AppSelection.DescribeMode(mode) +
+                    (mode == AppSelection.ModeAll
+                        ? ""
+                        : ", применимо " + applied.Count + " из " + selected.Count) +
                     (tunnel6 != null ? ", IPv6 внутри туннеля" : ", IPv6 нет в сети — только IPv4"));
 
             // Telegram-прокси нужен и в режиме VPN: он решает другую задачу
@@ -605,6 +724,63 @@ namespace AutoZapret.Android
             StartTgProxy(prefs);
 
             NotifyState();
+        }
+
+        /// <summary>
+        /// Отказаться запускать VPN и назвать причину ВЕЗДЕ, где её ищут:
+        /// журнал, уведомление (его видно в шторке), `STATE`, интерфейс.
+        ///
+        /// Зачем не просто `LogLine`. Раньше «не удалось» жило только в
+        /// журнале, который никто не открывает: человек видел, что обход не
+        /// включился, и не знал почему. Причина обязана дойти до поверхности.
+        ///
+        /// Почему сначала снимаем уведомление, а потом ставим новое: при
+        /// отказе сервис обязан перестать быть foreground (иначе висит
+        /// «Обход включён» при выключенном обходе), но причину всё равно надо
+        /// показать — поэтому уведомление одно, с честным текстом.
+        /// </summary>
+        private void AbortStart(string reason)
+        {
+            LastStartProblem = reason;
+
+            // Применять нечего: туннеля нет, значит и «применённого режима» нет.
+            AppliedAppMode = "";
+            AppliedAppList = new string[0];
+
+            LogLine("VPN не включён: " + reason);
+
+            try
+            {
+                StopUnderlyingWatch();
+            }
+            catch (Exception ex)
+            {
+                LogLine("остановка слежения за сетями: " + ex.GetType().Name);
+            }
+
+            try { if (_proxy != null) _proxy.Stop(); } catch { }
+
+            _proxy = null;
+            Running = null;
+            IsRunning = false;
+            _running = false;
+
+            try { _engine.Stop(); } catch { }
+
+            // Уведомление «VPN не включён: <причина>» — на одну строку, потому
+            // что в шторке видно только начало текста: причина идёт первой.
+            try
+            {
+                StartForeground(NotificationId, BuildNotification("Не включён: " + reason));
+            }
+            catch (Exception ex)
+            {
+                LogLine("уведомление об отказе: " + ex.GetType().Name);
+            }
+
+            NotifyState();
+
+            StopSelf();
         }
 
         private void TunnelLoop(int fd, string config)
@@ -1194,6 +1370,12 @@ namespace AutoZapret.Android
             _running = false;
             IsRunning = false;
             Running = null;
+
+            // Туннеля больше нет — «применённого режима» тоже. Оставлять здесь
+            // прежнее значение нельзя: STATE после выключения печатал бы режим,
+            // которого уже ни к чему не применено.
+            AppliedAppMode = "";
+            AppliedAppList = new string[0];
 
             // Слежение снимаем ПЕРВЫМ. Его событие о смене сети приходит из
             // чужого потока и иначе попытается объявить подложку VPN, которого

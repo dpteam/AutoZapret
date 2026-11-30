@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 
 namespace AutoZapret.Android.Engine
 {
@@ -88,6 +89,18 @@ namespace AutoZapret.Android.Engine
         public int Tested;
         public bool Ok;
         public string Detail = "";
+
+        /// <summary>
+        /// Перебор остановлен человеком. Отдельное поле, а не «Ok == false»:
+        /// это разные ответы. При остановке найденное остаётся и предлагается,
+        /// при провале — нет, и смешивать их нельзя: человек, нажавший
+        /// «Остановить», не должен читать «не удалось» и решать, что обход
+        /// не работает вовсе.
+        /// </summary>
+        public bool Cancelled;
+
+        /// <summary>Сколько кандидатов успело пройти до остановки.</summary>
+        public int Found;
     }
 
     /// <summary>
@@ -252,8 +265,30 @@ namespace AutoZapret.Android.Engine
         /// <summary>
         /// Перебрать техники для текущей сети. Блокирует поток — вызывать из
         /// фонового.
+        ///
+        /// Перегрузка без токена: старые вызовы не должны меняться из-за того,
+        /// что появилась отмена.
         /// </summary>
         public static TuneOutcome Tune(global::Android.Content.Context context, Action<string> progress)
+        {
+            return Tune(context, progress, CancellationToken.None);
+        }
+
+        /// <summary>
+        /// То же, но с отменой.
+        ///
+        /// Где проверяется токен и почему этого хватает:
+        /// 1) перед каждым кандидатом;
+        /// 2) ВНУТРИ пробы — в `Trial`, где ждём соединения и TLS-рукопожатия.
+        ///    Это главное: одна проба — до 3,5 с, и проверка «только между
+        ///    кандидатами» дала бы реакцию до 3,5 с, а если проба уже висит на
+        ///    рукопожатии — все 3,5 с тишины после нажатия «Остановить».
+        ///    Здесь по токену закрывается сокет, и ожидание обрывается
+        ///    исключением: `SslStream.AuthenticateAsClient` токена не
+        ///    принимает и сам из ожидания не выйдет.
+        /// </summary>
+        public static TuneOutcome Tune(global::Android.Content.Context context, Action<string> progress,
+                                       CancellationToken token)
         {
             TuneOutcome outcome = new TuneOutcome();
 
@@ -268,7 +303,15 @@ namespace AutoZapret.Android.Engine
 
             // Имя разбираем один раз: если DoH не работает, дальше проверять
             // нечего — любая техника «провалится» по чужой причине.
-            List<IPAddress> addresses = Doh.Resolve(TargetHost);
+            List<IPAddress> addresses;
+
+            if (!ResolveCancellable(TargetHost, token, out addresses))
+            {
+                outcome.Cancelled = true;
+                outcome.Detail = CancelledDetail(0, null);
+
+                return outcome;
+            }
 
             if (addresses.Count == 0)
             {
@@ -283,9 +326,22 @@ namespace AutoZapret.Android.Engine
 
             foreach (string candidate in Candidates)
             {
+                // Перед каждым кандидатом: если человек нажал «Остановить»
+                // между ними, следующую пробу уже не начинаем.
+                if (token.IsCancellationRequested) break;
+
                 TuneProfile profile = TuneProfile.Parse(candidate);
 
-                bool ok = Verify(profile, TargetHost, addresses[0]);
+                bool ok = Verify(profile, TargetHost, addresses[0], token);
+
+                // Отмена во время пробы: её результат недостоверен (соединение
+                // закрыли мы, а не сеть), и записывать его в «проверено» значит
+                // врать в отчёте.
+                if (token.IsCancellationRequested && !ok)
+                {
+                    Report(progress, "остановлено на " + Describe(profile));
+                    break;
+                }
 
                 tried.Add(profile);
                 passed.Add(ok);
@@ -308,6 +364,24 @@ namespace AutoZapret.Android.Engine
                 break;
             }
 
+            for (int i = 0; i < passed.Count; i++)
+            {
+                if (passed[i]) outcome.Found++;
+            }
+
+            // ОСТАНОВЛЕНО. Найденное оставляем в исходе (интерфейс его
+            // покажет), но в настройки НЕ пишем: непроверенный на втором хосте
+            // профиль — это одна случайная удача, и сохранять её значит
+            // получить «подобрал, а не работает». Разница с «не удалось»
+            // принципиальная: там искать нечего, здесь — уже есть что показать.
+            if (token.IsCancellationRequested)
+            {
+                outcome.Cancelled = true;
+                outcome.Detail = CancelledDetail(outcome.Found, outcome.Winner);
+
+                return outcome;
+            }
+
             if (outcome.Winner == null)
             {
                 outcome.Detail = "ни одна техника не прошла: похоже, блокировка не по SNI " +
@@ -319,10 +393,28 @@ namespace AutoZapret.Android.Engine
             // случайной, и сохранять её в настройки нельзя.
             if (outcome.Winner.PresetId != DesyncPreset.Off.Id)
             {
-                List<IPAddress> backup = Doh.Resolve(BackupHost);
+                List<IPAddress> backup;
 
-                if (backup.Count > 0 && !Verify(outcome.Winner, BackupHost, backup[0]))
+                if (!ResolveCancellable(BackupHost, token, out backup))
                 {
+                    // Остановили уже на перепроверке: найденное показываем, но
+                    // не сохраняем — второго подтверждения не было.
+                    outcome.Cancelled = true;
+                    outcome.Detail = CancelledDetail(outcome.Found, outcome.Winner);
+
+                    return outcome;
+                }
+
+                if (backup.Count > 0 && !Verify(outcome.Winner, BackupHost, backup[0], token))
+                {
+                    if (token.IsCancellationRequested)
+                    {
+                        outcome.Cancelled = true;
+                        outcome.Detail = CancelledDetail(outcome.Found, outcome.Winner);
+
+                        return outcome;
+                    }
+
                     outcome.Detail = "прошло на " + TargetHost + ", но не на " + BackupHost +
                                      " — профиль не сохранён";
                     outcome.Winner = null;
@@ -336,6 +428,74 @@ namespace AutoZapret.Android.Engine
             outcome.Detail = "сохранено для «" + outcome.NetworkName + "»: " + outcome.Winner.Describe();
 
             return outcome;
+        }
+
+        /// <summary>
+        /// Строка «остановлено, найдено N вариантов». Именно «остановлено», а не
+        /// «не удалось»: это разные исходы, и человек, нажавший кнопку, ждёт
+        /// первый.
+        /// </summary>
+        private static string CancelledDetail(int found, TuneProfile best)
+        {
+            string text = "остановлено, найдено " + found + " " + Plural(found);
+
+            if (best != null) text += ": лучший — " + best.Describe() + ", в настройки не сохранён";
+
+            return text;
+        }
+
+        /// <summary>«1 вариант / 2 варианта / 5 вариантов» — иначе строка читается как машинный вывод.</summary>
+        private static string Plural(int count)
+        {
+            int mod100 = count % 100;
+
+            if (mod100 >= 11 && mod100 <= 14) return "вариантов";
+
+            int mod10 = count % 10;
+
+            if (mod10 == 1) return "вариант";
+            if (mod10 >= 2 && mod10 <= 4) return "варианта";
+
+            return "вариантов";
+        }
+
+        /// <summary>
+        /// `Doh.Resolve` с возможностью не ждать. Сам метод общий с десктопом и
+        /// токена не принимает, а внутри у него до четырёх HTTPS-запросов по
+        /// 4 с — то есть на мёртвой сети «Остановить» ждало бы до 16 секунд.
+        /// Поэтому разрешение идёт в отдельном потоке, а ждём его мы сами.
+        /// Возвращает false, если отменили.
+        /// </summary>
+        private static bool ResolveCancellable(string host, CancellationToken token, out List<IPAddress> addresses)
+        {
+            addresses = new List<IPAddress>();
+
+            if (token.IsCancellationRequested) return false;
+
+            List<IPAddress> result = null;
+
+            // Не `using`: поток разрешения может ещё работать, когда мы уже
+            // ушли, и освобождённый объект дал бы в нём исключение. Он доживёт
+            // до сборки мусора, и это дешевле гонки.
+            ManualResetEventSlim done = new ManualResetEventSlim(false);
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { result = Doh.Resolve(host); }
+                catch { result = null; }
+                finally { try { done.Set(); } catch { } }
+            });
+
+            while (!done.Wait(50))
+            {
+                // Поток дочитает и положит адреса в кэш — это безвредно, зато
+                // мы не ждём.
+                if (token.IsCancellationRequested) return false;
+            }
+
+            addresses = result ?? new List<IPAddress>();
+
+            return true;
         }
 
         private static string Describe(TuneProfile profile)
@@ -356,8 +516,10 @@ namespace AutoZapret.Android.Engine
         /// рукопожатие = обход сработал: сертификат получен, значит поток дошёл
         /// до настоящего сервера и не был разорван по пути.
         /// </summary>
-        private static bool Verify(TuneProfile profile, string host, IPAddress address)
+        private static bool Verify(TuneProfile profile, string host, IPAddress address, CancellationToken token)
         {
+            if (token.IsCancellationRequested) return false;
+
             Socks5Proxy proxy = new Socks5Proxy();
 
             try
@@ -372,7 +534,7 @@ namespace AutoZapret.Android.Engine
 
                 if (error != null) return false;
 
-                return Trial(proxy.ActualPort, host, address);
+                return Trial(proxy.ActualPort, host, address, token);
             }
             catch
             {
@@ -385,71 +547,94 @@ namespace AutoZapret.Android.Engine
         }
 
         /// <summary>Один проход: SOCKS5 CONNECT + TLS.</summary>
-        private static bool Trial(int port, string host, IPAddress address)
+        private static bool Trial(int port, string host, IPAddress address, CancellationToken token)
         {
             TcpClient client = null;
 
-            try
+            // Отмена обязана оборвать ожидание СРАЗУ. `AuthenticateAsClient`
+            // токена не принимает и висит до таймаута чтения, поэтому по
+            // сигналу закрываем сокет: TLS-рукопожатие вываливается
+            // исключением, `catch` ниже возвращает false, а вызывающий уже
+            // знает по токену, что это была отмена, а не провал сети.
+            using (token.Register(delegate { CloseQuietly(client); }))
             {
-                client = new TcpClient();
-                client.NoDelay = true;
-
-                IAsyncResult ar = client.BeginConnect(IPAddress.Loopback, port, null, null);
-
-                if (!ar.AsyncWaitHandle.WaitOne(TrialTimeoutMs)) return false;
-
-                client.EndConnect(ar);
-
-                client.ReceiveTimeout = TrialTimeoutMs;
-                client.SendTimeout = TrialTimeoutMs;
-
-                NetworkStream stream = client.GetStream();
-
-                // приветствие SOCKS5 без аутентификации
-                stream.Write(new byte[] { 5, 1, 0 }, 0, 3);
-
-                byte[] hello = ReadExact(stream, 2);
-
-                if (hello == null || hello[0] != 5 || hello[1] != 0) return false;
-
-                // CONNECT на домен: прокси сам разберёт его через DoH
-                byte[] name = Encoding.ASCII.GetBytes(host);
-                byte[] request = new byte[7 + name.Length];
-
-                request[0] = 5;
-                request[1] = 1;
-                request[2] = 0;
-                request[3] = 3;
-                request[4] = (byte)name.Length;
-
-                Buffer.BlockCopy(name, 0, request, 5, name.Length);
-
-                request[5 + name.Length] = 0x01;   // порт 443
-                request[6 + name.Length] = 0xBB;
-
-                stream.Write(request, 0, request.Length);
-
-                byte[] reply = ReadExact(stream, 10);
-
-                if (reply == null || reply[0] != 5 || reply[1] != 0) return false;
-
-                // TLS: сертификат не проверяем — нам важен сам факт рукопожатия,
-                // а не доверие к нему (в тесте может быть и подменённый серт).
-                using (SslStream ssl = new SslStream(stream, false, delegate { return true; }))
+                try
                 {
-                    ssl.AuthenticateAsClient(host);
+                    client = new TcpClient();
+                    client.NoDelay = true;
 
-                    return ssl.IsAuthenticated;
+                    IAsyncResult ar = client.BeginConnect(IPAddress.Loopback, port, null, null);
+
+                    // Не только WaitOne: ждём либо соединения, либо сигнала
+                    // отмены. Иначе между нажатием «Остановить» и ответом
+                    // проходит весь таймаут.
+                    int signalled = WaitHandle.WaitAny(
+                        new WaitHandle[] { ar.AsyncWaitHandle, token.WaitHandle }, TrialTimeoutMs);
+
+                    if (signalled != 0) return false;
+
+                    client.EndConnect(ar);
+
+                    client.ReceiveTimeout = TrialTimeoutMs;
+                    client.SendTimeout = TrialTimeoutMs;
+
+                    NetworkStream stream = client.GetStream();
+
+                    // приветствие SOCKS5 без аутентификации
+                    stream.Write(new byte[] { 5, 1, 0 }, 0, 3);
+
+                    byte[] hello = ReadExact(stream, 2);
+
+                    if (hello == null || hello[0] != 5 || hello[1] != 0) return false;
+
+                    if (token.IsCancellationRequested) return false;
+
+                    // CONNECT на домен: прокси сам разберёт его через DoH
+                    byte[] name = Encoding.ASCII.GetBytes(host);
+                    byte[] request = new byte[7 + name.Length];
+
+                    request[0] = 5;
+                    request[1] = 1;
+                    request[2] = 0;
+                    request[3] = 3;
+                    request[4] = (byte)name.Length;
+
+                    Buffer.BlockCopy(name, 0, request, 5, name.Length);
+
+                    request[5 + name.Length] = 0x01;   // порт 443
+                    request[6 + name.Length] = 0xBB;
+
+                    stream.Write(request, 0, request.Length);
+
+                    byte[] reply = ReadExact(stream, 10);
+
+                    if (reply == null || reply[0] != 5 || reply[1] != 0) return false;
+
+                    if (token.IsCancellationRequested) return false;
+
+                    // TLS: сертификат не проверяем — нам важен сам факт рукопожатия,
+                    // а не доверие к нему (в тесте может быть и подменённый серт).
+                    using (SslStream ssl = new SslStream(stream, false, delegate { return true; }))
+                    {
+                        ssl.AuthenticateAsClient(host);
+
+                        return ssl.IsAuthenticated && !token.IsCancellationRequested;
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    CloseQuietly(client);
                 }
             }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                try { if (client != null) client.Close(); } catch { }
-            }
+        }
+
+        private static void CloseQuietly(TcpClient client)
+        {
+            try { if (client != null) client.Close(); } catch { }
         }
 
         private static byte[] ReadExact(NetworkStream stream, int count)

@@ -163,7 +163,7 @@ namespace AutoZapret.Android.Diag
             payload.Put("reason", row.Detail.Length > 0 ? row.Detail : report.Summary());
             payload.Put("suspicious", row.Problem);
             payload.Put("vpn", vpn);
-            payload.Put("note", DnsNote(vpn, report));
+            payload.Put("note", DnsNote(vpn, report, row));
             payload.Put("dohServer", report.DohWorks ? report.DohServer : "");
 
             owner.EmitLog("DNS: " + host +
@@ -203,19 +203,41 @@ namespace AutoZapret.Android.Diag
         }
 
         /// <summary>
-        /// Что этот замер доказывает. В VPN-режиме — почти ничего про оператора,
-        /// и молчать об этом нельзя: человек увидит «совпало» и успокоится.
+        /// Что этот замер доказывает. В VPN-режиме — обычно почти ничего про
+        /// оператора, и молчать об этом нельзя: человек увидит «совпало» и
+        /// успокоится.
+        ///
+        /// НО: «обход включён» не значит «замер бесполезен». Проверено живьём —
+        /// при включённом VPN системный DNS отдал 8.6.112.8 и 8.47.69.8 вместо
+        /// адресов Cloudflare, то есть запрос ушёл мимо нашего резолвера.
+        /// Поэтому сначала смотрим на ДОКАЗАТЕЛЬСТВО, и только если его нет —
+        /// предупреждаем о VPN. Обратный порядок давал бы ложное «ничего не
+        /// доказывает» там, где подмена найдена.
         /// </summary>
-        private static string DnsNote(bool vpn, DnsCheckReport report)
+        private static string DnsNote(bool vpn, DnsCheckReport report, DnsCheckRow row)
         {
+            if (row.Problem)
+                return (vpn
+                        ? "подмена видна ДАЖЕ при включённом обходе: значит запросы системного DNS шли " +
+                          "мимо нашего резолвера. "
+                        : "обход выключен, системный DNS спрашивается напрямую. ") +
+                       "Для повторной проверки без обхода выключите VPN и запустите ещё раз";
+
+            // DoH недоступен — это отдельная находка, и она важнее состояния
+            // обхода: сравнивать не с чем в любом режиме.
+            if (!report.DohWorks)
+                return "DoH недоступен, сравнивать не с чем — и это само по себе находка: " +
+                       "если DoH режет провайдер, браузер им тоже не воспользуется";
+
+            if (vpn && row.Verdict == "differs")
+                return "обход включён, а ответы РАЗНЫЕ: наш резолвер ходит через DoH и вернул бы его же адреса, " +
+                       "значит эти запросы ушли мимо него. Настоящая это разница (geo-DNS) или подмена — " +
+                       "по одному домену не отличить; проверьте ещё пару имён и повторите с выключенным обходом";
+
             if (vpn)
                 return "обход включён: в VPN-режиме «системный» DNS — это наш собственный резолвер, " +
                        "он сам ходит через DoH, поэтому совпадение с DoH здесь ничего не доказывает. " +
                        "Для честного замера выключите обход и повторите";
-
-            if (!report.DohWorks)
-                return "DoH недоступен, сравнивать не с чем — и это само по себе находка: " +
-                       "если DoH режет провайдер, браузер им тоже не воспользуется";
 
             return "обход выключен: системный DNS спрашивается напрямую, сравнение с DoH честное. " +
                    "Разные адреса у крупных сайтов — это geo-DNS и anycast, а не подмена";
@@ -302,7 +324,12 @@ namespace AutoZapret.Android.Diag
 
                 bool same = SameSubnet(row.Egress, dohEgress);
 
-                if (!same && row.Egress.Length > 0 && dohEgress.Length > 0) dohConfirms = true;
+                // Сравнивать было не с чем — это НЕ «подсети разные». Поле
+                // `sameSubnet: false` в таком случае читалось бы как находка,
+                // хотя DoH просто промолчал; поэтому есть отдельный `comparable`.
+                bool comparable = row.Egress.Length > 0 && dohEgress.Length > 0;
+
+                if (comparable && !same) dohConfirms = true;
 
                 JSONObject item = new JSONObject();
 
@@ -310,7 +337,8 @@ namespace AutoZapret.Android.Diag
                 item.Put("server", row.Server);
                 item.Put("udpEgress", row.Egress);
                 item.Put("dohEgress", dohEgress);
-                item.Put("sameSubnet", same);
+                item.Put("sameSubnet", comparable && same);
+                item.Put("comparable", comparable);
                 item.Put("error", row.Error);
 
                 resolvers.Put(item);
@@ -318,8 +346,8 @@ namespace AutoZapret.Android.Diag
                 owner.EmitLog("DNS egress: " + row.Brand + " (" + row.Server + ") UDP " +
                               (row.Egress.Length > 0 ? row.Egress : "нет ответа") +
                               " / DoH " + (dohEgress.Length > 0 ? dohEgress : "нет ответа") +
-                              (same ? " — подсеть одна" : "") +
-                              (!same && row.Egress.Length > 0 && dohEgress.Length > 0 ? " — подсети РАЗНЫЕ" : ""));
+                              (!comparable ? " — сравнивать не с чем" :
+                               same ? " — подсеть одна" : " — подсети РАЗНЫЕ"));
             }
 
             JSONObject payload = new JSONObject();
@@ -332,7 +360,7 @@ namespace AutoZapret.Android.Diag
             payload.Put("answered", result.Answered);
             payload.Put("total", result.Rows.Count);
             payload.Put("vpn", vpn);
-            payload.Put("note", EgressNote(vpn));
+            payload.Put("note", EgressNote(vpn, result.Verdict.Intercepted, dohConfirms));
 
             owner.EmitLog("DNS egress: ответили " + result.Answered + " из " + result.Rows.Count +
                           ", перехват: " + (result.Verdict.Intercepted ? "да" : "не видно") +
@@ -348,14 +376,29 @@ namespace AutoZapret.Android.Diag
         }
 
         /// <summary>
-        /// Почему в VPN-режиме этот замер почти ничего не говорит об операторе.
+        /// Почему в VPN-режиме этот замер обычно почти ничего не говорит об
+        /// операторе — и когда он всё-таки говорит.
+        ///
+        /// Проверено живьём: при включённом VPN UDP-ответы пришли с
+        /// 194.226.75.82 и 193.232.139.49 (сеть провайдера), а DoH тех же
+        /// серверов — с настоящих 162.159.x и 172.217.x. То есть перехват
+        /// виден ДАЖЕ с включённым обходом. Поэтому текст опирается на
+        /// найденное доказательство, а не на флаг VPN: иначе человек прочитает
+        /// «ничего не доказывает» рядом с «ПЕРЕХВАТ».
         /// </summary>
-        private static string EgressNote(bool vpn)
+        private static string EgressNote(bool vpn, bool collision, bool dohConfirms)
         {
+            if (collision || dohConfirms)
+                return (vpn ? "обход включён, но перехват всё равно виден: " : "") +
+                       "UDP-ответы приходят не от того, кого мы спрашивали, а DoH того же сервера " +
+                       "показывает другой адрес выхода. HTTPS подменить нельзя, не сломав сертификат, " +
+                       "поэтому это доказательство, а не догадка";
+
             if (vpn)
-                return "обход включён: UDP/53 внутри туннеля перехватывает наш собственный резолвер, " +
-                       "поэтому «адрес выхода» по UDP — это выход DoH, а не оператора. " +
-                       "Перехват провайдера так не виден; для честного замера выключите обход";
+                return "обход включён: UDP/53 внутри туннеля может перехватывать наш собственный резолвер, " +
+                       "и тогда «адрес выхода» по UDP — это выход DoH, а не оператора. " +
+                       "«Не видно» здесь не значит «нет перехвата»: он периодический. " +
+                       "Для честного замера выключите обход и повторите";
 
             return "обход выключен: UDP-запросы уходят оператору напрямую, сравнение с DoH честное. " +
                    "Перехват виден как совпадение адресов выхода у разных брендов или как " +

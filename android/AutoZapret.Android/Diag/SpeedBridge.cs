@@ -316,29 +316,40 @@ namespace AutoZapret.Android.Diag
         /// <summary>
         /// Порт живого обхода или 0, если обход не работает.
         ///
-        /// Почему не только `ZapretVpnService.Running`. Это статическое поле
-        /// живёт в памяти процесса и обнуляется, когда сервис перезапускается
-        /// (смена сети, перезапуск из интерфейса, обновление настроек). В этот
-        /// момент обход УЖЕ поднят и трафик телефона уже идёт через него, а
-        /// поле ещё пустое — и замер честно, но неверно назвал бы себя
-        /// «напрямую». Проверено: в одном прогоне STATE показывал 27 соединений
-        /// через обход, а замер в ту же секунду писал «обход выключен».
+        /// ПОЧЕМУ НЕ `ZapretVpnService.IsRunning`. Это статическое поле живёт в
+        /// памяти процесса и обнуляется, когда сервис перезапускается (смена
+        /// сети, перезапуск из интерфейса, обновление настроек). В этот момент
+        /// обход УЖЕ поднят и трафик телефона уже идёт через него, а поле ещё
+        /// пустое — и замер честно, но неверно назвал бы себя «напрямую».
+        /// Проверено: в одном прогоне STATE показывал 27 соединений через обход,
+        /// а замер в ту же секунду писал «обход выключен».
         ///
-        /// Поэтому второй путь — сам порт из настроек: если на нём кто-то
-        /// слушает, обход живой. Это ровно тот порт, который указывают hev и
-        /// правила, и другого смысла у него нет.
+        /// ПОЧЕМУ МАЛО ПРОВЕРИТЬ ОДИН ПОРТ. Порт SOCKS5 открыт и в режиме
+        /// «только прокси», когда VPN не поднят вовсе. Тогда телефон идёт мимо
+        /// обхода, а порт слушает — и замер назвал бы это «через обход».
+        /// Проверено: при выключенном VPN замер писал «через обход
+        /// 127.0.0.1:18080», хотя через него не шёл ни один пакет.
         ///
-        /// Третий путь — порт по умолчанию. Настройку могли поменять, пока
-        /// служба работает со старым портом (она читает `settings` один раз
-        /// при старте), и тогда в файле один порт, а слушает другой. Без этой
-        /// проверки замер назвал бы работающий обход выключенным.
+        /// Поэтому нужны ОБА условия: VPN-сеть в системе есть (значит трафик
+        /// приложений реально уходит в tun → hev → наш SOCKS5) И порт слушает.
+        /// Первое берём у `ConnectivityManager`, а не из своей памяти: это
+        /// системная правда, она не зависит от того, что мы успели записать.
         /// </summary>
         private static int BypassPort(MainActivity owner)
         {
             Socks5Proxy bypass = ZapretVpnService.Running;
 
-            if (bypass != null && bypass.IsRunning && bypass.ActualPort > 0)
-                return bypass.ActualPort;
+            bool socksUp = bypass != null && bypass.IsRunning && bypass.ActualPort > 0;
+
+            if (!VpnActive(owner))
+            {
+                // VPN нет — обхода нет, даже если прокси в режиме «только
+                // прокси» слушает порт. Мерить через него было бы неправдой:
+                // трафик телефона туда не идёт.
+                return 0;
+            }
+
+            if (socksUp) return bypass.ActualPort;
 
             int port = 0;
 
@@ -357,6 +368,42 @@ namespace AutoZapret.Android.Diag
             if (port != DefaultPort && Listens(DefaultPort)) return DefaultPort;
 
             return 0;
+        }
+
+        /// <summary>
+        /// Поднят ли VPN в системе. Спрашиваем `ConnectivityManager`, а не своё
+        /// поле: сеть с транспортом VPN существует ровно тогда, когда туннель
+        /// установлен, и это не зависит от состояния нашего процесса.
+        /// </summary>
+        private static bool VpnActive(MainActivity owner)
+        {
+            try
+            {
+                global::Android.Net.ConnectivityManager manager =
+                    owner.GetSystemService(global::Android.Content.Context.ConnectivityService)
+                         as global::Android.Net.ConnectivityManager;
+
+                if (manager != null)
+                {
+#pragma warning disable CA1422
+                    foreach (global::Android.Net.Network network in manager.GetAllNetworks())
+                    {
+                        global::Android.Net.NetworkCapabilities caps =
+                            manager.GetNetworkCapabilities(network);
+
+                        if (caps == null) continue;
+
+                        if (caps.HasTransport(global::Android.Net.TransportType.Vpn)) return true;
+                    }
+#pragma warning restore CA1422
+                }
+            }
+            catch
+            {
+                // Нет доступа к сведениям о сетях — остаётся своё поле.
+            }
+
+            return ZapretVpnService.IsRunning;
         }
 
         /// <summary>Слушает ли кто-то 127.0.0.1:port. Короткий таймаут: это локальный порт.</summary>

@@ -44,7 +44,28 @@ namespace AutoZapret.Android
     /// Всё, что делает приёмник, дублируется в logcat с тегом AutoZapret —
     /// оттуда результат и забирается.
     /// </summary>
+#if DEBUG
+    // Debug: приёмник открыт, без разрешения.
+    //
+    // Почему не «на всякий случай тоже закрыть». Вся headless-проверка
+    // (adb shell am broadcast ...) идёт от uid 2000 (shell). Подписи нашего
+    // приложения у shell нет, поэтому signature-разрешение ему не выдаётся,
+    // и система выбрасывает такой broadcast МОЛЧА: `am` печатает
+    // `Broadcast completed: result=0`, а OnReceive не вызывается вообще.
+    // Молчаливый отказ — худший вид поломки: проверка «ничего не показала»
+    // неотличима от «обход сломался», и искать причину будут в стратегии.
+    // Проверено фактом на живом телефоне (см. отчёт).
+    //
+    // Безопасность Debug-сборки от этого не страдает: она debuggable, то
+    // есть любой, у кого есть adb, и так может сделать `run-as` и менять
+    // настройки напрямую — broadcast не даёт ему ничего нового. А то, что
+    // отдаётся людям, собирается в Release, где приёмник закрыт.
     [BroadcastReceiver(Enabled = true, Exported = true)]
+#else
+    // Release: только приложения с нашей подписью.
+    [BroadcastReceiver(Enabled = true, Exported = true,
+                       Permission = "ru.autozapret.android.permission.CONTROL")]
+#endif
     [IntentFilter(new[] { ActionSet, ActionState, ActionCheck, ActionApps, ActionVpnOn, ActionVpnOff, ActionStopVpn, ActionDns, ActionTry, ActionProxy, ActionTgProxy, ActionTune, ActionInvoke })]
     public sealed class CommandReceiver : BroadcastReceiver
     {
@@ -169,6 +190,34 @@ namespace AutoZapret.Android
                     // из adb. Результат уходит в logcat (PushLog) и на экран,
                     // поэтому проверка повторяема и сравниваема.
                     string json = intent.GetStringExtra("json") ?? "";
+
+                    // JSON в base64 — рабочий путь.
+                    //
+                    // ПОЧЕМУ. `am broadcast --es json '{"action":"x","host":"y"}'`
+                    // не доходит целым: `am` разбирает аргументы собственным
+                    // парсером, и кавычки внутри значения ломают разбор. В
+                    // журнале это видно как `Intent { act=... dat="host": ... }`
+                    // — часть JSON уехала в URI, а до приложения дошёл обрезок.
+                    // Проверено трижды, разными формами экранирования.
+                    //
+                    // В base64 нет ни кавычек, ни пробелов, ни запятых — только
+                    // буквы, цифры, `+`, `/`, `=`. Такой аргумент проходит через
+                    // adb, shell и `am` без единого искажения.
+                    string packed = intent.GetStringExtra("json64") ?? "";
+
+                    if (packed.Length > 0)
+                    {
+                        try
+                        {
+                            json = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(packed));
+                        }
+                        catch (Exception ex)
+                        {
+                            Say("INVOKE: --es json64 не разбирается как base64: " + ex.Message);
+                            return;
+                        }
+                    }
+
                     Action<string> invoke = InvokeBridge;
 
                     if (invoke == null)
@@ -451,9 +500,70 @@ namespace AutoZapret.Android
             // взял fake8, а STATE напечатал «Разрез 1». По такому отчёту нельзя
             // понять, что происходит, — а он для этого и нужен.
             Say("STATE: vpn=" + (ZapretVpnService.IsRunning ? "on" : "off") +
-                ", техника=" + ZapretVpnService.DescribeTechnique(context, prefs) +
-                ", режим приложений=" + AppSelection.LoadMode(context) +
-                ", выбранных приложений=" + AppSelection.LoadApps(context).Count);
+                ", техника=" + ZapretVpnService.DescribeTechnique(context, prefs));
+
+            // ---- режим приложений: ДВЕ строки, применённое и записанное.
+            //
+            // ПОЧЕМУ ДВЕ, А НЕ ОДНА. Правила VpnService фиксируются в момент
+            // `Establish()`: смена режима в настройках работающий туннель не
+            // меняет. Прежний STATE читал настройки и отвечал «режим
+            // приложений=all», хотя на телефоне `ip route get` показывал
+            // старый маршрут — то есть отчёт врал именно о том, ради чего его
+            // читают. Теперь применённое берётся из сервиса, а расхождение с
+            // настройками называется вслух.
+            string savedMode = AppSelection.LoadMode(context);
+            int savedCount = AppSelection.LoadApps(context).Count;
+
+            string appliedMode = ZapretVpnService.AppliedAppMode;
+            string[] appliedList = ZapretVpnService.AppliedAppList ?? new string[0];
+
+            if (ZapretVpnService.IsRunning && appliedMode.Length > 0)
+            {
+                Say("STATE: режим приложений (применён)=" + appliedMode +
+                    " (" + AppSelection.DescribeMode(appliedMode) + ")" +
+                    ", приложений в правиле=" + appliedList.Length);
+
+                // Сравниваем с настройками ПО ТОМУ ЖЕ ПРАВИЛУ, по которому их
+                // применял сервис: неустановленные пакеты в правило не попадают
+                // (и это не расхождение — их просто нет на телефоне), а в
+                // режиме `all` список не участвует вовсе. Без этой оговорки
+                // отчёт объявлял перезапуск нужным там, где режим уже тот.
+                HashSet<string> savedForCompare = new HashSet<string>(
+                    AppSelection.ResolveInstalled(context, AppSelection.LoadApps(context), null),
+                    StringComparer.Ordinal);
+
+                bool same = savedMode == appliedMode &&
+                            (appliedMode == AppSelection.ModeAll ||
+                             SameSet(appliedList, savedForCompare));
+
+                if (!same)
+                {
+                    // Прямо говорим, что настройка НЕ действует: человек иначе
+                    // считает её применённой и ищет причину в стратегии.
+                    Say("STATE: pendingRestart=true — в настройках " + savedMode +
+                        " (" + AppSelection.DescribeMode(savedMode) + "), приложений " +
+                        savedCount + "; применится после перезапуска VPN");
+                }
+                else
+                {
+                    Say("STATE: pendingRestart=false");
+                }
+            }
+            else
+            {
+                // VPN не работает — применять нечего, и единственная правда это
+                // настройки. Отдельно называем их, чтобы не путать с
+                // применёнными: следующий запуск возьмёт именно эти.
+                Say("STATE: режим приложений=" + savedMode +
+                    " (" + AppSelection.DescribeMode(savedMode) + ")" +
+                    ", выбранных приложений=" + savedCount +
+                    " (не применено: VPN выключен)");
+            }
+
+            // Почему VPN не включился в прошлый раз. Без этой строки отказ
+            // (например, пустой «только выбранные») выглядит как немая кнопка.
+            if (!ZapretVpnService.IsRunning && ZapretVpnService.LastStartProblem.Length > 0)
+                Say("STATE: последний отказ — " + ZapretVpnService.LastStartProblem);
 
             if (active != null)
             {
@@ -478,6 +588,25 @@ namespace AutoZapret.Android
             {
                 Say("STATE: tgproxy link=" + TgProxyHost.BuildLink(context));
             }
+        }
+
+        /// <summary>
+        /// Совпадают ли применённый список и текущие настройки — как МНОЖЕСТВА.
+        ///
+        /// Порядок сравнивать нельзя: `AppSelection.Save` сортирует, а
+        /// применённый список отсортирован отдельно, и «те же приложения в
+        /// другом порядке» — это не повод объявлять перезапуск нужным.
+        /// </summary>
+        private static bool SameSet(string[] applied, HashSet<string> saved)
+        {
+            if (saved == null) saved = new HashSet<string>();
+
+            if (applied.Length != saved.Count) return false;
+
+            foreach (string item in applied)
+                if (!saved.Contains(item)) return false;
+
+            return true;
         }
 
         // ---------------------------------------------------------------- проверка
@@ -516,7 +645,7 @@ namespace AutoZapret.Android
             if (!string.IsNullOrEmpty(mode))
             {
                 AppSelection.Save(context, mode, selected);
-                Say("APPS: режим -> " + mode);
+                Say("APPS: режим -> " + mode + " (" + AppSelection.DescribeMode(AppSelection.LoadMode(context)) + ")");
             }
 
             if (!string.IsNullOrEmpty(package))
@@ -528,9 +657,26 @@ namespace AutoZapret.Android
                 Say("APPS: " + package + " -> " + (selected.Contains(package) ? "включено" : "выключено"));
             }
 
-            Say("APPS: режим=" + AppSelection.LoadMode(context) +
-                ", выбрано=" + AppSelection.LoadApps(context).Count +
+            string finalMode = AppSelection.LoadMode(context);
+            int finalCount = AppSelection.LoadApps(context).Count;
+
+            Say("APPS: режим=" + finalMode +
+                " (" + AppSelection.DescribeMode(finalMode) + ")" +
+                ", выбрано=" + finalCount +
                 (ZapretVpnService.IsRunning ? " — перезапустите VPN, чтобы применить" : ""));
+
+            // Пустой «только выбранные» — не «весь телефон».
+            //
+            // Раньше сервис молча превращал этот случай в `all`, и человек,
+            // выбравший узкий туннель, получал противоположное. Теперь запуск
+            // VPN откажется, и об этом надо сказать ЗДЕСЬ, в момент выбора, а
+            // не когда человек нажмёт «включить» и не поймёт, что случилось.
+            if (finalMode == AppSelection.ModeOnly && finalCount == 0)
+            {
+                Say("APPS: ВНИМАНИЕ — «только выбранные» с пустым списком. " +
+                    "VPN не включится, пока не отмечено хотя бы одно приложение " +
+                    "(весь телефон в туннель не пойдёт)");
+            }
         }
 
         // ---------------------------------------------------------------- DNS

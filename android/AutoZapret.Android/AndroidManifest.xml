@@ -30,6 +30,31 @@
       Так же объявлены CommandReceiver и ZapretVpnService.
     -->
   </application>
+  <!--
+    Своё разрешение на управление приложением снаружи.
+
+    Зачем. CommandReceiver экспортирован (Exported=true), и без разрешения
+    ЛЮБОЕ приложение на телефоне могло послать ему:
+      SET        — сменить технику и порт;
+      VPN.ON/OFF — включить или выключить обход;
+      INVOKE     — любое действие моста, включая диагностику и сбор архива.
+    Это не «теоретическая» дыра: приёмник задуман как пульт, и пульт без
+    защиты означает, что чужое приложение управляет VPN человека.
+
+    protectionLevel="signature" — разрешение выдаётся только приложениям,
+    подписанным ТОЙ ЖЕ подписью, что и мы. Никакое стороннее приложение
+    подпись не подделает, а диалога согласия у signature-разрешений нет:
+    спрашивать человека не о чем, «свой» определяется по сертификату.
+
+    <uses-permission> нужен и нам самим. Кнопка «Выключить» в уведомлении —
+    это PendingIntent.GetBroadcast (ZapretVpnService.cs): когда человек жмёт
+    её, broadcast отправляется с НАШИМ uid, и без этого разрешения мы бы
+    запретили сами себе выключать обход.
+  -->
+  <permission android:name="ru.autozapret.android.permission.CONTROL"
+              android:protectionLevel="signature" />
+  <uses-permission android:name="ru.autozapret.android.permission.CONTROL" />
+
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -45,14 +70,24 @@
   <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
 
   <!--
-    foregroundServiceType="systemExempted" (VPN-сервис) на targetSdk 35 требует
+    foregroundServiceType="systemExempted" (VPN-сервис) на targetSdk 36 требует
     двух вещей:
       * разрешение FOREGROUND_SERVICE_SYSTEM_EXEMPTED;
       * ОДНО из SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM / activate_vpn.
     Без них старт сервиса бросает SecurityException и процесс падает —
     проверено на живом телефоне (Android 16). ByeByeDPI обходится тем, что у
     них targetSdk 34, где второго требования ещё нет.
+
+    Почему SCHEDULE_EXACT_ALARM, а не USE_EXACT_ALARM (было). USE_EXACT_ALARM
+    Google Play выдаёт только будильникам и календарям — приложение, которое
+    просит его «ради VPN», на ревью получает отказ, и обосновать это нечем:
+    точные будильники нам не нужны вовсе, разрешение берётся только как
+    формальное условие для systemExempted. SCHEDULE_EXACT_ALARM — обычное
+    разрешение, которое человек может выдать и отозвать, и политика Play
+    для него мягче: отказ грозит лишь за злоупотребление, а не за сам факт.
+    Проверено на телефоне: с SCHEDULE_EXACT_ALARM VPN-сервис стартует, и
+    SecurityException не возникает (см. отчёт по блокеру 3).
   -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
-  <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+  <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 </manifest>
