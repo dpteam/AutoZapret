@@ -6,6 +6,7 @@ using System.Net;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using AutoZapret.Android.Engine;
 using AutoZapret.Core;
 
 namespace AutoZapret.App
@@ -102,6 +103,9 @@ namespace AutoZapret.App
                 Section("обрезка ответа в пробе");
                 TestProbeTruncation();
 
+                Section("HTTP-вердикт пробы (451 и редирект)");
+                TestProbeHttpVerdict();
+
                 Section("вердикты глубокой проверки");
                 TestDeepProbeStages();
 
@@ -144,6 +148,9 @@ namespace AutoZapret.App
                 Section("автопилот");
                 TestAutoPilot();
 
+                Section("сеть: переподбор при смене");
+                TestNetworkRepick();
+
                 Section("проверки окружения");
                 TestSystemChecks();
 
@@ -168,11 +175,17 @@ namespace AutoZapret.App
                 Section("счёт техник");
                 TestTechniqueScore();
 
+                Section("окно TCP (аналог wssize)");
+                TestWindowClamp();
+
                 Section("UDP и udplen");
                 TestUdpPacket();
 
                 Section("фильтр своего движка");
                 TestOwnFilter();
+
+                Section("ядровый фильтр WinDivert по содержимому");
+                TestWinDivertParts();
 
                 Section("профили своего движка");
                 TestOwnProfiles();
@@ -280,6 +293,9 @@ namespace AutoZapret.App
 
                 Section("стратегии по движкам");
                 TestStrategiesByEngine();
+
+                Section("белые SNI по ASN");
+                TestWhiteSni();
             }
             catch (Exception ex)
             {
@@ -426,6 +442,66 @@ namespace AutoZapret.App
             Settings relayBack = Settings.Load();
             Check("релей round-trip без пробелов",
                 relayBack.ProxyRelay == "cdn.example.workers.dev", "[" + relayBack.ProxyRelay + "]");
+
+            // ---- свои домены CfProxy: поле обязано пережить сохранение
+            //
+            // Это главная проверка, и проверяется полный цикл save -> load.
+            // Грабля у нас уже была: поле, которого нет в Normalize(), при
+            // Save() молча заменялось значением по умолчанию, и человек
+            // видел «вписал домен, а он пропал». Здесь в список нарочно
+            // подложены пробелы, дубль и мусор: после загрузки должен
+            // остаться один нормальный домен.
+            probe.ProxyOwnDomains = new List<string>
+            {
+                "  MyProxy.Example.COM ",
+                "myproxy.example.com",
+                "",
+                "   ",
+                "no dot",
+                "..",
+                "-bad.com"
+            };
+            probe.Save();
+
+            Settings ownBack = Settings.Load();
+            Check("свои домены: пережили сохранение и нормализованы",
+                ownBack.ProxyOwnDomains.Count == 1 && ownBack.ProxyOwnDomains[0] == "myproxy.example.com",
+                string.Join(",", ownBack.ProxyOwnDomains.ToArray()));
+
+            // ---- чистая функция нормализации: то же правило, но без файла
+            List<string> ownNorm = Settings.NormalizeDomains(new[] { "Example.COM" });
+            Check("домены: регистр приведён к нижнему",
+                ownNorm.Count == 1 && ownNorm[0] == "example.com",
+                string.Join(",", ownNorm.ToArray()));
+
+            List<string> ownDupes = Settings.NormalizeDomains(
+                new[] { "a.example.com", "b.example.com", "A.EXAMPLE.COM" });
+            Check("домены: дубли схлопываются, порядок сохранён",
+                ownDupes.Count == 2 && ownDupes[0] == "a.example.com" && ownDupes[1] == "b.example.com",
+                string.Join(",", ownDupes.ToArray()));
+
+            // Мусор, который реально приезжает из буфера обмена: имя без зоны,
+            // точка с дефисом на краю, пустая метка, кириллица (это IDN,
+            // в DNS он живёт в punycode), порт через двоеточие.
+            List<string> ownJunk = Settings.NormalizeDomains(new[]
+            {
+                "", "   ", "no dot", "..", "-bad.com", "bad.com.", "bad-.com",
+                "a..b.com", "мой.домен.рф", "example.com:443", "http://example.com"
+            });
+            Check("домены: мусор отброшен", ownJunk.Count == 0, ownJunk.Count + " шт.");
+
+            Check("домены: null не ломает нормализацию",
+                Settings.NormalizeDomains(null).Count == 0, "0");
+
+            // Пустой список — законное состояние (своих доменов нет).
+            // Проверяем, что Normalize() не оставляет null: иначе следующее
+            // же обращение к списку уронило бы пул, а не «просто нет доменов».
+            Settings emptyOwn = new Settings();
+            emptyOwn.ProxyOwnDomains = null;
+            emptyOwn.Normalize();
+            Check("домены: null приводится к пустому списку",
+                emptyOwn.ProxyOwnDomains != null && emptyOwn.ProxyOwnDomains.Count == 0,
+                emptyOwn.ProxyOwnDomains == null ? "null" : "0");
 
             // выбор стратегии помнится отдельно для каждого движка: иначе при
             // переключении v1 <-> v2 выбор сгорал и человек искал его заново
@@ -2118,6 +2194,89 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// HTTP-вердикт пробы: 451 и редирект на чужой домен — не успех.
+        ///
+        /// Проверяем на подготовленных числах, а не на живой сети: сегодня
+        /// провайдер может ничего не подменять, и тест «прошёл» бы, ничего не
+        /// проверив. Ошибка жила в правиле «2xx-4xx = сервер ответил»: 451
+        /// (блокировка по требованию закона) считался успехом, а заглушка
+        /// провайдера на чужом домене — обычным редиректом.
+        /// </summary>
+        private static void TestProbeHttpVerdict()
+        {
+            Check("http: 200 — успех",
+                Diag.ConnectivityProbe.JudgeHttp(200, "", "www.youtube.com") == Diag.HttpVerdict.Ok, "200");
+
+            Check("http: 451 — блокировка по закону",
+                Diag.ConnectivityProbe.JudgeHttp(451, "", "example.com") == Diag.HttpVerdict.Blocked, "451");
+
+            // Та же ошибка, но на уровне общего правила: 451 не должен
+            // «позеленеть» и через IsSuccess (его смотрит глубокий разбор).
+            Check("http: 451 не считается успехом пробы",
+                !Diag.ConnectivityProbe.IsSuccess(0, 451, 800), "exit 0, 451");
+
+            Check("http: 301 на тот же домен — нормально",
+                Diag.ConnectivityProbe.JudgeHttp(301, "https://example.com/login", "example.com") == Diag.HttpVerdict.Ok,
+                "example.com -> example.com");
+
+            Check("http: 301 на поддомен — нормально",
+                Diag.ConnectivityProbe.JudgeHttp(301, "https://sub.example.com/", "example.com") == Diag.HttpVerdict.Ok,
+                "example.com -> sub.example.com");
+
+            Check("http: 301 на соседний поддомен — нормально",
+                Diag.ConnectivityProbe.JudgeHttp(301, "https://www.example.com/", "api.example.com") == Diag.HttpVerdict.Ok,
+                "api.example.com -> www.example.com");
+
+            Check("http: 301 на чужой домен — подозрение",
+                Diag.ConnectivityProbe.JudgeHttp(301, "https://blocked.example/", "example.com") == Diag.HttpVerdict.RedirectSuspect,
+                "example.com -> blocked.example");
+
+            Check("http: 301 без Location — нормально",
+                Diag.ConnectivityProbe.JudgeHttp(301, "", "example.com") == Diag.HttpVerdict.Ok, "301 без Location");
+
+            Check("http: 302 на путь того же сайта — нормально",
+                Diag.ConnectivityProbe.JudgeHttp(302, "/login", "example.com") == Diag.HttpVerdict.Ok, "/login");
+
+            Check("http: 500 — ошибка сервера",
+                Diag.ConnectivityProbe.JudgeHttp(500, "", "example.com") == Diag.HttpVerdict.ServerError, "500");
+
+            // 404 на корне CDN — сервер ответил по существу, это не блокировка.
+            Check("http: 404 остаётся успехом",
+                Diag.ConnectivityProbe.JudgeHttp(404, "", "cdn.example.com") == Diag.HttpVerdict.Ok, "404");
+
+            // Ловушка `Contains`: `example.com.evil.com` СОДЕРЖИТ `example.com`,
+            // но это чужой домен — ровно так и выглядит подмена ответа.
+            Check("http: example.com.evil.com — чужой, а не свой",
+                Diag.ConnectivityProbe.JudgeHttp(302, "https://example.com.evil.com/", "example.com") == Diag.HttpVerdict.RedirectSuspect,
+                "example.com -> example.com.evil.com");
+
+            // Старый curl (до 7.75) не знает %{redirect_url} и печатает вместо
+            // значения сам шаблон. Приняв его за домен, мы объявили бы подмену
+            // там, где её нет.
+            Check("http: шаблон curl не считается доменом",
+                Diag.ConnectivityProbe.JudgeHttp(301, "%{redirect_url}", "example.com") == Diag.HttpVerdict.Ok,
+                "%{redirect_url}");
+
+            // Порт — не часть домена: иначе законный редирект на :8443
+            // выглядел бы чужой подменой.
+            Check("http: порт в Location не делает домен чужим",
+                Diag.ConnectivityProbe.JudgeHttp(301, "https://example.com:8443/x", "example.com") == Diag.HttpVerdict.Ok,
+                "example.com:8443");
+
+            // Причина обязана называть и код, и домен: «не открылось» без этого
+            // не отличить от таймаута.
+            string blocked = Diag.ConnectivityProbe.BlockedText();
+            Check("http: в причине 451 назван код",
+                blocked.IndexOf("451", StringComparison.Ordinal) >= 0 &&
+                blocked.IndexOf("закон", StringComparison.Ordinal) >= 0, blocked);
+
+            string redirect = Diag.ConnectivityProbe.RedirectSuspectText("blocked.example");
+            Check("http: в причине редиректа назван домен",
+                redirect.IndexOf("blocked.example", StringComparison.Ordinal) >= 0 &&
+                redirect.IndexOf("заглушка", StringComparison.Ordinal) >= 0, redirect);
+        }
+
+        /// <summary>
         /// Вердикты глубокой проверки: три разных отказа не должны выглядеть одинаково.
         ///
         /// Проверяем на подготовленных исключениях, а не на живой сети: сегодня
@@ -3759,6 +3918,113 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// Смена сети обязана переподбирать стратегию СРАЗУ, а не через две неудачи
+        /// по 20 минут (до 40 минут «обход включён, ничего не открывается»).
+        ///
+        /// Проверяются правила, а не живая сеть: настоящий переход «Wi-Fi → LTE»
+        /// в тесте не воспроизвести. Дебаунс проверяется вызовом NotifySignal —
+        /// тот же путь, которым идут обработчики NetworkChange.
+        /// </summary>
+        private static void TestNetworkRepick()
+        {
+            // ---- когда переподбирать
+            Check("сеть: поколение выросло — переподбор",
+                AutoZapret.Orchestrator.AutoPilot.ShouldRepick(1, 2), "1 -> 2");
+            Check("сеть: поколение то же — не переподбор",
+                !AutoZapret.Orchestrator.AutoPilot.ShouldRepick(2, 2), "2 -> 2");
+            Check("сеть: поколение назад — не переподбор",
+                !AutoZapret.Orchestrator.AutoPilot.ShouldRepick(2, 1), "2 -> 1");
+
+            // ---- кого ставить на новой сети: только проверенное
+            Check("сеть: пустой список — лучшего нет",
+                AutoZapret.Orchestrator.AutoPilot.PickBestKnown(
+                    new List<AutoZapret.Orchestrator.StrategyStats>()) == null, "null");
+
+            List<AutoZapret.Orchestrator.StrategyStats> untried =
+                new List<AutoZapret.Orchestrator.StrategyStats>
+                {
+                    // alpha высокий, но проб не было: на новой сети это лотерея,
+                    // а не «лучшее известное»
+                    new AutoZapret.Orchestrator.StrategyStats
+                        { StrategyId = "untried", Probes = 0, Alpha = 9, Beta = 1 },
+                    new AutoZapret.Orchestrator.StrategyStats
+                        { StrategyId = "fresh", Probes = 0, Alpha = 1, Beta = 1 }
+                };
+            Check("сеть: без проб лучшего нет",
+                AutoZapret.Orchestrator.AutoPilot.PickBestKnown(untried) == null, "null");
+
+            List<AutoZapret.Orchestrator.StrategyStats> one =
+                new List<AutoZapret.Orchestrator.StrategyStats>
+                {
+                    new AutoZapret.Orchestrator.StrategyStats
+                        { StrategyId = "only", Probes = 1, Alpha = 2, Beta = 1 }
+                };
+            Check("сеть: единственная с пробой — она",
+                AutoZapret.Orchestrator.AutoPilot.PickBestKnown(one) == "only",
+                AutoZapret.Orchestrator.AutoPilot.PickBestKnown(one) ?? "null");
+
+            // 3/(3+1) = 0.75 против 1/(1+1) = 0.5
+            List<AutoZapret.Orchestrator.StrategyStats> two =
+                new List<AutoZapret.Orchestrator.StrategyStats>
+                {
+                    new AutoZapret.Orchestrator.StrategyStats
+                        { StrategyId = "weak", Probes = 1, Alpha = 1, Beta = 1 },
+                    new AutoZapret.Orchestrator.StrategyStats
+                        { StrategyId = "strong", Probes = 1, Alpha = 3, Beta = 1 }
+                };
+            Check("сеть: выбирается лучшее среднее",
+                AutoZapret.Orchestrator.AutoPilot.PickBestKnown(two) == "strong",
+                AutoZapret.Orchestrator.AutoPilot.PickBestKnown(two) ?? "null");
+
+            // ---- дебаунс: сигнал учитывается сразу, событие ждёт тишины
+            AutoZapret.Orchestrator.NetworkWatcher watcher =
+                new AutoZapret.Orchestrator.NetworkWatcher { DebounceMs = 300 };
+
+            int[] fired = new int[1];
+            watcher.Changed += () => fired[0]++;
+
+            try
+            {
+                // без подписки на NetworkChange: иначе настоящая сеть (в CI это
+                // виртуальный адаптер) подмешает свои события в счётчик
+                watcher.StartWithoutSubscription();
+
+                watcher.NotifySignal();
+                watcher.NotifySignal();
+                watcher.NotifySignal();
+
+                Check("сеть: поколение растёт до дебаунса", watcher.CurrentGeneration == 3,
+                    watcher.CurrentGeneration.ToString(CultureInfo.InvariantCulture));
+                Check("сеть: событие ждёт тишины", fired[0] == 0,
+                    fired[0].ToString(CultureInfo.InvariantCulture));
+
+                DateTime limit = DateTime.Now.AddSeconds(3);
+                while (fired[0] == 0 && DateTime.Now < limit)
+                    System.Threading.Thread.Sleep(20);
+
+                Check("сеть: пачка сигналов — одно событие", fired[0] == 1,
+                    fired[0].ToString(CultureInfo.InvariantCulture));
+
+                // «ушла и вернулась»: поколение растёт снова, значит это НЕ «не менялась»
+                watcher.NotifySignal();
+
+                limit = DateTime.Now.AddSeconds(3);
+                while (fired[0] < 2 && DateTime.Now < limit)
+                    System.Threading.Thread.Sleep(20);
+
+                Check("сеть: повторный сигнал — новое событие", fired[0] == 2,
+                    fired[0].ToString(CultureInfo.InvariantCulture));
+                Check("сеть: поколение выросло после события", watcher.CurrentGeneration == 4,
+                    watcher.CurrentGeneration.ToString(CultureInfo.InvariantCulture));
+            }
+            finally
+            {
+                watcher.Stop();
+                watcher.Dispose();
+            }
+        }
+
+        /// <summary>
         /// Генератор фейков. Главное здесь — что результат проходит НАШ ЖЕ валидатор
         /// и что SNI реально читается из байтов: «выглядит как TLS» проверяется
         /// разбором, а не на глаз.
@@ -4009,6 +4275,180 @@ namespace AutoZapret.App
             List<string> none = AutoZapret.Zapret.WinwsSupervisor.AddPriorityFlag(null, true, out added);
 
             Check("приоритет: null-список не роняет", added && none.Count == 1, none.Count + " аргументов");
+        }
+
+        /// <summary>
+        /// Частичные фильтры WinDivert по содержимому пакета (`--wf-raw-part`).
+        ///
+        /// Проверяем то, чего не видно глазами: склейку, лимит 16 КБ и отказ
+        /// при отсутствии файла. Синтаксис самого фильтра здесь не проверяется
+        /// намеренно: единственная честная проверка — запуск winws, а он с
+        /// манифестом requireAdministrator спрашивает UAC на КАЖДЫЙ старт.
+        /// Поэтому синтаксис берётся дословно из примеров апстрима
+        /// (`refs/zapret-upstream/init.d/windivert.filter.examples/`), а selftest
+        /// отвечает за нашу часть: имена, пути, длину и форму аргументов.
+        /// </summary>
+        private static void TestWinDivertParts()
+        {
+            // ---- склейка: контракт из трёх строк, и все три важны
+            Check("части фильтра: склейка через and",
+                AutoZapret.Zapret.WinDivertParts.JoinParts(new[] { "a", "b" }) == "a and b",
+                AutoZapret.Zapret.WinDivertParts.JoinParts(new[] { "a", "b" }));
+
+            Check("части фильтра: пустой список — пусто",
+                AutoZapret.Zapret.WinDivertParts.JoinParts(new string[0]) == "", "пусто");
+
+            Check("части фильтра: null — пусто",
+                AutoZapret.Zapret.WinDivertParts.JoinParts(null) == "", "пусто");
+
+            Check("части фильтра: одна часть без and",
+                AutoZapret.Zapret.WinDivertParts.JoinParts(new[] { "a" }) == "a",
+                AutoZapret.Zapret.WinDivertParts.JoinParts(new[] { "a" }));
+
+            // ---- лимит 16 КБ: буфер winws — ровно 16384, последний байт под ноль
+            Check("части фильтра: 17000 символов — слишком длинный",
+                AutoZapret.Zapret.WinDivertParts.TooLong(new string('x', 17000)), "17000");
+
+            Check("части фильтра: 16000 символов — влезает",
+                !AutoZapret.Zapret.WinDivertParts.TooLong(new string('x', 16000)), "16000");
+
+            Check("части фильтра: ровно лимит — влезает",
+                !AutoZapret.Zapret.WinDivertParts.TooLong(new string('x', 16384)), "16384");
+
+            Check("части фильтра: null не длинный",
+                !AutoZapret.Zapret.WinDivertParts.TooLong(null), "null");
+
+            // ---- поставка: файлы на месте и в правильной форме
+            string dir = AutoZapret.Zapret.WinDivertParts.Dir;
+
+            if (!Directory.Exists(dir))
+            {
+                // Каталог едет в пакет вместе с exe, поэтому его отсутствие —
+                // это сломанная сборка, а не «нет данных». Но на чистом клоне
+                // без assets проверять нечего: пропуск, а не провал.
+                Skip("части фильтра: файлы на месте", "нет каталога " + dir);
+                return;
+            }
+
+            foreach (string name in AutoZapret.Zapret.WinDivertParts.Known)
+            {
+                string text, error;
+
+                bool ok = AutoZapret.Zapret.WinDivertParts.TryLoad(name, out text, out error);
+
+                Check("части фильтра: " + name + " читается", ok,
+                    ok ? text.Length + " символов" : error);
+
+                // Часть без `outbound` ловила бы и входящие пакеты, то есть
+                // desync применялся бы к тому, что пришло НАМ. Это не «чуть
+                // шире», это другой смысл фильтра.
+                Check("части фильтра: " + name + " — только исходящие",
+                    ok && text.TrimStart().StartsWith("outbound", StringComparison.Ordinal),
+                    ok ? text.TrimStart().Split('\n')[0].Trim() : "файл не прочитан");
+            }
+
+            string buildError;
+
+            List<string> allArgs = AutoZapret.Zapret.WinDivertParts.BuildArgs(
+                AutoZapret.Zapret.WinDivertParts.Known, out buildError);
+
+            Check("части фильтра: аргументы собраны",
+                allArgs != null && allArgs.Count == AutoZapret.Zapret.WinDivertParts.Known.Length,
+                allArgs == null ? buildError : allArgs.Count + " аргументов");
+
+            // Формат, который понимает winws: `@` перед путём = «читай из файла».
+            Check("части фильтра: формат --wf-raw-part=@путь",
+                allArgs != null && allArgs.Count > 0 &&
+                allArgs[0].StartsWith("--wf-raw-part=@", StringComparison.Ordinal) &&
+                allArgs[0].EndsWith(".txt", StringComparison.OrdinalIgnoreCase),
+                allArgs == null || allArgs.Count == 0 ? "нет аргументов" : allArgs[0]);
+
+            // ---- подстановка в аргументы стратегии
+            bool added;
+
+            List<string> baseArgs = new List<string> { "--wf-tcp=443", "--filter-tcp=443" };
+            List<string> partArgs = new List<string> { "--wf-raw-part=@C:\\tmp\\stun.txt" };
+
+            List<string> merged = AutoZapret.Zapret.WinDivertParts.Apply(baseArgs, partArgs, out added);
+
+            Check("части фильтра: добавлены к аргументам",
+                added && merged.Count == baseArgs.Count + 1, merged.Count + " аргументов");
+
+            // Фильтр портов остаётся: части в winws объединяются через `or`,
+            // то есть расширяют перехват, а не заменяют его.
+            Check("части фильтра: фильтр портов не тронут",
+                merged.Count == 3 && merged[1] == "--wf-tcp=443" && merged[2] == "--filter-tcp=443",
+                merged.Count == 3 ? merged[1] + " | " + merged[2] : "другое число аргументов");
+
+            // Свой `--wf-raw` замещает ВСЁ, включая части: два источника правды
+            // дали бы фильтр, которого не имел в виду никто.
+            List<string> own = new List<string> { "--wf-raw=@mine.txt", "--filter-tcp=443" };
+            List<string> kept = AutoZapret.Zapret.WinDivertParts.Apply(own, partArgs, out added);
+
+            Check("части фильтра: свой --wf-raw уважается",
+                !added && ReferenceEquals(kept, own), "не добавлено");
+
+            // ---- отказы: молчаливый пропуск здесь хуже ошибки
+            string temp = Path.Combine(Paths.DataDir, "selftest-windivert");
+
+            try
+            {
+                if (Directory.Exists(temp)) Directory.Delete(temp, true);
+                Directory.CreateDirectory(temp);
+
+                string stun = Path.Combine(temp, AutoZapret.Zapret.WinDivertParts.Stun + ".txt");
+                string quic = Path.Combine(temp, AutoZapret.Zapret.WinDivertParts.Quic + ".txt");
+
+                string text, error;
+
+                Check("части фильтра: нет файла — внятная ошибка",
+                    !AutoZapret.Zapret.WinDivertParts.TryLoadFrom(temp,
+                        AutoZapret.Zapret.WinDivertParts.Stun, out text, out error) &&
+                    !string.IsNullOrEmpty(error),
+                    string.IsNullOrEmpty(error) ? "ошибки нет — молчаливый пропуск" : error);
+
+                // Имя приходит из настроек или из чужого файла: `..` в нём
+                // превращает фильтр в «прочитай произвольный файл».
+                Check("части фильтра: неизвестное имя — отказ",
+                    !AutoZapret.Zapret.WinDivertParts.TryLoadFrom(temp, "..\\..\\hosts",
+                        out text, out error) && !string.IsNullOrEmpty(error),
+                    string.IsNullOrEmpty(error) ? "ошибки нет" : error);
+
+                // Пустой файл: load_file_nonempty() в nfqws.c делает exit(1),
+                // то есть winws не запускается вовсе.
+                File.WriteAllText(stun, "");
+                Check("части фильтра: пустой файл — отказ",
+                    !AutoZapret.Zapret.WinDivertParts.TryLoadFrom(temp,
+                        AutoZapret.Zapret.WinDivertParts.Stun, out text, out error) &&
+                    !string.IsNullOrEmpty(error),
+                    string.IsNullOrEmpty(error) ? "ошибки нет" : error);
+
+                // Один файл длиннее буфера winws.
+                File.WriteAllText(stun, new string('x', 17000));
+                Check("части фильтра: файл длиннее буфера — отказ",
+                    !AutoZapret.Zapret.WinDivertParts.TryLoadFrom(temp,
+                        AutoZapret.Zapret.WinDivertParts.Stun, out text, out error) &&
+                    !string.IsNullOrEmpty(error),
+                    string.IsNullOrEmpty(error) ? "ошибки нет" : error);
+
+                // Две части по 9000: каждая влезает, вместе — нет. Глазами
+                // такой случай не виден, а winws обрежет фильтр молча.
+                File.WriteAllText(stun, new string('x', 9000));
+                File.WriteAllText(quic, new string('y', 9000));
+
+                string longError;
+                List<string> tooLong = AutoZapret.Zapret.WinDivertParts.BuildArgsFrom(temp,
+                    new[] { AutoZapret.Zapret.WinDivertParts.Stun,
+                            AutoZapret.Zapret.WinDivertParts.Quic }, out longError);
+
+                Check("части фильтра: сумма частей больше буфера — отказ",
+                    tooLong == null && !string.IsNullOrEmpty(longError),
+                    string.IsNullOrEmpty(longError) ? "ошибки нет" : longError);
+            }
+            finally
+            {
+                try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch { }
+            }
         }
 
         /// <summary>
@@ -7229,6 +7669,42 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// Занижение окна TCP — аналог `wssize` из zapret2 (техника «YouTube WS»).
+        ///
+        /// Проверяем чистые функции: границы буфера и правило паузы. Сам
+        /// `Apply` тут не проверить — ему нужен живой сокет, а главное, ядро
+        /// Android, которое удваивает запрошенное значение. Мерять на десктопе
+        /// «сколько получилось» бессмысленно: числа будут другие, и зелёная
+        /// строка ничего не сказала бы о телефоне.
+        /// </summary>
+        private static void TestWindowClamp()
+        {
+            int low = WindowClamp.ClampBuffer(100);
+            Check("окно: нижняя граница 4096", low == WindowClamp.MinBuffer, low.ToString());
+
+            int high = WindowClamp.ClampBuffer(100000);
+            Check("окно: верхняя граница 65536", high == WindowClamp.MaxBuffer, high.ToString());
+
+            int same = WindowClamp.ClampBuffer(8192);
+            Check("окно: значение внутри границ не меняется", same == 8192, same.ToString());
+
+            bool shortChunk = WindowClamp.ShouldThrottle(100, 4096);
+            Check("окно: неполная порция не тормозит", !shortChunk, "100 из 4096");
+
+            bool fullChunk = WindowClamp.ShouldThrottle(5000, 4096);
+            Check("окно: порция набрана — пауза", fullChunk, "5000 из 4096");
+
+            bool exactChunk = WindowClamp.ShouldThrottle(4096, 4096);
+            Check("окно: ровно порция — тоже пауза", exactChunk, "4096 из 4096");
+
+            // По умолчанию техника выключена: это последняя попытка, и включать
+            // её молча нельзя. Проверяем настоящее объявление поля, а не
+            // пересказ его значения в тесте.
+            DesyncConfig fresh = new DesyncConfig();
+            Check("окно: по умолчанию выключено", !fresh.WindowClamp, "WindowClamp=" + fresh.WindowClamp);
+        }
+
+        /// <summary>
         /// Счёт техник. Отдельно от счёта стратегий, потому что шкала другая,
         /// и есть ловушка, которую надо проверить: техника, которая НЕ
         /// применилась ни разу, но чьи цели открылись сами, не должна получать
@@ -8060,6 +8536,35 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// Стратегия из одного профиля — для проверок парсера без файлов.
+        ///
+        /// Цели заданы inline-доменом (`--hostlist-domains`), поэтому проверка
+        /// не зависит от того, установлен ли движок и есть ли в нём `lists\`:
+        /// иначе на чистом клоне она объявляла бы провал разбора там, где
+        /// разбор как раз работает.
+        /// </summary>
+        private static AutoZapret.Zapret.Strategy OneProfileStrategy(string id, params string[] args)
+        {
+            AutoZapret.Zapret.Strategy strategy = new AutoZapret.Zapret.Strategy { Id = id, Name = id };
+
+            strategy.GlobalArgs.Add("--wf-tcp=443");
+
+            AutoZapret.Zapret.StrategyProfile profile = new AutoZapret.Zapret.StrategyProfile
+            {
+                Name = id,
+                Label = "tcp:443"
+            };
+
+            profile.Args.Add("--filter-tcp=443");
+            profile.Args.Add("--hostlist-domains=example.com");
+            profile.Args.AddRange(args);
+
+            strategy.Profiles.Add(profile);
+
+            return strategy;
+        }
+
+        /// <summary>
         /// Разбор конфигов winws в нашу модель (P10.5).
         ///
         /// Проверяем на НАСТОЯЩЕЙ стратегии из assets, а не на выдуманной:
@@ -8114,6 +8619,77 @@ namespace AutoZapret.App
                     lua.Lua && lua.Summary().IndexOf("Lua", StringComparison.Ordinal) >= 0,
                     lua.Summary());
             }
+
+            // ---- TTL-опции профиля (`--orig-*`, `--dup-*`)
+            //
+            // blockcheck.sh применяет два приёма, которых нет ни в одной нашей
+            // стратегии: `--orig-ttl=1 --orig-mod-start=s1 --orig-mod-cutoff=d1`
+            // (пустой ACK в ответ на SYN,ACK умирает, не дойдя ни до DPI, ни до
+            // сервера, а недостающий ACK уезжает в первом пакете данных) и
+            // `--dup-ttl` / `--dup-autottl` (дубли умирают по дороге, иначе
+            // сервер видит два рукопожатия и отвечает с задержкой около секунды).
+            //
+            // Наш движок TTL не правит вовсе, поэтому проверить можно ровно
+            // одно: опции РАЗОБРАНЫ в модель профиля и названы в отчёте, а не
+            // выброшены молча. Проверка стоит ДО выхода по спискам: ей не нужен
+            // ни движок, ни `lists\`.
+            AutoZapret.Zapret.Own.CompatResult ttlCompat =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneProfileStrategy("test.ttl",
+                        "--orig-ttl=1",
+                        "--orig-mod-start=s1",
+                        "--orig-mod-cutoff=d1",
+                        "--dup-ttl=3",
+                        "--dup-autottl=-3"),
+                    placeholders);
+
+            AutoZapret.Zapret.Own.ProfileTtl ttl =
+                ttlCompat.TtlMods.Count > 0 ? ttlCompat.TtlMods[0] : null;
+
+            Check("совместимость: --orig-ttl разобран",
+                ttl != null && ttl.OrigTtl == 1,
+                ttl == null ? "нет записи в модели" : ttl.Describe());
+
+            Check("совместимость: --orig-mod-start разобран",
+                ttl != null && ttl.OrigModStart == "s1",
+                ttl == null ? "нет записи в модели" : ttl.Describe());
+
+            Check("совместимость: --dup-ttl разобран",
+                ttl != null && ttl.DupTtl == 3,
+                ttl == null ? "нет записи в модели" : ttl.Describe());
+
+            Check("совместимость: --dup-autottl разобран",
+                ttl != null && ttl.DupAutoTtl == "-3",
+                ttl == null ? "нет записи в модели" : ttl.Describe());
+
+            // TTL — не причина выбрасывать профиль: он исполним и без модификации,
+            // просто ведёт себя иначе (это и сказано в отчёте)
+            Check("совместимость: TTL не выбрасывает профиль",
+                ttlCompat.ProfilesUsable == 1, ttlCompat.Summary());
+
+            Check("совместимость: --orig-ttl назван неподдержанным",
+                ttlCompat.Unsupported.Exists(u => u.StartsWith("--orig-ttl=1", StringComparison.Ordinal)),
+                string.Join(", ", ttlCompat.Unsupported.ToArray()));
+
+            Check("совместимость: --dup-ttl назван неподдержанным",
+                ttlCompat.Unsupported.Exists(u => u.StartsWith("--dup-ttl=3", StringComparison.Ordinal)),
+                string.Join(", ", ttlCompat.Unsupported.ToArray()));
+
+            // ---- опция, которой нет в движке вовсе
+            //
+            // `--orig-fooling` в winws.exe отсутствует (проверено поиском
+            // литерала). Правило проекта: неподдержанное — в Unsupported с
+            // причиной, а не в тишину. Иначе стратегия «работает» и не делает
+            // половину того, что в ней написано.
+            AutoZapret.Zapret.Own.CompatResult alienCompat =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneProfileStrategy("test.alien", "--orig-fooling=md5sig"), placeholders);
+
+            Check("совместимость: незнакомая опция названа с причиной",
+                alienCompat.Unsupported.Exists(u =>
+                    u.StartsWith("--orig-fooling", StringComparison.Ordinal) &&
+                    u.IndexOf("не разбирает", StringComparison.Ordinal) >= 0),
+                string.Join(", ", alienCompat.Unsupported.ToArray()));
 
             if (compat.ListsMissing)
             {
@@ -8238,6 +8814,45 @@ namespace AutoZapret.App
             Check("совместимость: выброшенный профиль назван",
                 compat.Dropped.Count == strategy.Profiles.Count - compat.ProfilesUsable,
                 compat.Dropped.Count + " шт.");
+
+            // ---- регресс: TTL-ветка не должна ничего съесть у обычных стратегий
+            //
+            // Проверяем на настоящих наборах, а не на выдуманных. Наборы могут
+            // меняться (импорт чужих .bat), поэтому «стратегии нет» и «нет
+            // списков» — это skip, а не провал: иначе проверка начнёт краснеть
+            // от смены данных, а не от поломки кода.
+            string[] samples = { "flowseal.general-alt", "stressozz.Yv17", "flowseal.general-exp" };
+            int samplesChecked = 0;
+            List<string> samplesBroken = new List<string>();
+
+            foreach (string id in samples)
+            {
+                AutoZapret.Zapret.Strategy sample = store.Find(id);
+                if (sample == null) continue;
+
+                AutoZapret.Zapret.Own.CompatResult sampleCompat =
+                    AutoZapret.Zapret.Own.WinwsCompat.Parse(sample, placeholders);
+
+                if (sampleCompat.ListsMissing) continue;
+
+                samplesChecked++;
+
+                if (sampleCompat.ProfilesUsable == 0)
+                    samplesBroken.Add(id + ": " + sampleCompat.Summary());
+            }
+
+            if (samplesChecked == 0)
+            {
+                Skip("совместимость: TTL-опции не ломают наборы", "наборы или lists недоступны");
+            }
+            else
+            {
+                Check("совместимость: TTL-опции не ломают наборы",
+                    samplesBroken.Count == 0,
+                    samplesBroken.Count == 0
+                        ? samplesChecked + " шт. разобрано"
+                        : string.Join("; ", samplesBroken.ToArray()));
+            }
         }
 
         /// <summary>
@@ -8871,6 +9486,35 @@ namespace AutoZapret.App
                 "# комментарий\nvirkgj.com\n\nvirkgj.com\nvmmzovy.com\n");
 
             Check("CfProxy: разбор списка без дублей", parsed.Count == 2, parsed.Count + " шт.");
+
+            // ---- свои домены: первыми и без зависимости от публичного списка
+            //
+            // Публичный список в selftest может быть не загружен вовсе — и это
+            // правильное состояние для проверки: свой домен не должен
+            // зависеть от чужого файла и чужой сети. Если маршрут появился
+            // при пустом публичном списке, значит приоритет настоящий.
+            AutoZapret.Proxy.CfProxyPool.SetOwnDomains(
+                new[] { " Example.COM ", "my.example.com", "my.example.com" });
+
+            List<string> ownRoutes = AutoZapret.Proxy.CfProxyPool.Routes(2, 3);
+
+            Check("CfProxy: свой домен идёт ПЕРВЫМ в маршрутах",
+                ownRoutes.Count > 0 && ownRoutes[0] == "kws2.example.com",
+                ownRoutes.Count > 0 ? ownRoutes[0] : "пусто");
+
+            Check("CfProxy: свои домены нормализованы и без дублей",
+                AutoZapret.Proxy.CfProxyPool.OwnDomains.Count == 2,
+                AutoZapret.Proxy.CfProxyPool.OwnDomains.Count + " шт.");
+
+            // Пустой список — законное состояние: пул обязан остаться рабочим
+            // (просто без своих доменов), а не падать на null.
+            AutoZapret.Proxy.CfProxyPool.SetOwnDomains(new string[0]);
+
+            Check("CfProxy: без своих доменов маршруты не падают",
+                AutoZapret.Proxy.CfProxyPool.Routes(2, 3) != null, "ok");
+
+            Check("CfProxy: свои домены сброшены",
+                AutoZapret.Proxy.CfProxyPool.OwnDomains.Count == 0, "0");
         }
 
         /// <summary>
@@ -9565,6 +10209,267 @@ namespace AutoZapret.App
                     targets.TrueForAll(t => t.Port > 0 && t.Port < 65536),
                     targets.Count + " целей");
             }
+        }
+
+        /// <summary>
+        /// Подбор «белых» SNI по ASN: какое имя DPI пропускает для конкретной
+        /// автономной системы.
+        ///
+        /// Сеть здесь НЕ используется, и это осознанно: провайдер у каждого
+        /// свой, поэтому проверка, которой нужен чужой маршрут, доказывает
+        /// только то, что на моей машине сегодня повезло. Проверяем то, что
+        /// ломается молча: батч больше пяти (человек ждёт окно таймаута на
+        /// каждое имя), дубли в батче (одно имя «проверено» дважды), разбор
+        /// файла (комментарий становится доменом), выбор цели по RTT
+        /// (перебор уходит на дальний сервер и длится полчаса) и сборку
+        /// ClientHello (неверная длина — сервер молчит, и «имя не прошло»
+        /// неотличимо от «мы собрали мусор»).
+        /// </summary>
+        private static void TestWhiteSni()
+        {
+            // ---- батч
+            List<string> many = new List<string>();
+            for (int i = 0; i < 20; i++) many.Add("d" + i.ToString(CultureInfo.InvariantCulture) + ".example.com");
+
+            List<string> five = AutoZapret.Diag.WhiteSni.PickBatch(many, 5);
+            Check("белые SNI: батч не больше 5", five.Count == 5, five.Count + " шт.");
+
+            // Потолок встроен в функцию, а не в вызывающий код: «по 5» — это
+            // про терпение человека, и обойти его снаружи не должно быть можно.
+            List<string> capped = AutoZapret.Diag.WhiteSni.PickBatch(many, 50);
+            Check("белые SNI: запрос 50 всё равно даёт 5",
+                capped.Count == AutoZapret.Diag.WhiteSni.MaxBatch, capped.Count + " шт.");
+
+            Check("белые SNI: размер 1 соблюдён",
+                AutoZapret.Diag.WhiteSni.PickBatch(many, 1).Count == 1, "1 шт.");
+            Check("белые SNI: пустой вход -> пусто",
+                AutoZapret.Diag.WhiteSni.PickBatch(new List<string>(), 5).Count == 0, "0 шт.");
+            Check("белые SNI: null -> пусто",
+                AutoZapret.Diag.WhiteSni.PickBatch(null, 5).Count == 0, "0 шт.");
+            Check("белые SNI: размер 0 -> пусто",
+                AutoZapret.Diag.WhiteSni.PickBatch(many, 0).Count == 0, "0 шт.");
+
+            // Дубли: без дедупликации одно и то же имя проверялось бы дважды,
+            // а в отчёте выглядело бы как два независимых «ответа».
+            List<string> dupes = new List<string>
+            {
+                "a.example.com", "A.Example.COM", "a.example.com", "", "   ", "b.example.com"
+            };
+            List<string> unique = AutoZapret.Diag.WhiteSni.PickBatch(dupes, 5);
+            Check("белые SNI: дубли не удваивают батч", unique.Count == 2,
+                string.Join(", ", unique.ToArray()));
+            Check("белые SNI: имя приведено к нижнему регистру",
+                unique.Count > 0 && unique[0] == "a.example.com",
+                unique.Count > 0 ? unique[0] : "нет");
+
+            // ---- файл
+            string path = AutoZapret.Diag.WhiteSni.ListPath;
+
+            if (File.Exists(path))
+            {
+                List<string> list = AutoZapret.Diag.WhiteSni.LoadCandidates(path);
+                Check("белые SNI: список из файла загружен", list.Count >= 10, list.Count + " имён");
+                Check("белые SNI: у всех имён валидный домен",
+                    list.TrueForAll(n => AutoZapret.Diag.WhiteSni.IsPlainDomain(n)), "ok");
+                Check("белые SNI: в файле есть gosuslugi.ru",
+                    list.Contains("gosuslugi.ru"), "ok");
+            }
+            else
+            {
+                // Файл едет с программой, но на Linux-сборке assets рядом
+                // с бинарником нет — это не провал, а отсутствие данных.
+                Skip("белые SNI: список из файла", "white-sni.txt нет");
+            }
+
+            // Стартовый набор в коде — резерв, если файл потеряли.
+            Check("белые SNI: стартовый набор непуст",
+                AutoZapret.Diag.WhiteSni.StarterList.Length >= 10,
+                AutoZapret.Diag.WhiteSni.StarterList.Length + " имён");
+            Check("белые SNI: стартовый набор — валидные домены",
+                Array.TrueForAll(AutoZapret.Diag.WhiteSni.StarterList,
+                                 delegate(string n) { return AutoZapret.Diag.WhiteSni.IsPlainDomain(n); }),
+                "ok");
+
+            // ---- разбор файла на подготовленном тексте
+            string sample =
+                "# комментарий\n" +
+                "\n" +
+                "gosuslugi.ru\n" +
+                "13335 kws.example.net\n" +
+                "AS15169 tls.example.org\n" +
+                "мусор с пробелом\n";
+
+            List<string> parsed = AutoZapret.Diag.WhiteSni.ParseCandidates(sample);
+            Check("белые SNI: разбор строк файла", parsed.Count == 3,
+                string.Join(", ", parsed.ToArray()));
+            Check("белые SNI: комментарий не стал именем",
+                !parsed.Contains("#"), "ok");
+
+            Dictionary<string, string> map = AutoZapret.Diag.WhiteSni.ParseResults(sample);
+            Check("белые SNI: результат <asn> <sni> разобран",
+                map.Count == 2 && map.ContainsKey("13335"), map.Count + " записей");
+
+            string prefixed;
+            bool hasPrefixed = map.TryGetValue("15169", out prefixed) && prefixed == "tls.example.org";
+            Check("белые SNI: префикс AS в номере допустим", hasPrefixed,
+                hasPrefixed ? prefixed : "нет");
+
+            // ---- запись результата
+            List<AutoZapret.Diag.WhiteSniResult> results =
+                new List<AutoZapret.Diag.WhiteSniResult>
+                {
+                    new AutoZapret.Diag.WhiteSniResult { Asn = "15169", Sni = "vk.com", Found = true },
+                    new AutoZapret.Diag.WhiteSniResult { Asn = "24940", Found = false },
+                    new AutoZapret.Diag.WhiteSniResult { Asn = "13335", Sni = "gosuslugi.ru", Found = true }
+                };
+
+            string text = AutoZapret.Diag.WhiteSni.ToText(results);
+            Dictionary<string, string> back = AutoZapret.Diag.WhiteSni.ParseResults(text);
+
+            string roundTrip;
+            bool okRound = back.TryGetValue("13335", out roundTrip) && roundTrip == "gosuslugi.ru";
+            Check("белые SNI: результат переживает запись и чтение",
+                okRound && back.Count == 2, back.Count + " записей");
+            Check("белые SNI: ненайденное не записано",
+                !back.ContainsKey("24940"), "ok");
+            Check("белые SNI: строки отсортированы по номеру ASN",
+                text.IndexOf("13335", StringComparison.Ordinal) <
+                text.IndexOf("15169", StringComparison.Ordinal), "ok");
+            Check("белые SNI: итог называет число ASN",
+                AutoZapret.Diag.WhiteSni.Summary(results).IndexOf("3", StringComparison.Ordinal) >= 0,
+                AutoZapret.Diag.WhiteSni.Summary(results));
+
+            // ---- группировка по ASN на настоящем файле целей
+            string tcp16 = System.IO.Path.Combine(Paths.BaseDir, "assets", "diag", "tcp16.json");
+
+            if (File.Exists(tcp16))
+            {
+                List<AutoZapret.Diag.WhiteSniTarget> targets =
+                    AutoZapret.Diag.WhiteSni.LoadTargets(tcp16);
+                List<AutoZapret.Diag.WhiteSniGroup> groups =
+                    AutoZapret.Diag.WhiteSni.GroupByAsn(targets);
+
+                Check("белые SNI: ASN прочитаны из tcp16.json", groups.Count >= 40,
+                    groups.Count + " ASN");
+                Check("белые SNI: у всех целей есть номер ASN",
+                    targets.TrueForAll(t => t.Asn.Length > 0), targets.Count + " целей");
+
+                // «24940☆» без нормализации дал бы отдельную группу — то есть
+                // тот же ASN перебирался бы дважды.
+                Check("белые SNI: пометка «☆» снята с ASN",
+                    targets.TrueForAll(t => AutoZapret.Diag.WhiteSni.NormalizeAsn(t.Asn) == t.Asn),
+                    "ok");
+                Check("белые SNI: в группе только цифры",
+                    groups.TrueForAll(g => g.Asn.Length > 0 &&
+                                           AutoZapret.Diag.WhiteSni.NormalizeAsn(g.Asn) == g.Asn),
+                    "ok");
+                Check("белые SNI: пустых групп нет",
+                    groups.TrueForAll(g => g.Targets.Count > 0), "ok");
+
+                bool sorted = true;
+                for (int i = 1; i < groups.Count; i++)
+                {
+                    long prev = long.Parse(groups[i - 1].Asn, CultureInfo.InvariantCulture);
+                    long cur = long.Parse(groups[i].Asn, CultureInfo.InvariantCulture);
+                    if (prev > cur) { sorted = false; break; }
+                }
+                Check("белые SNI: группы отсортированы по номеру", sorted, "ok");
+            }
+            else
+            {
+                Skip("белые SNI: ASN из tcp16.json", "файла нет");
+            }
+
+            // ---- выбор цели: минимальный RTT среди тех, где воспроизвёлся обрыв
+            List<AutoZapret.Diag.WhiteSniProbe> probes =
+                new List<AutoZapret.Diag.WhiteSniProbe>
+                {
+                    new AutoZapret.Diag.WhiteSniProbe
+                    {
+                        Target = new AutoZapret.Diag.WhiteSniTarget { Provider = "дальний", Ip = "1.1.1.1" },
+                        Connected = true, Blocked = true, RttMs = 120
+                    },
+                    new AutoZapret.Diag.WhiteSniProbe
+                    {
+                        Target = new AutoZapret.Diag.WhiteSniTarget { Provider = "ближний", Ip = "2.2.2.2" },
+                        Connected = true, Blocked = true, RttMs = 20
+                    },
+                    new AutoZapret.Diag.WhiteSniProbe
+                    {
+                        Target = new AutoZapret.Diag.WhiteSniTarget { Provider = "быстрый без обрыва", Ip = "3.3.3.3" },
+                        Connected = true, Blocked = false, RttMs = 5
+                    },
+                    new AutoZapret.Diag.WhiteSniProbe
+                    {
+                        Target = new AutoZapret.Diag.WhiteSniTarget { Provider = "мёртвый", Ip = "4.4.4.4" },
+                        Connected = false, Blocked = false, RttMs = 1
+                    }
+                };
+
+            AutoZapret.Diag.WhiteSniProbe pick = AutoZapret.Diag.WhiteSni.PickTarget(probes);
+            Check("белые SNI: цель — минимальный RTT с обрывом",
+                pick != null && pick.Target.Provider == "ближний",
+                pick == null ? "null" : pick.Target.Provider);
+
+            List<AutoZapret.Diag.WhiteSniProbe> noBlock =
+                new List<AutoZapret.Diag.WhiteSniProbe>
+                {
+                    new AutoZapret.Diag.WhiteSniProbe
+                    {
+                        Target = new AutoZapret.Diag.WhiteSniTarget { Provider = "медленный", Ip = "1.1.1.1" },
+                        Connected = true, RttMs = 90
+                    },
+                    new AutoZapret.Diag.WhiteSniProbe
+                    {
+                        Target = new AutoZapret.Diag.WhiteSniTarget { Provider = "быстрый", Ip = "2.2.2.2" },
+                        Connected = true, RttMs = 10
+                    }
+                };
+
+            AutoZapret.Diag.WhiteSniProbe fallback = AutoZapret.Diag.WhiteSni.PickTarget(noBlock);
+            Check("белые SNI: без обрыва берётся самая быстрая",
+                fallback != null && fallback.Target.Provider == "быстрый",
+                fallback == null ? "null" : fallback.Target.Provider);
+
+            List<AutoZapret.Diag.WhiteSniProbe> dead =
+                new List<AutoZapret.Diag.WhiteSniProbe>
+                {
+                    new AutoZapret.Diag.WhiteSniProbe { Target = new AutoZapret.Diag.WhiteSniTarget(), Connected = false }
+                };
+            Check("белые SNI: нет отозвавшихся -> цели нет",
+                AutoZapret.Diag.WhiteSni.PickTarget(dead) == null, "ok");
+            Check("белые SNI: пустой список -> цели нет",
+                AutoZapret.Diag.WhiteSni.PickTarget(new List<AutoZapret.Diag.WhiteSniProbe>()) == null, "ok");
+
+            // ---- формат имени
+            Check("белые SNI: маска не годится как SNI",
+                !AutoZapret.Diag.WhiteSni.IsPlainDomain("*.example.com"), "*.example.com");
+            Check("белые SNI: исключение не годится как SNI",
+                !AutoZapret.Diag.WhiteSni.IsPlainDomain("!example.com"), "!example.com");
+            Check("белые SNI: localhost не домен",
+                !AutoZapret.Diag.WhiteSni.IsPlainDomain("localhost"), "localhost");
+            Check("белые SNI: адрес не домен",
+                !AutoZapret.Diag.WhiteSni.IsPlainDomain("1.2.3.4"), "1.2.3.4");
+            Check("белые SNI: обычный домен годится",
+                AutoZapret.Diag.WhiteSni.IsPlainDomain("gosuslugi.ru"), "gosuslugi.ru");
+
+            // ---- ClientHello: собирается руками, поэтому длину проверяем сами.
+            //      Неверная длина = сервер молчит, и «имя не прошло» неотличимо
+            //      от «мы отправили мусор».
+            byte[] hello = AutoZapret.Diag.WhiteSni.BuildClientHello("gosuslugi.ru");
+            Check("белые SNI: ClientHello — это handshake",
+                hello.Length > 40 && hello[0] == 0x16 && hello[1] == 0x03,
+                hello.Length + " Б");
+
+            int recordLen = (hello[3] << 8) | hello[4];
+            Check("белые SNI: длина записи сходится с буфером",
+                recordLen == hello.Length - 5, recordLen + " против " + (hello.Length - 5));
+
+            Check("белые SNI: имя есть внутри ClientHello",
+                Encoding.ASCII.GetString(hello).IndexOf("gosuslugi.ru", StringComparison.Ordinal) >= 0,
+                "ok");
+            Check("белые SNI: ClientHello влезает в одну запись",
+                hello.Length < 16384, hello.Length + " Б");
         }
 
         /// <summary>

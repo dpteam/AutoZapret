@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using AutoZapret.Core;
 
@@ -93,17 +94,23 @@ namespace AutoZapret.Zapret
         /// из стратегии при этом убираются: два `--debug` winws не поймёт.
         /// </summary>
         public string Start(Strategy strategy, Dictionary<string, string> placeholders,
-                            List<string> extraArgs = null)
+                            List<string> extraArgs = null, List<string> rawParts = null)
         {
-            return StartCore(strategy, placeholders, extraArgs, false);
+            return StartCore(strategy, placeholders, extraArgs, false, false, rawParts);
         }
 
         /// <summary>
         /// Тело запуска. retried — уже была одна попытка после «фильтр занят»;
         /// второй раз не повторяем, иначе на чужом процессе получится цикл.
+        ///
+        /// rawParts — имена частей ядрового фильтра по содержимому
+        /// (`WinDivertParts.Known`). По умолчанию null: стратегии запускаются
+        /// ровно так, как написаны, а сужение фильтра — осознанный выбор того,
+        /// кто запускает.
         /// </summary>
         private string StartCore(Strategy strategy, Dictionary<string, string> placeholders,
-                                 List<string> extraArgs, bool retried, bool noPriority = false)
+                                 List<string> extraArgs, bool retried, bool noPriority = false,
+                                 List<string> rawParts = null)
         {
             if (strategy == null) return "Стратегия не выбрана.";
 
@@ -183,6 +190,44 @@ namespace AutoZapret.Zapret
 
             if (extraArgs != null && extraArgs.Count > 0) args = MergeArgs(args, extraArgs);
 
+            // ---- ядровый фильтр по содержимому пакета (--wf-raw-part)
+            //
+            // Проверяем ДО запуска и отказываемся целиком, если части не
+            // годятся: фильтр, которого нет, выглядит как «обход включён, а
+            // сайт не открывается», и искать причину будут в стратегии.
+            string partsError;
+            List<string> partArgs = WinDivertParts.BuildArgs(rawParts, out partsError);
+
+            if (partArgs == null)
+            {
+                Log.Error("WINWS", "части фильтра WinDivert: " + partsError);
+                SetState(ProtectionState.Error, partsError);
+                return partsError;
+            }
+
+            if (partArgs.Count > 0)
+            {
+                if (!_engine.SupportsOption(kind, WinDivertParts.Option))
+                {
+                    // Флаг, которого нет в движке, — это отказ запуска, а не
+                    // игнор. Не передаём, но и молчать нельзя: человек включил
+                    // ядровый фильтр, а его не применили.
+                    Log.Warn("WINWS", "движок " + kind + " не знает " + WinDivertParts.Option +
+                                      " — фильтр по содержимому не применён");
+                }
+                else
+                {
+                    bool addedParts;
+                    args = WinDivertParts.Apply(args, partArgs, out addedParts);
+
+                    if (addedParts)
+                        Log.Info("WINWS", "фильтр по содержимому: частей " + partArgs.Count);
+                    else
+                        Log.Warn("WINWS", "стратегия уже задаёт --wf-raw/--wf-raw-part — " +
+                                          "свои части не добавлены");
+                }
+            }
+
             args = ApplyWinDivertPriority(kind, args, noPriority, out bool priorityAdded);
 
             Log.Info("WINWS", "старт " + kind + " стратегии '" + strategy.Name + "', аргументов: " + args.Count);
@@ -250,7 +295,7 @@ namespace AutoZapret.Zapret
 
                         // повторяем ровно один раз: если и теперь занято,
                         // значит это ЧУЖОЙ процесс, и его трогать нельзя
-                        return StartCore(strategy, placeholders, extraArgs, true, noPriority);
+                        return StartCore(strategy, placeholders, extraArgs, true, noPriority, rawParts);
                     }
 
                     // Приоритет фильтра — новая опция, и её совместимость с
@@ -266,7 +311,7 @@ namespace AutoZapret.Zapret
                         lock (_gate) { _process = null; _trackedPids.Clear(); }
                         ForgetOwn(proc.Id);
 
-                        return StartCore(strategy, placeholders, extraArgs, retried, true);
+                        return StartCore(strategy, placeholders, extraArgs, retried, true, rawParts);
                     }
 
                     string msg = "winws завершился сразу (код " + code + "). Проверьте аргументы стратегии.";
@@ -957,6 +1002,325 @@ namespace AutoZapret.Zapret
         public void Dispose()
         {
             try { Stop(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Ядровый фильтр WinDivert по СОДЕРЖИМОМУ пакета (`--wf-raw-part=@файл`).
+    ///
+    /// ЗАЧЕМ ЭТО НУЖНО.
+    /// Фильтр по портам winws собирает так (nfq/nfqws.c, `wf_make_filter`): для
+    /// исходящих добавляется `(!tcp or tcp.Syn or tcp.Rst or tcp.Fin or
+    /// tcp.PayloadLength>0)`. То есть на `--wf-tcp=443` в user mode уходит
+    /// КАЖДЫЙ исходящий пакет с данными: загрузка файла, отправка сообщения,
+    /// отдача экрана. Каждый такой пакет копируется в процесс, разбирается и
+    /// возвращается обратно — отсюда просадка именно исходящей скорости
+    /// (входящие подтверждения мелкие и под условие не попадали).
+    ///
+    /// С `--wf-raw-part` решение принимает ЯДРО: в user mode попадают только
+    /// пакеты нужной формы, остальное отбрасывается до копирования. Это не
+    /// оптимизация «на всякий случай», а разница «до 100 % ядра против ~0»
+    /// (docs/windows.md апстрима).
+    ///
+    /// ПОЧЕМУ ФАЙЛЫ, А НЕ СТРОКИ В КОДЕ.
+    /// Синтаксис фильтра WinDivert не наш: он описан в документации драйвера,
+    /// а готовые рабочие примеры лежат в самом zapret
+    /// (`init.d/windivert.filter.examples/`). Держать его в `assets/windivert`
+    /// — то же решение, что и «стратегии в JSON»: новая часть фильтра это файл,
+    /// а не ветка `if` в коде. И менять её можно, не пересобирая программу.
+    ///
+    /// ГРАНИЦЫ ЯЗЫКА (важно, чтобы не «улучшить» файлы).
+    /// В WinDivert НЕТ побитовых операций — автор прямо пишет: «windivert cannot
+    /// filter by bit fields, lacks shift and bitwise logic operations». Поэтому
+    /// long header у QUIC проверяется диапазоном `Payload[0]>=0xC0 and
+    /// Payload[0]<0xD0`, а не `Payload[0] and 0x80 != 0`: второе просто не
+    /// соберётся, и фильтр не откроется. По той же причине в файлах нет
+    /// комментариев — язык их не знает, а содержимое подставляется в выражение
+    /// дословно.
+    ///
+    /// ПРО ЛИМИТ 16 КБ.
+    /// winws собирает итоговый фильтр в буфер `char windivert_filter[16384]`
+    /// (nfq/nfqws.c) и переполнение не проверяет: `snprintf`/`strncat` обрезают
+    /// МОЛЧА. Обрезанный фильтр открывается и ловит не то, а выглядит это как
+    /// «обход включён, а сайт не открывается». Поэтому длину считаем сами и
+    /// отказываемся запускаться с внятным текстом.
+    /// </summary>
+    public static class WinDivertParts
+    {
+        /// <summary>Имя опции. `@` перед путём означает «читать фильтр из файла».</summary>
+        public const string Option = "--wf-raw-part";
+
+        /// <summary>
+        /// Лимит итогового фильтра — ровно размер буфера winws
+        /// (`windivert_filter[16384]` в nfq/nfqws.c). Не круглое число «на глаз».
+        /// </summary>
+        public const int MaxFilterLength = 16384;
+
+        /// <summary>
+        /// Запас под служебную часть фильтра, которую дописывает сам winws:
+        /// пролог `!impostor and !loopback`, `ifIdx`, `ip`/`ipv6` и ветку
+        /// портов из `--wf-tcp`/`--wf-udp`.
+        ///
+        /// Наши части лежат в ТОМ ЖЕ буфере, поэтому «16 КБ частей» — это уже
+        /// переполнение. Реальные части занимают сотни байт, так что запас в
+        /// 2 КБ ничего не ограничивает на практике и срабатывает только тогда,
+        /// когда фильтр действительно упёрся в потолок.
+        /// </summary>
+        public const int ServiceReserve = 2048;
+
+        public const string Stun = "stun";
+        public const string Quic = "quic";
+        public const string DiscordMedia = "discord-media";
+        public const string TlsClientHello = "tls-clienthello";
+
+        /// <summary>
+        /// Белый список имён. Имя может прийти из настроек или из чужого файла,
+        /// а `..\..\Windows\System32\drivers\etc\hosts` превращает «фильтр» в
+        /// «прочитай произвольный файл» — поэтому только эти четыре.
+        /// </summary>
+        public static readonly string[] Known =
+        {
+            Stun,
+            Quic,
+            DiscordMedia,
+            TlsClientHello
+        };
+
+        /// <summary>Каталог с частями фильтров. Едет в пакет вместе с exe.</summary>
+        public static string Dir
+        {
+            get { return Path.Combine(Paths.BaseDir, "assets", "windivert"); }
+        }
+
+        public static bool IsKnown(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+
+            foreach (string known in Known)
+                if (string.Equals(known, name, StringComparison.OrdinalIgnoreCase)) return true;
+
+            return false;
+        }
+
+        /// <summary>Путь к файлу части. null — имя не из белого списка.</summary>
+        public static string FilePath(string name)
+        {
+            return FilePath(Dir, name);
+        }
+
+        /// <summary>То же с явным каталогом: нужно проверкам, которые подменяют каталог.</summary>
+        public static string FilePath(string dir, string name)
+        {
+            if (!IsKnown(name)) return null;
+
+            return Path.Combine(dir, name + ".txt");
+        }
+
+        /// <summary>
+        /// Склеить части через ` and `.
+        ///
+        /// Чистая функция, без диска и без движка: по ней считается длина, и
+        /// её проверяет selftest. Пробелы по краям срезаются (в файлах перевод
+        /// строки в конце, и без Trim() вышло бы `a\n and b`), пустые части
+        /// пропускаются.
+        ///
+        /// Склеиваем через `and`, хотя winws объединяет части через `or`
+        /// (`wf_make_filter`): здесь это проверка ФОРМЫ и оценка РАЗМЕРА, а не
+        /// сборка фильтра движка. По длине `and` и `or` отличаются на символ,
+        /// то есть потолок от этого не меняется.
+        /// </summary>
+        public static string JoinParts(IEnumerable<string> parts)
+        {
+            if (parts == null) return "";
+
+            List<string> kept = new List<string>();
+
+            foreach (string part in parts)
+            {
+                if (part == null) continue;
+
+                string trimmed = part.Trim();
+                if (trimmed.Length == 0) continue;
+
+                kept.Add(trimmed);
+            }
+
+            return string.Join(" and ", kept.ToArray());
+        }
+
+        /// <summary>
+        /// Длиннее ли фильтр, чем помещается в буфер winws.
+        ///
+        /// Строго больше: 16384 символа — это ровно размер буфера, а последний
+        /// байт нужен под завершающий ноль.
+        /// </summary>
+        public static bool TooLong(string filter)
+        {
+            return filter != null && filter.Length > MaxFilterLength;
+        }
+
+        /// <summary>
+        /// Прочитать часть фильтра. Ошибка — текстом, а не молчаливым пропуском:
+        /// «фильтра нет» и «фильтр не тот» лечатся по-разному, и человек,
+        /// включивший ядровый фильтр, обязан узнать, что его не применили.
+        /// </summary>
+        public static bool TryLoad(string name, out string text, out string error)
+        {
+            return TryLoadFrom(Dir, name, out text, out error);
+        }
+
+        /// <summary>То же с явным каталогом — чтобы проверять «файла нет» без порчи assets.</summary>
+        public static bool TryLoadFrom(string dir, string name, out string text, out string error)
+        {
+            text = null;
+            error = null;
+
+            string path = FilePath(dir, name);
+
+            if (path == null)
+            {
+                error = "неизвестный фильтр WinDivert '" + name + "'. Допустимые: " +
+                        string.Join(", ", Known);
+                return false;
+            }
+
+            if (!File.Exists(path))
+            {
+                error = "нет файла фильтра WinDivert: " + path +
+                        " — фильтр не передан, а не проигнорирован";
+                return false;
+            }
+
+            try
+            {
+                text = File.ReadAllText(path);
+            }
+            catch (Exception ex)
+            {
+                error = "не удалось прочитать фильтр WinDivert " + path + ": " + ex.Message;
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                // Пустой файл — это не «фильтра нет», а ОТКАЗ запуска движка:
+                // load_file_nonempty() в nfqws.c на пустом файле делает exit(1).
+                // Снаружи выглядело бы как «стратегия не работает».
+                error = "файл фильтра WinDivert пуст: " + path +
+                        " — на пустой части winws не запускается";
+                return false;
+            }
+
+            if (text.Length > MaxFilterLength)
+            {
+                error = "часть фильтра WinDivert " + path + " длиннее " + MaxFilterLength +
+                        " символов (" + text.Length + ") — winws обрежет её молча";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Аргументы `--wf-raw-part=@путь` для выбранных частей.
+        ///
+        /// null + error означает отказ: неизвестное имя, нет файла, пустой файл
+        /// или фильтр не влезает в буфер. Пустой список — «частей не просили».
+        /// </summary>
+        public static List<string> BuildArgs(IEnumerable<string> names, out string error)
+        {
+            return BuildArgsFrom(Dir, names, out error);
+        }
+
+        /// <summary>То же с явным каталогом (нужно проверкам).</summary>
+        public static List<string> BuildArgsFrom(string dir, IEnumerable<string> names, out string error)
+        {
+            error = null;
+
+            List<string> result = new List<string>();
+            if (names == null) return result;
+
+            List<string> contents = new List<string>();
+
+            foreach (string name in names)
+            {
+                if (string.IsNullOrEmpty(name)) continue;
+
+                string text, problem;
+
+                if (!TryLoadFrom(dir, name, out text, out problem))
+                {
+                    error = problem;
+                    return null;
+                }
+
+                contents.Add(text);
+                result.Add(Option + "=@" + FilePath(dir, name));
+            }
+
+            if (result.Count == 0) return result;
+
+            string joined = JoinParts(contents);
+
+            if (TooLong(joined))
+            {
+                error = "фильтр WinDivert по содержимому длиннее " + MaxFilterLength +
+                        " символов (" + joined.Length + "). winws обрежет его молча, " +
+                        "и фильтр будет ловить не то — сократите части";
+                return null;
+            }
+
+            if (joined.Length + ServiceReserve > MaxFilterLength)
+            {
+                error = "фильтр WinDivert по содержимому занимает " + joined.Length +
+                        " символов, а в буфере winws (" + MaxFilterLength + ") нужно ещё место " +
+                        "под служебную часть (~" + ServiceReserve + ") — сократите части";
+                return null;
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Добавить части к аргументам стратегии.
+        ///
+        /// Части ДОБАВЛЯЮТСЯ, а не заменяют фильтр портов: в winws они
+        /// объединяются через `or` (`wf_make_filter`), то есть расширяют
+        /// перехват. Замена `--wf-tcp` на части — отдельное решение и отдельный
+        /// риск: вместе с `--wf-tcp` исчезает ветка
+        /// `inbound and (tcp.Ack and tcp.Syn or tcp.Rst or tcp.Fin)`, без
+        /// которой не работает autohostlist.
+        ///
+        /// Если стратегия уже задаёт `--wf-raw` или `--wf-raw-part`, свои не
+        /// добавляем: `--wf-raw` замещает ВСЁ (и части тоже), а два источника
+        /// правды дали бы фильтр, которого не имел в виду никто.
+        /// </summary>
+        public static List<string> Apply(List<string> args, List<string> partArgs, out bool added)
+        {
+            added = false;
+
+            List<string> source = args ?? new List<string>();
+
+            if (partArgs == null || partArgs.Count == 0) return source;
+
+            foreach (string a in source)
+            {
+                if (a == null) continue;
+
+                if (a.StartsWith("--wf-raw=", StringComparison.OrdinalIgnoreCase) ||
+                    a.StartsWith(Option + "=", StringComparison.OrdinalIgnoreCase))
+                    return source;
+            }
+
+            // Глобальные параметры — в начало, как приоритет фильтра: профили
+            // (`--new`) при этом остаются нетронутыми.
+            List<string> result = new List<string>(source.Count + partArgs.Count);
+            result.AddRange(partArgs);
+            result.AddRange(source);
+
+            added = true;
+
+            return result;
         }
     }
 }

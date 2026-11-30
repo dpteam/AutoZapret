@@ -1,0 +1,29 @@
+# Белые SNI по ASN: <asn> <sni>. Строка без ASN — кандидат для перебора.
+#
+# Почему кандидаты — российские домены. DPI внутри России их не блокирует
+# по определению: это свои сервисы, и их блокировка сломала бы всё вокруг.
+# Значит имя проходит мимо фильтра, и его можно подставить в
+# --dpi-desync-fake-tls или hostfakesplit host=... — DPI увидит безобидное
+# имя там, где ждал запрещённое.
+#
+# Набор — только семена. Что имя реально проходит для конкретного ASN,
+# показывает замер (WhiteSni.Run), а не этот список: результат подбора
+# дописывается сюда же строками <asn> <sni>.
+gosuslugi.ru
+vk.com
+yandex.ru
+mail.ru
+sberbank.ru
+wildberries.ru
+ozon.ru
+avito.ru
+kinopoisk.ru
+ria.ru
+tass.ru
+mos.ru
+nalog.gov.ru
+rt.ru
+mts.ru
+beeline.ru
+megafon.ru
+tele2.ru

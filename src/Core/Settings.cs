@@ -85,6 +85,30 @@ namespace AutoZapret.Core
         public bool ProxyCfProxy = true;
 
         /// <summary>
+        /// Свои домены для прослойки CfProxy — пробуются ПЕРЕД публичным пулом.
+        ///
+        /// Зачем: публичный пул — чужие домены. Они умирают, их блокируют по
+        /// имени, и тогда резерва нет вовсе. Свой домен это решает, и воркер
+        /// разворачивать не нужно — реле работает на edge Cloudflare.
+        ///
+        /// Что нужно человеку:
+        ///   1) купить домен и добавить его в Cloudflare (NS на Cloudflare);
+        ///   2) в Cloudflare включить SSL-режим «Flexible» — Cloudflare
+        ///      тогда сам терминирует TLS, а к Telegram идёт по 80;
+        ///   3) создать A-записи `kws1`, `kws2`, `kws3`, `kws4`, `kws5` и
+        ///      `kws203` на IP дата-центров Telegram (адреса — как в DcTable;
+        ///      `kws203` можно не заводить, он ходит через `kws2`).
+        ///
+        /// После этого `kws{dc}.(свой домен)` отвечает тем же `/apiws`, что и
+        /// публичный пул, и трафик не идёт через чужой воркер.
+        ///
+        /// Список, а не одна строка: доменов может быть несколько (запасной,
+        /// второй DC-набор), и порядок здесь — это порядок попыток.
+        /// Значения нормализуются в Normalize() через NormalizeDomains().
+        /// </summary>
+        public List<string> ProxyOwnDomains = new List<string>();
+
+        /// <summary>
         /// Держать прогретые WS-соединения к Telegram.
         ///
         /// Одно соединение клиента стоит ДВУХ полных TLS-рукопожатий (до релея
@@ -279,6 +303,7 @@ namespace AutoZapret.Core
                 s.ProxySecret = Json.GetString(proxy, "secret", s.ProxySecret);
                 s.ProxyRelay = Json.GetString(proxy, "relay", s.ProxyRelay);
                 s.ProxyCfProxy = Json.GetBool(proxy, "cfProxy", s.ProxyCfProxy);
+                s.ProxyOwnDomains = NormalizeDomains(ReadStringArray(proxy, "ownDomains"));
                 s.ProxyWarmPool = Json.GetBool(proxy, "warmPool", s.ProxyWarmPool);
                 s.ProxyWarmPoolSize = Json.GetInt(proxy, "warmPoolSize", s.ProxyWarmPoolSize);
             }
@@ -311,6 +336,27 @@ namespace AutoZapret.Core
             }
 
             return s;
+        }
+
+        /// <summary>
+        /// Читает массив строк из JSON-объекта. Всё, что не строка, пропускаем:
+        /// в файле мог оказаться `null`, число или вложенный объект после
+        /// правки руками, а падать из-за одной записи настройки не должны.
+        /// </summary>
+        private static List<string> ReadStringArray(Dictionary<string, object> map, string key)
+        {
+            List<string> result = new List<string>();
+
+            List<object> raw = Json.GetArray(map, key);
+            if (raw == null) return result;
+
+            foreach (object item in raw)
+            {
+                string text = item as string;
+                if (text != null) result.Add(text);
+            }
+
+            return result;
         }
 
         // ------------------------------------------------------------------ save
@@ -356,6 +402,7 @@ namespace AutoZapret.Core
                 "secret", ProxySecret,
                 "relay", ProxyRelay,
                 "cfProxy", ProxyCfProxy,
+                "ownDomains", ProxyOwnDomains,
                 "warmPool", ProxyWarmPool,
                 "warmPoolSize", (long)ProxyWarmPoolSize);
 
@@ -410,6 +457,14 @@ namespace AutoZapret.Core
             // панели Cloudflare, там адрес легко приезжает с хвостом), но
             // сам формат не переписываем — разберёт WsTunnel и скажет, что не так.
             ProxyRelay = (ProxyRelay ?? "").Trim();
+
+            // Свои домены CfProxy. Строка обязана быть здесь: поле, которого
+            // нет в Normalize(), живёт в файле в том виде, в каком пришло
+            // (пробелы, заглавные буквы, дубли), а Save() переписывает файл —
+            // и «вписал домен, а он не работает» ищется в настройках Cloudflare
+            // вместо одной строки кода. Заодно отсекаем мусор: он попал бы
+            // в DNS-запрос и в TLS-рукопожатие.
+            ProxyOwnDomains = NormalizeDomains(ProxyOwnDomains);
 
             // Пул прогретых соединений: размер держим в 1..16.
             //
@@ -467,6 +522,91 @@ namespace AutoZapret.Core
             string host = ProxyHost == "0.0.0.0" ? "127.0.0.1" : ProxyHost;
             return "tg://proxy?server=" + host + "&port=" + ProxyPort.ToString(CultureInfo.InvariantCulture) +
                    "&secret=dd" + ProxySecret;
+        }
+
+        /// <summary>
+        /// Приводит список своих доменов к виду, пригодному для DNS и TLS.
+        ///
+        /// Возвращает только валидные домены в нижнем регистре, без дублей,
+        /// в ИСХОДНОМ порядке: порядок — это порядок попыток, и человек,
+        /// поставивший запасной домен вторым, ждёт именно этого.
+        ///
+        /// Зачем отдельная функция: то же правило нужно и при загрузке файла,
+        /// и в Normalize(), и в CfProxyPool (домены могут прийти не из
+        /// настроек). Одна реализация — один набор правил, иначе «в настройках
+        /// нормально, а в пул уходит мусор».
+        ///
+        /// null и пустой список — нормальный вход: «своих доменов нет»,
+        /// пул продолжает работать на публичном списке.
+        /// </summary>
+        public static List<string> NormalizeDomains(IEnumerable<string> raw)
+        {
+            List<string> result = new List<string>();
+            if (raw == null) return result;
+
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (string item in raw)
+            {
+                string domain = NormalizeDomain(item);
+                if (domain.Length == 0) continue;
+                if (!seen.Add(domain)) continue;
+
+                result.Add(domain);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Один домен в нормальном виде или пустая строка, если это не домен.
+        ///
+        /// Правила взяты не из головы, а из того, что реально ломает запрос:
+        ///   * заглавные буквы — DNS их не различает, но кэш пула и сравнение
+        ///     «свой или чужой» регистрозависимы, и `Kws2.Example.COM`
+        ///     перестал бы считаться тем же доменом;
+        ///   * пробелы и переводы строк — человек копирует имя из панели
+        ///     Cloudflare, и хвост приезжает вместе с ним;
+        ///   * кириллица — это не «домен по-русски», а IDN, который в DNS
+        ///     живёт в punycode; такое имя не разрешится, а виноватым будет
+        ///     выглядеть обход;
+        ///   * имя без точки — не домен, A-запись для него не создать.
+        /// </summary>
+        private static string NormalizeDomain(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+
+            string domain = raw.Trim().ToLowerInvariant();
+
+            // 253 — предел DNS в текстовом виде; 4 — минимально осмысленное
+            // «a.bc». Короче — это не домен, длиннее — заведомо мусор.
+            if (domain.Length < 4 || domain.Length > 253) return "";
+
+            if (domain.IndexOf('.') < 0) return "";
+
+            // Только [a-z0-9.-]. Заодно отсекает пробелы внутри, «/»,
+            // «:» (порт пишут вместе с именем) и прочий мусор из буфера.
+            foreach (char c in domain)
+            {
+                bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+                if (!ok) return "";
+            }
+
+            if (domain[0] == '.' || domain[0] == '-') return "";
+            if (domain[domain.Length - 1] == '.' || domain[domain.Length - 1] == '-') return "";
+
+            // Метки проверяем отдельно: «bad-.com» и «a..b.com» проходят
+            // проверки выше (домен не начинается и не кончается на дефис),
+            // но в DNS таких имён нет — 63 символа на метку, без пустых
+            // меток и без дефиса на краю. Такое имя не «не работает»,
+            // его нельзя создать в Cloudflare вовсе.
+            foreach (string label in domain.Split('.'))
+            {
+                if (label.Length == 0 || label.Length > 63) return "";
+                if (label[0] == '-' || label[label.Length - 1] == '-') return "";
+            }
+
+            return domain;
         }
 
         private static string OneOf(string value, params string[] allowed)

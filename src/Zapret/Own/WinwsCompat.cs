@@ -56,6 +56,18 @@ namespace AutoZapret.Zapret.Own
         public string WfTcp = "";
         public string WfUdp = "";
 
+        /// <summary>
+        /// Что профили просят сделать с TTL пакетов (`--orig-*`, `--dup-*`).
+        ///
+        /// Список, а не одно поле: в winws это параметры ПРОФИЛЯ, и у одного
+        /// профиля бывает своя модификация TTL, а у соседнего — никакой.
+        /// Хранится отдельно от `OwnProfile`, потому что наш движок TTL не
+        /// правит вовсе: значения нужны для честного отчёта и для того, чтобы
+        /// будущая поддержка TTL начиналась с модели, а не с повторного
+        /// разбора конфига.
+        /// </summary>
+        public List<ProfileTtl> TtlMods = new List<ProfileTtl>();
+
         public bool Ok { get { return ProfilesUsable > 0 && !Lua && !ListsMissing; } }
 
         public string Summary()
@@ -91,6 +103,78 @@ namespace AutoZapret.Zapret.Own
     }
 
     /// <summary>
+    /// TTL-модификация, которую просит профиль.
+    ///
+    /// Это параметры ПРОФИЛЯ, а не процесса. Признаки: в справке движка они
+    /// стоят в одном ряду с `--dpi-desync-*` («set TTL for original packets»),
+    /// а blockcheck.sh передаёт их В ОДНОЙ команде с техникой, то есть они
+    /// меняют пакеты конкретного профиля, а не фильтр перехвата. Глобальные
+    /// флаги (`--wf-*`) живут до первого `--new` и на технику не влияют.
+    ///
+    /// Зачем вообще разбирать то, чего мы не исполняем: `--orig-ttl=1` и
+    /// `--dup-ttl` меняют поведение обхода, и «не поддержано» без значения
+    /// ничего не объясняет. Плюс это ловит опечатку в чужом конфиге до запуска.
+    /// </summary>
+    public sealed class ProfileTtl
+    {
+        /// <summary>Имя профиля, к которому относятся значения.</summary>
+        public string Profile = "";
+
+        /// <summary>TTL настоящих (не подставных) пакетов. 0 — не задан.</summary>
+        public int OrigTtl;
+        public int OrigTtl6;
+
+        /// <summary>
+        /// Авто-TTL как в конфиге: `-3`, `+1`, `2:2-12`, `-`.
+        ///
+        /// Строкой, а не числом: у winws это выражение (дельта и границы), и
+        /// разбирать его в int значило бы соврать про половину вариантов.
+        /// </summary>
+        public string OrigAutoTtl = "";
+        public string OrigAutoTtl6 = "";
+
+        /// <summary>Условие применения модификации: `s1`, `d1`, `n5`.</summary>
+        public string OrigModStart = "";
+        public string OrigModCutoff = "";
+
+        /// <summary>TTL дублей (тех самых, что шлёт `--dup`). 0 — не задан.</summary>
+        public int DupTtl;
+        public int DupTtl6;
+        public string DupAutoTtl = "";
+        public string DupAutoTtl6 = "";
+
+        public bool Any
+        {
+            get
+            {
+                return OrigTtl > 0 || OrigTtl6 > 0 ||
+                       OrigAutoTtl.Length > 0 || OrigAutoTtl6.Length > 0 ||
+                       OrigModStart.Length > 0 || OrigModCutoff.Length > 0 ||
+                       DupTtl > 0 || DupTtl6 > 0 ||
+                       DupAutoTtl.Length > 0 || DupAutoTtl6.Length > 0;
+            }
+        }
+
+        public string Describe()
+        {
+            List<string> parts = new List<string>();
+
+            if (OrigTtl > 0) parts.Add("orig-ttl=" + OrigTtl);
+            if (OrigTtl6 > 0) parts.Add("orig-ttl6=" + OrigTtl6);
+            if (OrigAutoTtl.Length > 0) parts.Add("orig-autottl=" + OrigAutoTtl);
+            if (OrigAutoTtl6.Length > 0) parts.Add("orig-autottl6=" + OrigAutoTtl6);
+            if (OrigModStart.Length > 0) parts.Add("mod-start=" + OrigModStart);
+            if (OrigModCutoff.Length > 0) parts.Add("mod-cutoff=" + OrigModCutoff);
+            if (DupTtl > 0) parts.Add("dup-ttl=" + DupTtl);
+            if (DupTtl6 > 0) parts.Add("dup-ttl6=" + DupTtl6);
+            if (DupAutoTtl.Length > 0) parts.Add("dup-autottl=" + DupAutoTtl);
+            if (DupAutoTtl6.Length > 0) parts.Add("dup-autottl6=" + DupAutoTtl6);
+
+            return parts.Count == 0 ? "" : string.Join(" ", parts.ToArray());
+        }
+    }
+
+    /// <summary>
     /// Разбор аргументов `winws` в нашу внутреннюю модель (ROADMAP P10.5).
     ///
     /// Зачем это вообще: у нас 22 стратегии Flowseal уже разобраны в
@@ -107,7 +191,9 @@ namespace AutoZapret.Zapret.Own
     ///   * `--filter-l7` (discord/stun/quic) требует распознавания протокола
     ///     по содержимому: у нас его нет, и притворяться нельзя;
     ///   * `--lua-desync` (весь zapret2) — это исполняемый Lua, а не опции;
-    ///   * `ts` в fooling — нужны TCP timestamps, которых мы не ставим.
+    ///   * `ts` в fooling — нужны TCP timestamps, которых мы не ставим;
+    ///   * `--orig-ttl` / `--dup-ttl` и родня — TTL пакетов мы не правим вовсе,
+    ///     а blockcheck.sh строит на этом два отдельных приёма (см. ProfileTtl).
     /// </summary>
     public static class WinwsCompat
     {
@@ -211,6 +297,8 @@ namespace AutoZapret.Zapret.Own
             bool anyProtocol = false;
             bool udpProfile = false;
             string fakeTls = "", fakeQuic = "", fakeHttp = "", fakeStun = "", fakeDiscord = "";
+
+            ProfileTtl ttl = new ProfileTtl { Profile = profile.Name };
 
             foreach (string raw in source.Args)
             {
@@ -343,6 +431,73 @@ namespace AutoZapret.Zapret.Own
                         Note(result, name);
                         break;
 
+                    // ---- TTL пакетов профиля
+                    //
+                    // blockcheck.sh применяет два приёма, которых нет ни в одной
+                    // нашей стратегии:
+                    //   * `--orig-ttl=1 --orig-mod-start=s1 --orig-mod-cutoff=d1` —
+                    //     пустой ACK в ответ на SYN,ACK умирает, не дойдя ни до DPI,
+                    //     ни до сервера, а недостающий ACK уезжает в первом пакете
+                    //     данных;
+                    //   * `--dup-ttl` / `--dup-autottl` — дубли (`--dup` вместе с
+                    //     `--dup-fooling=md5sig`) умирают по дороге; без этого
+                    //     сервер видит два рукопожатия подряд и отвечает с
+                    //     задержкой около секунды.
+                    //
+                    // Наш движок TTL не правит вовсе, поэтому ни один из приёмов
+                    // не воспроизводится. Молчать нельзя: стратегия с этими
+                    // опциями ведёт себя иначе, чем без них, и человек должен
+                    // видеть, чего именно не хватает.
+                    case "--orig-ttl":
+                        ttl.OrigTtl = Int(value, 0);
+                        Note(result, name + "=" + value + " (TTL пакетов не правим)");
+                        break;
+
+                    case "--orig-ttl6":
+                        ttl.OrigTtl6 = Int(value, 0);
+                        Note(result, name + "=" + value + " (TTL пакетов не правим)");
+                        break;
+
+                    case "--orig-autottl":
+                        ttl.OrigAutoTtl = TtlText(value);
+                        Note(result, name + "=" + value + " (авто-TTL не считаем)");
+                        break;
+
+                    case "--orig-autottl6":
+                        ttl.OrigAutoTtl6 = TtlText(value);
+                        Note(result, name + "=" + value + " (авто-TTL не считаем)");
+                        break;
+
+                    case "--orig-mod-start":
+                        ttl.OrigModStart = TtlText(value);
+                        Note(result, name + "=" + value + " (условие TTL-модификации, а её нет)");
+                        break;
+
+                    case "--orig-mod-cutoff":
+                        ttl.OrigModCutoff = TtlText(value);
+                        Note(result, name + "=" + value + " (условие TTL-модификации, а её нет)");
+                        break;
+
+                    case "--dup-ttl":
+                    case "--dup-ttl6":
+                    case "--dup-autottl":
+                    case "--dup-autottl6":
+                        if (name == "--dup-ttl") ttl.DupTtl = Int(value, 0);
+                        else if (name == "--dup-ttl6") ttl.DupTtl6 = Int(value, 0);
+                        else if (name == "--dup-autottl") ttl.DupAutoTtl = TtlText(value);
+                        else ttl.DupAutoTtl6 = TtlText(value);
+
+                        // TTL дублей: сами дубли (`--dup`) мы не отправляем, поэтому
+                        // ограничивать нечего. Говорим об этом всегда, а не только
+                        // когда `--dup` есть в профиле: человек видит в конфиге
+                        // настройку, и «она у нас не работает» — факт, а не догадка.
+                        // Делать исключение «без --dup это ни на что не влияет»
+                        // значило бы завести правило, которое молча устареет, как
+                        // только движок научится отправлять дубли.
+                        Note(result, name + "=" + value +
+                                     " (дубли не отправляем: --dup не поддержан)");
+                        break;
+
                     // ---- zapret2
                     case "--lua-desync":
                         result.Lua = true;
@@ -354,7 +509,13 @@ namespace AutoZapret.Zapret.Own
 
                     default:
                         if (name.StartsWith("--", StringComparison.Ordinal))
-                            Note(result, name);
+                        {
+                            // Незнакомая опция: не глотаем молча, но и причину не
+                            // выдумываем. «Наш движок её не разбирает» — правда
+                            // независимо от того, есть ли она в winws: разбирает
+                            // её в итоге наш код, а не чужой бинарник.
+                            Note(result, name + " (наш движок такую опцию не разбирает)");
+                        }
                         break;
                 }
             }
@@ -438,6 +599,11 @@ namespace AutoZapret.Zapret.Own
                 reason = "нет списков целей — работал бы на весь трафик";
                 return null;
             }
+
+            // TTL-опции — часть профиля, поэтому запоминаем их только у профиля,
+            // который реально пойдёт в работу: у выброшенного они ни на что не
+            // влияют (в отчёте они уже названы строками Unsupported).
+            if (ttl.Any) result.TtlMods.Add(ttl);
 
             return profile;
         }
@@ -702,6 +868,19 @@ namespace AutoZapret.Zapret.Own
             return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value)
                 ? value
                 : fallback;
+        }
+
+        /// <summary>
+        /// Значение TTL-опции как есть, но приведённое к одному виду.
+        ///
+        /// `S1` и `s1` для winws — одно и то же, а `--orig-autottl=+1` встречается
+        /// в blockcheck.sh рядом с `-3` и `2:2-12`. Поэтому не число, а строка:
+        /// у авто-TTL это выражение (дельта и границы), и int соврал бы про
+        /// половину вариантов.
+        /// </summary>
+        private static string TtlText(string value)
+        {
+            return (value ?? "").Trim().ToLowerInvariant();
         }
 
         private static int Clamp(int value, int min, int max)

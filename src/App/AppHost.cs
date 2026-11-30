@@ -58,6 +58,11 @@ namespace AutoZapret.App
         {
             _settings = Settings.Current;
 
+            // Свои домены CfProxy — в пул сразу, а не только при запуске
+            // прокси: пул статический, через него ходит и диагностика,
+            // и настраивать его в двух местах незачем.
+            Proxy.CfProxyPool.SetOwnDomains(_settings.ProxyOwnDomains);
+
             _form = new MainForm();
             _tray = new TrayController(_form);
             _zapret = new ZapretService();
@@ -5989,6 +5994,11 @@ namespace AutoZapret.App
             // Настройки могли изменить транспорт на ходу: прокси читает релей
             // на каждом соединении, поэтому перезапуск не нужен.
             _proxy.UpdateRelay(_settings.ProxyRelay);
+
+            // То же со своими доменами CfProxy: пул читает их на каждом
+            // соединении, и вписанный домен обязан начать работать без
+            // перезапуска прокси.
+            Proxy.CfProxyPool.SetOwnDomains(_settings.ProxyOwnDomains);
 
             Log.Info("APP", "настройки сохранены");
         }

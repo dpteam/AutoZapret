@@ -41,7 +41,14 @@
          AppInfo.cs, SystemDns.cs и BrowserDoh.cs исключены: первые два трогают
          Windows-API, третий — реестр. Для Linux у них свои замены ниже. -->
     <Compile Include="../src/Core/*.cs"
-             Exclude="../src/Core/AppInfo.cs;../src/Core/SystemDns.cs;../src/Core/BrowserDoh.cs" />
+             Exclude="../src/Core/AppInfo.cs;../src/Core/SystemDns.cs;../src/Core/BrowserDoh.cs;../src/Core/SingleInstance.cs" />
+
+    <!-- SingleInstance исключён: он использует EventWaitHandle.TryOpenExisting
+         (Windows-only, CA1416). Linux-версия его НЕ вызывает вообще —
+         единственный экземпляр там обеспечивается портом: второй запуск
+         получает «порт занят» и выходит. Компилировать файл ради мёртвого
+         кода незачем, а предупреждение CA1416 мешало отличать настоящие
+         проблемы от известных. -->
 
     <Compile Include="../src/Lists/*.cs" />
     <Compile Include="../src/Payloads/*.cs" />
@@ -75,6 +82,13 @@
          (два бренда в одной /24 = прозрачный перехватчик). DnsCheck.cs его
          вызывает; без файла Linux не собирается. -->
     <Compile Include="../src/Diag/EgressCheck.cs" />
+
+    <!-- WhiteSni: подбор «белых» SNI по ASN (какое имя DPI пропускает для
+         конкретной автономной системы). Чистый BCL — сокеты и свой
+         ClientHello, — поэтому работает и на Linux. Зависимости от
+         Tcp16Test.cs нет намеренно: тот файл в Linux-проект не входит,
+         и ссылка на него сломала бы сборку. -->
+    <Compile Include="../src/Diag/WhiteSni.cs" />
 
     <!-- Своё -->
     <Compile Include="*.cs" />

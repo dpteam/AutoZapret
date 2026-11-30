@@ -8,6 +8,9 @@ using System.Threading;
 
 namespace AutoZapret.Android.Engine
 {
+    // partial: флаг занижения окна TCP (WindowClamp) объявлен рядом с самой
+    // техникой, в Engine/WindowClamp.cs. Здесь — только то, что относится к
+    // разрезу ClientHello.
     /// <summary>
     /// Как именно резать первый пакет соединения.
     ///
@@ -16,7 +19,7 @@ namespace AutoZapret.Android.Engine
     /// TLS ClientHello. DPI, который смотрит на первый сегмент, видит обрывок
     /// рукопожатия и не может сопоставить SNI.
     /// </summary>
-    public sealed class DesyncConfig
+    public sealed partial class DesyncConfig
     {
         public bool Enabled = true;
 

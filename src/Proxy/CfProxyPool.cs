@@ -88,6 +88,13 @@ namespace AutoZapret.Proxy
         private static List<string> _domains = new List<string>();
         private static DateTime _fetchedAt = DateTime.MinValue;
 
+        /// <summary>
+        /// Свои домены из настроек. Пробуются ПЕРЕД публичным пулом и живут
+        /// отдельно от `_domains`: публичный список скачивается и заменяется
+        /// целиком, а свой домен не должен исчезать вместе с обновлением.
+        /// </summary>
+        private static List<string> _ownDomains = new List<string>();
+
         private static readonly Dictionary<string, DateTime> Cooldowns =
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
@@ -106,11 +113,21 @@ namespace AutoZapret.Proxy
         {
             lock (Gate)
             {
-                if (_domains.Count == 0) return "список не загружен";
-
                 Prune();
 
-                return "доменов " + _domains.Count + ", рабочих " + Verified.Count;
+                if (_domains.Count == 0)
+                    return _ownDomains.Count > 0
+                        ? "своих доменов " + _ownDomains.Count + ", публичный список не загружен"
+                        : "список не загружен";
+
+                string text = "доменов " + _domains.Count + ", рабочих " + Verified.Count;
+
+                // Свои домены — отдельным числом: иначе человек, вписавший
+                // свой домен, не видит его в статусе вовсе и решает, что
+                // настройка не применилась.
+                if (_ownDomains.Count > 0) text = "своих " + _ownDomains.Count + ", " + text;
+
+                return text;
             }
         }
 
@@ -118,6 +135,47 @@ namespace AutoZapret.Proxy
         public static int Count
         {
             get { lock (Gate) return _domains.Count; }
+        }
+
+        /// <summary>Свои домены (нормализованные), в порядке попыток.</summary>
+        public static List<string> OwnDomains
+        {
+            get { lock (Gate) return new List<string>(_ownDomains); }
+        }
+
+        /// <summary>
+        /// Задать свои домены CfProxy. Вызывается из AppHost при старте и
+        /// после сохранения настроек.
+        ///
+        /// Нормализуем здесь, а не у вызывающего: домены приходят из разных
+        /// мест, и «в настройках нормально, а в DNS уходит мусор» — ровно тот
+        /// класс ошибок, который потом ищут в панели Cloudflare.
+        ///
+        /// Пустой список — законное значение: остаётся публичный пул.
+        /// </summary>
+        public static void SetOwnDomains(IEnumerable<string> domains)
+        {
+            List<string> normalized = Settings.NormalizeDomains(domains);
+
+            lock (Gate)
+            {
+                if (SameDomains(_ownDomains, normalized)) return;
+                _ownDomains = normalized;
+            }
+
+            // Не секрет: имя домена человек сам только что вписал.
+            Log.Info("PROXY", "CfProxy: своих доменов " + normalized.Count);
+        }
+
+        /// <summary>Списки совпадают по порядку и содержимому (без лишних записей в журнал).</summary>
+        private static bool SameDomains(List<string> a, List<string> b)
+        {
+            if (a == null || b == null || a.Count != b.Count) return false;
+
+            for (int i = 0; i < a.Count; i++)
+                if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+
+            return true;
         }
 
         // ---------------------------------------------------------------- декодирование
@@ -454,22 +512,55 @@ namespace AutoZapret.Proxy
         /// </summary>
         public static List<string> Routes(int dc, int limit)
         {
+            List<string> own;
             List<string> snapshot;
 
-            lock (Gate) { snapshot = new List<string>(_domains); }
+            lock (Gate)
+            {
+                own = new List<string>(_ownDomains);
+                snapshot = new List<string>(_domains);
+            }
 
-            if (snapshot.Count == 0) return new List<string>();
+            // Пусто и там, и там — пробовать нечего прямо сейчас.
+            //
+            // Но «пусто» больше не значит «пул мёртв»: свои домены живут
+            // отдельно от скачанного списка, поэтому человек со своим доменом
+            // работает даже тогда, когда публичный список не получен вовсе.
+            if (own.Count == 0 && snapshot.Count == 0) return new List<string>();
 
             List<string> result = new List<string>();
             DateTime now = DateTime.UtcNow;
+
+            HashSet<string> ownSet = new HashSet<string>(own, StringComparer.OrdinalIgnoreCase);
 
             lock (Gate)
             {
                 Prune();
 
-                // Проверенные рабочие — первыми: они уже отвечали.
+                // 1) Свои домены — ВСЕГДА первыми.
+                //
+                // Смысл своего домена именно в том, чтобы не ходить через
+                // чужой воркер. В общем списке публичный домен, уже помеченный
+                // рабочим, выигрывал бы у своего по одному факту «отвечал
+                // раньше» — и человек платил бы за домен, продолжая ходить
+                // через чужой воркер. Карантин уважаем: отказавший свой домен
+                // не должен съедать весь проход.
+                foreach (string domain in own)
+                {
+                    DateTime until;
+                    if (Cooldowns.TryGetValue(domain, out until) && until > now) continue;
+
+                    result.Add(HostFor(dc, domain));
+                }
+
+                // 2) Проверенные рабочие — следующими: они уже отвечали.
                 foreach (string domain in snapshot)
                 {
+                    // Свой домен мог оказаться и в публичном списке — второй
+                    // раз в проход его не ставим, иначе одна и та же попытка
+                    // займёт два места из трёх.
+                    if (ownSet.Contains(domain)) continue;
+
                     DateTime until;
 
                     if (Verified.ContainsKey(domain) &&
@@ -479,10 +570,11 @@ namespace AutoZapret.Proxy
                     }
                 }
 
-                // Остальные — если ещё есть место в проходе.
+                // 3) Остальные — если ещё есть место в проходе.
                 foreach (string domain in snapshot)
                 {
                     if (limit > 0 && result.Count >= limit) break;
+                    if (ownSet.Contains(domain)) continue;
                     if (Verified.ContainsKey(domain)) continue;
 
                     DateTime until;
@@ -551,27 +643,39 @@ namespace AutoZapret.Proxy
             // список, а не «список не загружен».
             RefreshNow();
 
+            List<string> own;
             List<string> snapshot;
 
-            lock (Gate) { snapshot = new List<string>(_domains); }
+            lock (Gate)
+            {
+                own = new List<string>(_ownDomains);
+                snapshot = new List<string>(_domains);
+            }
 
-            if (snapshot.Count == 0) return "список не загружен";
+            if (own.Count == 0 && snapshot.Count == 0) return "список не загружен";
 
-            int alive = 0;
+            int aliveOwn = 0;
+            int alivePublic = 0;
 
             // 443 отказал хотя бы раз в этом проходе — дальше начинаем с 80.
             // Иначе проверка 20 доменов стоила бы 20 × 4 с на заведомо
             // бесполезные попытки по заблокированному порту.
             bool httpsFailed = false;
 
-            foreach (string domain in snapshot)
+            // Свои домены проверяем ПЕРВЫМИ и называем их отдельно.
+            //
+            // Без этого кнопка «проверить пул» отвечала «публичный пул
+            // недоступен» человеку, у которого свой домен работает: он платил
+            // за домен именно потому, что публичный недоступен, и получал
+            // подтверждение поломки вместо подтверждения работы.
+            foreach (string domain in own)
             {
                 int port;
 
                 if (ProbeWs(HostFor(dc, domain), timeoutMs, out port, httpsFailed))
                 {
                     MarkGood(domain);
-                    alive++;
+                    aliveOwn++;
                 }
                 else
                 {
@@ -580,11 +684,38 @@ namespace AutoZapret.Proxy
                 }
             }
 
-            Log.Info("PROXY", "CfProxy: проверено " + snapshot.Count + ", рабочих " + alive);
+            foreach (string domain in snapshot)
+            {
+                int port;
 
-            return alive == 0
+                if (ProbeWs(HostFor(dc, domain), timeoutMs, out port, httpsFailed))
+                {
+                    MarkGood(domain);
+                    alivePublic++;
+                }
+                else
+                {
+                    MarkBad(domain);
+                    httpsFailed = true;
+                }
+            }
+
+            Log.Info("PROXY", "CfProxy: проверено своих " + own.Count + ", рабочих " + aliveOwn +
+                              "; публичных " + snapshot.Count + ", рабочих " + alivePublic);
+
+            if (own.Count > 0)
+            {
+                string text = "свои домены: рабочих " + aliveOwn + " из " + own.Count;
+
+                if (snapshot.Count > 0)
+                    text += ", публичный пул: " + alivePublic + " из " + snapshot.Count;
+
+                return text;
+            }
+
+            return alivePublic == 0
                 ? "публичный пул недоступен: проверено " + snapshot.Count + ", ни один не ответил"
-                : "публичный пул: рабочих " + alive + " из " + snapshot.Count;
+                : "публичный пул: рабочих " + alivePublic + " из " + snapshot.Count;
         }
 
         /// <summary>
