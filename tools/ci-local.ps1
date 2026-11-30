@@ -180,6 +180,43 @@ $warnings = @($buildOutput | Select-String -Pattern 'warning CS|warning CA|warni
 Record 'build.cmd' ($code -eq 0) ''
 Record 'без предупреждений' ($warnings.Count -eq 0) ("$($warnings.Count) шт.")
 
+# ---- Linux-сборка
+#
+# Зачем отдельно. Десктопный проект берёт `src/**/*.cs` целиком, а
+# `linux/AutoZapret.Linux.csproj` перечисляет файлы ЯВНО. Поэтому новый файл
+# в `src/` прекрасно собирается на Windows и ломает Linux — причём молча,
+# потому что `build.cmd` о нём ничего не знает.
+#
+# Именно так и случилось: `L7Filter.cs` и `EgressCheck.cs` не попали в
+# Linux-csproj, и Linux-версия перестала собираться. Заметил только
+# случайно — агент запустил `dotnet build` на Linux-проекте.
+#
+# Здесь именно СБОРКА, а не selftest: цель — поймать «файл не перечислен»
+# и «использован Windows-only API», а не проверить поведение.
+Section 'сборка Linux'
+
+$linuxProj = Join-Path $root 'linux\AutoZapret.Linux.csproj'
+
+if (-not (Test-Path $linuxProj)) {
+    Record 'сборка Linux' $true 'skip: linux/ нет'
+} else {
+    $linuxOut = & dotnet build $linuxProj -c Release -v minimal --nologo 2>&1
+    $linuxCode = $LASTEXITCODE
+    $linuxOut | Out-File -FilePath $log -Append -Encoding utf8
+
+    $linuxErrors = @($linuxOut | Select-String -Pattern 'error ' | ForEach-Object { $_.Line.Trim() })
+    $linuxWarn = @($linuxOut | Select-String -Pattern 'warning CS|warning CA' |
+                   ForEach-Object { $_.Line.Trim() } | Sort-Object -Unique)
+
+    if ($linuxCode -ne 0) {
+        $linuxErrors | Select-Object -First 5 | ForEach-Object { Write-Host "        $_" -ForegroundColor Red }
+        Write-Host "        Частая причина: новый файл из src/ не перечислен в linux/AutoZapret.Linux.csproj." -ForegroundColor Yellow
+    }
+
+    Record 'сборка Linux' ($linuxCode -eq 0) ''
+    Record 'Linux без предупреждений' ($linuxWarn.Count -eq 0) ("$($linuxWarn.Count) шт.")
+}
+
 if ($code -ne 0) {
     Write-Host ""
     Write-Host 'Сборка не прошла — дальше проверять нечего.' -ForegroundColor Red
