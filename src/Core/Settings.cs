@@ -85,6 +85,28 @@ namespace AutoZapret.Core
         public bool ProxyCfProxy = true;
 
         /// <summary>
+        /// Держать прогретые WS-соединения к Telegram.
+        ///
+        /// Одно соединение клиента стоит ДВУХ полных TLS-рукопожатий (до релея
+        /// и от релея до Telegram), а Telegram открывает десятки соединений
+        /// подряд. Выгодно заранее держать несколько уже поднятых: новый
+        /// клиент забирает готовое и сразу шлёт свой relay_init.
+        ///
+        /// Это НЕ мультиплексирование: соединение достаётся одному клиенту
+        /// целиком. Выключают те, кому важен каждый открытый сокет или кто
+        /// платит за трафик; цена выключения — задержка на каждом соединении.
+        /// </summary>
+        public bool ProxyWarmPool = true;
+
+        /// <summary>
+        /// Сколько прогретых соединений держать на одно направление (DC + медиа).
+        ///
+        /// Границы 1..16: меньше одного — пула нет, больше шестнадцати — это
+        /// десятки простаивающих TLS-соединений к Telegram без всякой пользы.
+        /// </summary>
+        public int ProxyWarmPoolSize = 4;
+
+        /// <summary>
         /// Внешний релей для Telegram (Cloudflare Worker или свой сервер).
         ///
         /// Пусто — подключаемся к Telegram напрямую. Задано (например
@@ -257,6 +279,8 @@ namespace AutoZapret.Core
                 s.ProxySecret = Json.GetString(proxy, "secret", s.ProxySecret);
                 s.ProxyRelay = Json.GetString(proxy, "relay", s.ProxyRelay);
                 s.ProxyCfProxy = Json.GetBool(proxy, "cfProxy", s.ProxyCfProxy);
+                s.ProxyWarmPool = Json.GetBool(proxy, "warmPool", s.ProxyWarmPool);
+                s.ProxyWarmPoolSize = Json.GetInt(proxy, "warmPoolSize", s.ProxyWarmPoolSize);
             }
 
             Dictionary<string, object> ui = Json.GetObject(map, "ui");
@@ -331,7 +355,9 @@ namespace AutoZapret.Core
                 "port", (long)ProxyPort,
                 "secret", ProxySecret,
                 "relay", ProxyRelay,
-                "cfProxy", ProxyCfProxy);
+                "cfProxy", ProxyCfProxy,
+                "warmPool", ProxyWarmPool,
+                "warmPoolSize", (long)ProxyWarmPoolSize);
 
             root["ui"] = Map(
                 "theme", Theme,
@@ -384,6 +410,16 @@ namespace AutoZapret.Core
             // панели Cloudflare, там адрес легко приезжает с хвостом), но
             // сам формат не переписываем — разберёт WsTunnel и скажет, что не так.
             ProxyRelay = (ProxyRelay ?? "").Trim();
+
+            // Пул прогретых соединений: размер держим в 1..16.
+            //
+            // Без этой строки значение вне границ (0 из старого файла, 99 из
+            // правки руками) дошло бы до пула и молча превратилось бы в
+            // «пул не работает» или «сотня сокетов к Telegram». Та же грабля,
+            // что с EngineKind: новое поле обязано попасть в Normalize, иначе
+            // Save() его тихо переписывает.
+            if (ProxyWarmPoolSize < 1) ProxyWarmPoolSize = 1;
+            if (ProxyWarmPoolSize > 16) ProxyWarmPoolSize = 16;
 
             if (string.IsNullOrEmpty(EngineVersion)) EngineVersion = "";
         }

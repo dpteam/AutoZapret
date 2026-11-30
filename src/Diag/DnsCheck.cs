@@ -380,6 +380,36 @@ namespace AutoZapret.Diag
                 Console.WriteLine("  curl -v -I --doh-url https://cloudflare-dns.com/dns-query https://github.com");
             }
 
+            // Положительный признак перехвата: сравнение адресов выхода.
+            // Отдельным блоком, потому что DnsCheck отвечает «похоже/не похоже»,
+            // а здесь мы можем сказать «вот он». Сбой этой части не должен
+            // ломать саму проверку DNS — поэтому try/catch и никакого влияния
+            // на код возврата.
+            Console.WriteLine("");
+            Console.WriteLine("адрес выхода резолверов (whoami.akamai.net):");
+
+            try
+            {
+                EgressProbeResult egress = EgressCheck.Run(1200);
+
+                foreach (EgressRow row in egress.Rows)
+                {
+                    string value = row.Egress.Length > 0
+                        ? row.Egress
+                        : (row.Error.Length > 0 ? row.Error : "нет ответа");
+
+                    Console.WriteLine("  " + row.Brand.PadRight(12) + " " + row.Server.PadRight(16) +
+                                      " → " + value);
+                }
+
+                Console.WriteLine("  ответили: " + egress.Answered + " из " + egress.Rows.Count);
+                Console.WriteLine(egress.Summary());
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  проверить не удалось: " + ex.Message);
+            }
+
             return report.ProblemCount == 0 && report.DohWorks ? 0 : 1;
         }
     }

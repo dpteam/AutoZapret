@@ -97,6 +97,15 @@ namespace AutoZapret.Proxy
         private volatile string _relay = "";
         private volatile bool _cfProxy = true;
 
+        /// <summary>
+        /// Пул прогретых WS-соединений. null — выключен настройкой.
+        ///
+        /// Поле volatile: его читают потоки сессий без замка (в пути
+        /// подключения замок брать нельзя — под ним живёт всё состояние
+        /// прокси), а Stop() обнуляет его на ходу.
+        /// </summary>
+        private volatile WsPool _pool;
+
         /// <summary>Один раз сообщили, что ключ выведен из 17-байтного секрета.</summary>
         private static bool _loggedExtendedSecret;
 
@@ -135,7 +144,8 @@ namespace AutoZapret.Proxy
 
         /// <summary>Запустить. Возвращает null при успехе, иначе текст ошибки.</summary>
         public string Start(string host, int port, string secretHex, string relay = null, bool cfProxy = true,
-                            string upstreamSocks = null)
+                            string upstreamSocks = null, bool warmPool = true,
+                            int warmPoolSize = WsPool.DefaultSize)
         {
             lock (_gate)
             {
@@ -179,6 +189,26 @@ namespace AutoZapret.Proxy
                 accept.Start();
 
                 lock (_gate) _threads.Add(accept);
+
+                // Пул прогретых соединений создаём только после того, как порт
+                // занят: если bind не удался, греть нечего. Поток стартует
+                // здесь, но до первого клиента ничего не открывает — до
+                // handshake неизвестно, какой DC ему нужен.
+                if (warmPool)
+                {
+                    WsPool pool = new WsPool(CreatePooledConnection, warmPoolSize);
+                    pool.Warmup();
+
+                    _pool = pool;
+
+                    Log.Info("PROXY", "пул прогретых WS: до " + pool.Size +
+                                      " на направление, TTL " + pool.TtlSec + " с");
+                }
+                else
+                {
+                    _pool = null;
+                    Log.Info("PROXY", "пул прогретых WS выключен: каждое соединение платит два TLS");
+                }
 
                 SetState(ProxyState.Running, null);
                 Log.Info("PROXY", "слушаю " + _host + ":" + _port);
@@ -229,6 +259,21 @@ namespace AutoZapret.Proxy
 
             Log.Info("PROXY", "остановка");
 
+            // Пул гасим ПЕРВЫМ.
+            //
+            // Иначе фоновый прогрев успеет поднять соединение уже после
+            // остановки, и оно переживёт выключение прокси: снаружи это
+            // «выключил, а сокеты к Telegram остались». Stop() будит поток,
+            // закрывает всё, что лежало, и не ждёт сетевых таймаутов.
+            WsPool pool = _pool;
+            _pool = null;
+
+            if (pool != null)
+            {
+                try { pool.Stop(); } catch { }
+                try { pool.Dispose(); } catch { }
+            }
+
             // Память о маршрутах сбрасываем вместе с остановкой: сеть могла
             // смениться, а «запомненный рабочий домен» — свойство прошлой сети.
             UpstreamRoutes.Reset();
@@ -269,8 +314,36 @@ namespace AutoZapret.Proxy
 
         // ----------------------------------------------------------------- accept
 
+        /// <summary>Сколько раз подряд пересоздаём слушающий сокет, прежде чем сдаться.</summary>
+        private const int RebuildAttempts = 5;
+
+        /// <summary>
+        /// Пауза между попытками занять порт заново. Не «на всякий случай»:
+        /// после закрытия сокета порт освобождается не мгновенно, и bind
+        /// сразу после Stop() может ответить «уже занят» — тому же самому.
+        /// </summary>
+        private const int RebuildDelayMs = 1000;
+
+        /// <summary>
+        /// Стоит ли ещё раз пересоздавать слушающий сокет.
+        ///
+        /// Чистая функция, чтобы правило проверялось без сокетов и без
+        /// запуска прокси: «прокси остановлен» — не повод пересоздавать,
+        /// а бесконечные пересоздания (файрвол режет всё подряд) обязаны
+        /// когда-то закончиться, иначе цикл крутится вечно и молча.
+        /// </summary>
+        public static bool ShouldRetry(bool running, int attempts)
+        {
+            return running && attempts < RebuildAttempts;
+        }
+
         private void AcceptLoop(TcpListener listener)
         {
+            // Пересозданий ПОДРЯД без единого успешного Accept. Сбрасывается,
+            // как только соединение принято: живой сокет — доказательство,
+            // что причина была разовой, а не «сеть отрезана навсегда».
+            int rebuilds = 0;
+
             while (_running)
             {
                 TcpClient client = null;
@@ -278,21 +351,40 @@ namespace AutoZapret.Proxy
                 try
                 {
                     client = listener.AcceptTcpClient();
+
+                    rebuilds = 0;
                 }
-                catch (SocketException)
+                catch (SocketException ex)
                 {
+                    // Stop() закрывает listener — это штатный выход, и
+                    // пересоздавать нечего: прокси выключают.
                     if (!_running) return;
+
+                    // Оборванное соединение (клиент ушёл между SYN и accept)
+                    // listener НЕ убивает. Пересоздавать из-за него нельзя:
+                    // при переподключении Telegram такие обрывы идут пачками,
+                    // и мы бы рвали рабочий сокет по десять раз в секунду.
+                    if (IsTransientAccept(ex)) continue;
+
+                    listener = RecoverListener(listener, ex.Message, ref rebuilds);
+                    if (listener == null) return;
                     continue;
-                }
-                catch (ObjectDisposedException)
-                {
-                    return;
                 }
                 catch (Exception ex)
                 {
+                    // Сюда приходит ObjectDisposedException, когда сокет закрыл
+                    // кто-то ДРУГОЙ (антивирус, файрвол, чужой dispose).
+                    //
+                    // Раньше цикл здесь просто выходил. Комментарий «Stop()
+                    // закрывает listener» был честным, но описывал только один
+                    // случай из двух: при внешней смерти сокета `_running`
+                    // оставался true, а принимать было уже некому. Снаружи это
+                    // «прокси включён», Telegram висит на «соединение…», в
+                    // журнале тишина.
                     if (!_running) return;
-                    Log.Warn("PROXY", "accept: " + ex.Message);
-                    Thread.Sleep(200);
+
+                    listener = RecoverListener(listener, ex.Message, ref rebuilds);
+                    if (listener == null) return;
                     continue;
                 }
 
@@ -308,6 +400,178 @@ namespace AutoZapret.Proxy
 
                 lock (_gate) _threads.Add(worker);
             }
+        }
+
+        /// <summary>
+        /// Ошибка приёма, после которой слушающий сокет остаётся живым.
+        ///
+        /// Клиент вправе оборвать соединение между SYN и accept — Windows
+        /// сообщает об этом исключением, но сам listener при этом в порядке.
+        /// Считать такую ошибку смертью сокета значит пересоздавать рабочий
+        /// listener на каждом переподключении клиента.
+        /// </summary>
+        private static bool IsTransientAccept(SocketException ex)
+        {
+            switch (ex.SocketErrorCode)
+            {
+                case SocketError.ConnectionAborted:
+                case SocketError.ConnectionReset:
+                case SocketError.Interrupted:
+                case SocketError.WouldBlock:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// Слушающий сокет умер не от Stop() — поднять его заново на том же
+        /// порту. null — поднять не удалось, прокси переведён в Error.
+        /// </summary>
+        private TcpListener RecoverListener(TcpListener dead, string reason, ref int rebuilds)
+        {
+            if (!ShouldRetry(_running, rebuilds))
+            {
+                FailAccept("не удалось пересоздать слушающий сокет: " + reason);
+                return null;
+            }
+
+            rebuilds++;
+
+            Log.Warn("PROXY", "слушающий сокет умер — пересоздаю: " + reason);
+
+            string host;
+            int port;
+
+            lock (_gate)
+            {
+                host = _host;
+                port = _port;
+            }
+
+            string error;
+            TcpListener fresh = RebuildListener(dead, host, port, out error);
+
+            if (fresh != null) return fresh;
+
+            // Порт так и не отдался — его успел занять кто-то другой.
+            // Оставлять `_running = true` нельзя: «включён» при мёртвом
+            // сокете это ровно та ложь, из-за которой человек ищет причину
+            // в стратегии, а не в прокси.
+            FailAccept("не удалось пересоздать слушающий сокет: " + error);
+            return null;
+        }
+
+        /// <summary>
+        /// Закрыть мёртвый сокет и занять тот же порт заново.
+        ///
+        /// Попыток несколько и с паузой: порт освобождается не мгновенно, и
+        /// сразу после Stop() bind может ответить «уже занят» — тому же
+        /// самому сокету, который мы только что закрыли.
+        /// </summary>
+        private TcpListener RebuildListener(TcpListener dead, string host, int port, out string error)
+        {
+            error = "";
+
+            try { dead.Stop(); } catch { }
+
+            lock (_gate) _listeners.Remove(dead);
+
+            IPAddress address;
+
+            if (!IPAddress.TryParse(string.IsNullOrEmpty(host) ? "127.0.0.1" : host, out address))
+                address = IPAddress.Loopback;
+
+            for (int attempt = 1; attempt <= RebuildAttempts; attempt++)
+            {
+                // Пока ждали, прокси могли остановить — тогда порт занимать
+                // не нужно вовсе.
+                if (!_running)
+                {
+                    error = "прокси остановлен";
+                    return null;
+                }
+
+                TcpListener fresh = null;
+                bool stoppedMeanwhile = false;
+
+                try
+                {
+                    fresh = new TcpListener(address, port);
+                    fresh.Start();
+
+                    lock (_gate)
+                    {
+                        // Между Start() и этим замком Stop() мог успеть всё
+                        // закрыть и очистить список. Тогда новый сокет никто
+                        // не остановит, и он останется висеть после «выключено».
+                        if (_running) _listeners.Add(fresh);
+                        else stoppedMeanwhile = true;
+                    }
+
+                    if (stoppedMeanwhile)
+                    {
+                        try { fresh.Stop(); } catch { }
+
+                        error = "прокси остановлен";
+                        return null;
+                    }
+
+                    return fresh;
+                }
+                catch (SocketException ex)
+                {
+                    if (fresh != null) { try { fresh.Stop(); } catch { } }
+
+                    error = ExplainBindError(ex);
+                }
+                catch (Exception ex)
+                {
+                    if (fresh != null) { try { fresh.Stop(); } catch { } }
+
+                    error = ex.Message;
+                }
+
+                if (attempt < RebuildAttempts) WaitWhileRunning(RebuildDelayMs);
+            }
+
+            error = error + " (попыток: " + RebuildAttempts + ")";
+            return null;
+        }
+
+        /// <summary>
+        /// Подождать, но не «спать»: если прокси остановили, ждать остаток
+        /// паузы незачем — Stop() не должен упираться в наш Sleep.
+        /// </summary>
+        private void WaitWhileRunning(int milliseconds)
+        {
+            DateTime until = DateTime.UtcNow.AddMilliseconds(milliseconds);
+
+            while (_running && DateTime.UtcNow < until)
+                Thread.Sleep(50);
+        }
+
+        /// <summary>
+        /// Сдаться: слушающего сокета нет, прокси больше не принимает.
+        /// Состояние обязано это сказать — иначе интерфейс показывает
+        /// «включён», а Telegram не подключается ни к чему.
+        /// </summary>
+        private void FailAccept(string message)
+        {
+            bool owned;
+
+            lock (_gate)
+            {
+                // Если прокси уже остановили, это не наша авария: человек
+                // нажал «выключить» и должен увидеть «выключен», а не ошибку.
+                owned = _running;
+                _running = false;
+            }
+
+            if (!owned) return;
+
+            Log.Error("PROXY", message);
+            SetState(ProxyState.Error, message);
         }
 
         // ---------------------------------------------------------------- session
@@ -391,9 +655,24 @@ namespace AutoZapret.Proxy
                                       "так делает Telegram в режиме random padding");
                 }
 
-                // 3) подключаемся к Telegram по WS
-                string error;
-                ws = OpenUpstream(hs.Dc, hs.IsMedia, hs.IsTestDc, out upstreamTcp, out upstreamTls, out error);
+                // 3) апстрим: сначала готовое из пула, при промахе — обычный путь
+                //
+                // Пул экономит ДВА полных TLS-рукопожатия (до релея и от релея
+                // до Telegram). Для тестового DC его не используем: там другой
+                // путь (/apiws_test), прогревать его незачем.
+                string error = null;
+                bool fromPool = false;
+
+                if (!hs.IsTestDc && _pool != null)
+                    fromPool = _pool.TryTake(hs.Dc, hs.IsMedia, out ws, out upstreamTcp, out upstreamTls);
+
+                if (ws == null)
+                {
+                    fromPool = false;
+                    ws = OpenUpstream(hs.Dc, hs.IsMedia, hs.IsTestDc,
+                                      out upstreamTcp, out upstreamTls, out error);
+                }
+
                 if (ws == null)
                 {
                     WarnThrottled("upstream:" + hs.Dc, "не удалось подключиться к Telegram: " + error);
@@ -441,9 +720,44 @@ namespace AutoZapret.Proxy
                 // клиент навсегда остаётся на «Соединение…».
                 if (!ws.SendBinary(serverInit, ReadTimeoutMs))
                 {
-                    Log.Warn("PROXY", "не удалось отправить init в туннель — соединение закрыто");
-                    return;
+                    if (!fromPool)
+                    {
+                        Log.Warn("PROXY", "не удалось отправить init в туннель — соединение закрыто");
+                        return;
+                    }
+
+                    // Прогретое соединение могло умереть, пока лежало: сервер
+                    // закрывает простаивающие, и узнать об этом заранее нельзя.
+                    //
+                    // Это НЕ ошибка клиента и не повод ему отказывать: молча
+                    // строим обычное и отправляем ТОТ ЖЕ init (ключи выведены
+                    // из него, а не из соединения). Клиент увидит только чуть
+                    // большую задержку — вместо «прокси сломался».
+                    Log.Debug("PROXY", "прогретое соединение не приняло init — строю обычное");
+
+                    CloseUpstream(ref ws, ref upstreamTcp, ref upstreamTls);
+
+                    error = null;
+                    ws = OpenUpstream(hs.Dc, hs.IsMedia, hs.IsTestDc,
+                                      out upstreamTcp, out upstreamTls, out error);
+
+                    if (ws == null || !ws.SendBinary(serverInit, ReadTimeoutMs))
+                    {
+                        WarnThrottled("upstream:" + hs.Dc,
+                            "не удалось подключиться к Telegram: " +
+                            (error ?? "туннель закрылся"));
+                        lock (_gate) Stats.Failed++;
+                        return;
+                    }
+
+                    fromPool = false;
                 }
+
+                // Пул знает, куда ходить: следующее соединение этого направления
+                // должно найти готовое. Ставим ПОСЛЕ успеха — неудачный прогрев
+                // не должен гонять перебор маршрутов вхолостую.
+                if (_pool != null && !hs.IsTestDc)
+                    _pool.Warmup(hs.Dc, hs.IsMedia);
 
                 // 5) мост
                 //
@@ -862,6 +1176,56 @@ namespace AutoZapret.Proxy
                     " · следующая попытка через " + pause + " с";
 
             return null;
+        }
+
+        /// <summary>
+        /// Поднять соединение для пула. Ничего не отправляет.
+        ///
+        /// Почему без relay_init: он зависит от ТЕГА клиента (abridged /
+        /// intermediate / …), а тег до handshake неизвестен. Прогреваем ровно
+        /// транспорт — TCP, TLS и WS-апгрейд, то есть те самые два рукопожатия,
+        /// за которые клиент и платил.
+        /// </summary>
+        private WsPool.Entry CreatePooledConnection(int dc, bool isMedia)
+        {
+            // Остановку проверяем ДО подключения: иначе прогрев поднимет
+            // соединение уже после Stop(), и сокет переживёт выключение прокси.
+            if (!_running) return null;
+
+            TcpClient tcp;
+            SslStream tls;
+            string error;
+
+            WsClient ws = OpenUpstream(dc, isMedia, false, out tcp, out tls, out error);
+
+            if (ws == null)
+            {
+                Log.Debug("PROXY", "пул WS: DC" + dc + (isMedia ? " (media)" : "") +
+                                   " не прогрелся: " + (error ?? "нет маршрута"));
+                return null;
+            }
+
+            return new WsPool.Entry
+            {
+                Ws = ws,
+                Tcp = tcp,
+                Tls = tls,
+                Dc = dc,
+                IsMedia = isMedia,
+                CreatedUtc = DateTime.UtcNow
+            };
+        }
+
+        /// <summary>Закрыть апстрим целиком: WS, TLS и сокет.</summary>
+        private static void CloseUpstream(ref WsClient ws, ref TcpClient tcp, ref SslStream tls)
+        {
+            if (ws != null) { try { ws.Close(); } catch { } }
+            if (tls != null) { try { tls.Dispose(); } catch { } }
+            if (tcp != null) { try { tcp.Close(); } catch { } }
+
+            ws = null;
+            tcp = null;
+            tls = null;
         }
 
         /// <summary>

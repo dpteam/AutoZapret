@@ -2317,7 +2317,8 @@ namespace AutoZapret.App
         private void StartProxy()
         {
             string error = _proxy.Start(_settings.ProxyHost, _settings.ProxyPort,
-                _settings.ProxySecret, _settings.ProxyRelay, _settings.ProxyCfProxy);
+                _settings.ProxySecret, _settings.ProxyRelay, _settings.ProxyCfProxy,
+                null, _settings.ProxyWarmPool, _settings.ProxyWarmPoolSize);
             if (error != null)
             {
                 Log.Error("PROXY", "не удалось запустить: " + error);
@@ -5056,6 +5057,44 @@ namespace AutoZapret.App
             if (scores.Count > 0 && !token.IsCancellationRequested)
                 ScanResults.Save(scores, baseline.Network);
 
+            // ---- те же результаты — в память автопилота
+            //
+            // Раньше скан писал только last-scan.json, то есть снимок для
+            // интерфейса, а ScoreStore узнавал о стратегии лишь через 20 минут,
+            // когда автопилот проверял её сам. Снаружи это выглядело так:
+            // человек прогнал скан, увидел «0/6, счёт 20», включил авторежим —
+            // и автопилот поставил именно эту стратегию, потому что в его
+            // памяти о ней не было ничего. Две памяти об одном и том же не
+            // имеют права расходиться.
+            //
+            // Сеть сверяем ДО и ПОСЛЕ: за перебор 141 стратегии человек мог
+            // переключиться с Wi-Fi на мобильный, и тогда часть результатов
+            // относится к другой сети. Правило проекта: «сеть сменилась во
+            // время пробы — пробу выбросить».
+            string netAfter = NetworkFingerprint.Hash();
+
+            if (scores.Count > 0)
+            {
+                if (ScoreStore.ShouldRecord(baseline.Network, netAfter, token.IsCancellationRequested))
+                {
+                    List<ScoreInput> batch = new List<ScoreInput>(scores.Count);
+
+                    foreach (StrategyScore s in scores) batch.Add(ToScoreInput(s, netAfter));
+
+                    _scores.RegisterBatch(batch);
+
+                    Log.Info("DIAG", "результаты скана записаны в статистику: " +
+                                     batch.Count + " стратегий, сеть " + netAfter);
+                }
+                else
+                {
+                    Log.Info("DIAG", "результаты скана не записаны: " +
+                        (token.IsCancellationRequested
+                            ? "скан отменён"
+                            : "сеть сменилась (" + baseline.Network + " -> " + netAfter + ")"));
+                }
+            }
+
             bool cancelled = token.IsCancellationRequested;
 
             _form.Bridge.Send(WebBridge.Msg("diag.progress",
@@ -5124,6 +5163,27 @@ namespace AutoZapret.App
             foreach (StrategyScore s in scores)
                 if (s.OkCount > 0) return false;
             return true;
+        }
+
+        /// <summary>
+        /// Результат скана в вид, который понимает хранилище статистики.
+        ///
+        /// Сеть берём ту, что замерена ПОСЛЕ скана: писать результаты в сеть,
+        /// на которой они не проверялись, — хуже, чем не писать вовсе.
+        /// </summary>
+        private static ScoreInput ToScoreInput(StrategyScore s, string network)
+        {
+            return new ScoreInput
+            {
+                StrategyId = s.Id,
+                Network = network ?? "",
+                OkCount = s.OkCount,
+                Total = s.Total,
+                Score = s.Score,
+                AvgMs = s.AvgMs,
+                Error = s.Error ?? "",
+                Reasons = s.ProbeReasons ?? ""
+            };
         }
 
         /// <summary>

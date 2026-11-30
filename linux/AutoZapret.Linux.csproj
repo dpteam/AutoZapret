@@ -56,6 +56,12 @@
     <Compile Include="../src/Zapret/EngineInstaller.cs" />
     <Compile Include="../src/Zapret/FakeSweeper.cs" />
 
+    <!-- L7Filter: правка фильтра L7 (dht,unknown) и фейка DHT при сборке
+         аргументов. StrategyParser.cs его вызывает, поэтому без этого файла
+         Linux-версия не собирается. Десктопная сборка берёт `src/**/*.cs`
+         целиком и о пропуске не узнала бы. -->
+    <Compile Include="../src/Zapret/L7Filter.cs" />
+
     <!-- Проверка доступности: обычные сокеты и HttpClient, ничего Windows.
          Нужна, чтобы «Проверить» и перебор стратегий работали как на Windows,
          а не отвечали «не реализовано». -->
@@ -64,6 +70,11 @@
     <!-- Проверка DNS на подмену: сравнение системного ответа с DoH.
          Тоже чистый BCL, поэтому работает и на Linux. -->
     <Compile Include="../src/Diag/DnsCheck.cs" />
+
+    <!-- EgressCheck: признак перехвата DNS по адресу выхода резолверов
+         (два бренда в одной /24 = прозрачный перехватчик). DnsCheck.cs его
+         вызывает; без файла Linux не собирается. -->
+    <Compile Include="../src/Diag/EgressCheck.cs" />
 
     <!-- Своё -->
     <Compile Include="*.cs" />

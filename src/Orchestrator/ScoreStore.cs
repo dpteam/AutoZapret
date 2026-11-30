@@ -54,6 +54,105 @@ namespace AutoZapret.Orchestrator
                 LastError = error ?? "";
             }
         }
+
+        /// <summary>
+        /// Запись результата скана: награда дробная и с обеих сторон.
+        ///
+        /// Отличие от Register: там «успех/провал» решается порогом, и стратегия
+        /// с 5 из 6 целей уходит в тот же Beta, что и с 0 из 6. Для скана это
+        /// неверно: перебор 141 стратегии как раз и нужен, чтобы отличить
+        /// «работает почти везде» от «не работает нигде». Поэтому Alpha получает
+        /// score/100, а Beta — остаток до единицы.
+        ///
+        /// ConsecutiveFailures растёт только на честном нуле (не пробила ни одной
+        /// цели или вообще не запустилась): частичный результат — это не «провал
+        /// подряд», и наказывать за него антифлаппингом нечего.
+        /// </summary>
+        public void RegisterWeighted(ScoreInput item)
+        {
+            Probes++;
+            LastScore = item.Score;
+            AvgMs = item.AvgMs;
+            LastProbe = DateTime.Now;
+
+            double reward = item.Reward;
+
+            Alpha += reward;
+            Beta += 1.0 - reward;
+
+            if (item.PassedAll)
+            {
+                Successes++;
+                ConsecutiveFailures = 0;
+                LastSuccess = DateTime.Now;
+                LastError = "";
+                if (item.Score > BestScore) BestScore = item.Score;
+            }
+            else if (item.FailedHard)
+            {
+                ConsecutiveFailures++;
+                LastError = FirstNonEmpty(item.Error, item.Reasons);
+            }
+            else if (item.Score > BestScore)
+            {
+                BestScore = item.Score;
+            }
+        }
+
+        private static string FirstNonEmpty(string a, string b)
+        {
+            if (!string.IsNullOrEmpty(a)) return a;
+            return b ?? "";
+        }
+    }
+
+    /// <summary>
+    /// Один результат скана, готовый к записи в статистику.
+    ///
+    /// Отдельный тип, а не Diag.StrategyScore: хранилище не должно зависеть от
+    /// диагностики (обратная зависимость уже есть — перебор стратегий читает
+    /// ScoreStore). Сюда кладём только то, что нужно для записи.
+    /// </summary>
+    public sealed class ScoreInput
+    {
+        public string StrategyId = "";
+        public string Network = "";
+        public int OkCount;
+        public int Total;
+        public int Score;
+        public int AvgMs;
+
+        /// <summary>Почему не запустилась (ошибка движка), пусто — если запускалась.</summary>
+        public string Error = "";
+
+        /// <summary>Почему не пробило цели: «таймаут ×4», «DNS ×2, TLS ×2».</summary>
+        public string Reasons = "";
+
+        /// <summary>Пробила ВСЕ цели — только это считается успехом.</summary>
+        public bool PassedAll { get { return Total > 0 && OkCount >= Total; } }
+
+        /// <summary>Ноль целей: не пробила ни одной или не запустилась вовсе.</summary>
+        public bool FailedHard { get { return Total <= 0 || OkCount <= 0; } }
+
+        /// <summary>
+        /// Дробная награда 0..1 из счёта скана.
+        ///
+        /// Счёт 0-100 уже учитывает не только долю пробитых целей, но и живой
+        /// процесс, стабильность и задержку, поэтому берём его как есть:
+        /// стратегия, пробившая всё за 4 секунды, не равна пробившей всё за 200 мс.
+        ///
+        /// Total == 0 — награды нет вовсе: если движок не запустился, счёт может
+        /// быть ненулевым за «процесс жив», но обходом это не является.
+        /// </summary>
+        public double Reward
+        {
+            get
+            {
+                if (Total <= 0 || Score <= 0) return 0;
+                if (Score >= 100) return 1.0;
+                return Score / 100.0;
+            }
+        }
     }
 
     /// <summary>
@@ -124,6 +223,74 @@ namespace AutoZapret.Orchestrator
                 stats.Register(ok, score, avgMs, error);
                 Prune();
             }
+        }
+
+        /// <summary>
+        /// Записать сразу много результатов и один раз сохранить файл.
+        ///
+        /// Зачем не цикл Register: Register внутри вызывает Prune(), а Save()
+        /// пишет scores.json целиком. Скан даёт 141 результат — это 141 запись
+        /// файла в 141 вызове, то есть сотни миллисекунд на диске и лишний
+        /// износ. Здесь одна запись на весь скан.
+        ///
+        /// Save вызывается ВНЕ lock: внутри блокировки не должно быть I/O,
+        /// иначе автопилот (он читает ту же статистику) ждёт диск.
+        /// </summary>
+        public void RegisterBatch(IEnumerable<ScoreInput> items)
+        {
+            if (items == null) return;
+
+            int recorded = 0;
+
+            lock (_gate)
+            {
+                foreach (ScoreInput item in items)
+                {
+                    if (item == null || string.IsNullOrEmpty(item.StrategyId)) continue;
+
+                    string key = Key(item.StrategyId, item.Network);
+
+                    StrategyStats stats;
+                    if (!_map.TryGetValue(key, out stats))
+                    {
+                        stats = new StrategyStats
+                        {
+                            StrategyId = item.StrategyId,
+                            Network = item.Network ?? ""
+                        };
+                        _map[key] = stats;
+                    }
+
+                    stats.RegisterWeighted(item);
+                    recorded++;
+                }
+
+                if (recorded > 0) Prune();
+            }
+
+            if (recorded > 0) Save();
+        }
+
+        /// <summary>
+        /// Писать ли результаты скана в статистику.
+        ///
+        /// Чистая функция, чтобы правило проверялось тестом, а не глазами:
+        ///   * отменённый скан — это неполный набор. У непроверенных стратегий
+        ///     OkCount = 0, и они выглядели бы приговорёнными, хотя их просто
+        ///     не запускали;
+        ///   * сеть сменилась посреди скана — половина результатов относится
+        ///     к одной сети, половина к другой. Приписать их одной значит
+        ///     испортить статистику обеим (правило проекта: «сеть сменилась
+        ///     во время пробы — пробу выбросить»).
+        /// </summary>
+        public static bool ShouldRecord(string netBefore, string netAfter, bool cancelled)
+        {
+            if (cancelled) return false;
+
+            if (!string.Equals(netBefore ?? "", netAfter ?? "", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            return true;
         }
 
         /// <summary>Сбросить статистику (например, при смене провайдера вручную).</summary>

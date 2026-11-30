@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -102,6 +102,9 @@ namespace AutoZapret.App
                 Section("обрезка ответа в пробе");
                 TestProbeTruncation();
 
+                Section("вердикты глубокой проверки");
+                TestDeepProbeStages();
+
                 Section("квотирование аргументов");
                 TestCommandLine();
 
@@ -186,6 +189,9 @@ namespace AutoZapret.App
                 Section("проверка DNS на подмену");
                 TestDnsSpoofing();
 
+                Section("адрес выхода DNS-резолверов");
+                TestDnsEgress();
+
                 Section("перевод стратегий v1 в v2");
                 TestV2Converter();
 
@@ -203,6 +209,12 @@ namespace AutoZapret.App
 
                 Section("прокси: запасной порт 80");
                 TestPlainPortFallback();
+
+                Section("пул прогретых WS-соединений");
+                TestWarmPool();
+
+                Section("прокси: сторож слушающего сокета");
+                TestAcceptWatchdog();
 
                 Section("служба");
                 TestServiceManager();
@@ -226,6 +238,9 @@ namespace AutoZapret.App
 
                 Section("результаты скана");
                 TestScanResults();
+
+                Section("скан -> память автопилота");
+                TestScanScores();
 
                 Section("кэш DNS");
                 TestDnsCache();
@@ -2100,6 +2115,93 @@ namespace AutoZapret.App
 
             Check("обрезка: для неё есть совет по стратегиям",
                 Diag.BlockKindText.Suggest(Diag.BlockKind.Truncated).Length > 0, "ok");
+        }
+
+        /// <summary>
+        /// Вердикты глубокой проверки: три разных отказа не должны выглядеть одинаково.
+        ///
+        /// Проверяем на подготовленных исключениях, а не на живой сети: сегодня
+        /// провайдер может ничего не резать, и тест «прошёл» бы, ничего не проверив.
+        /// Ровно так уже было с DnsCheck.Judge — проверка существовала, а поймать
+        /// подмену не могла.
+        /// </summary>
+        private static void TestDeepProbeStages()
+        {
+            Func<Diag.DeepProbe.ProbeStage, Exception, bool, Diag.BlockKind> classify =
+                (stage, ex, certOk) => Diag.DeepProbe.Classify(stage, ex, certOk);
+
+            System.Net.Sockets.SocketException timedOut = new System.Net.Sockets.SocketException(
+                (int)System.Net.Sockets.SocketError.TimedOut);
+
+            // Соединение не установилось — это блок по адресу, desync тут не поможет.
+            Diag.BlockKind syn = classify(Diag.DeepProbe.ProbeStage.Tcp, timedOut, true);
+            Check("глубокий разбор: таймаут TCP -> SYN DROP", syn == Diag.BlockKind.SynDrop,
+                Diag.BlockKindText.Short(syn));
+
+            // TCP встал, а рукопожатие молчит — блок по имени в SNI.
+            Diag.BlockKind tls = classify(Diag.DeepProbe.ProbeStage.Tls, new TimeoutException(), true);
+            Check("глубокий разбор: таймаут рукопожатия -> TLS DROP", tls == Diag.BlockKind.TlsDrop,
+                Diag.BlockKindText.Short(tls));
+
+            // Рукопожатие прошло, но сервер не отвечает — виноват сервер, а не DPI.
+            Diag.BlockKind read = classify(Diag.DeepProbe.ProbeStage.Read, new TimeoutException(), true);
+            Check("глубокий разбор: таймаут чтения -> READ TMO", read == Diag.BlockKind.ReadTimeout,
+                Diag.BlockKindText.Short(read));
+
+            Diag.BlockKind send = classify(Diag.DeepProbe.ProbeStage.Write, new TimeoutException(), true);
+            Check("глубокий разбор: таймаут записи -> SEND TMO", send == Diag.BlockKind.SendTimeout,
+                Diag.BlockKindText.Short(send));
+
+            // Порт закрыт — не то же самое, что RST от firewall: лечится не стратегией.
+            Diag.BlockKind refused = classify(Diag.DeepProbe.ProbeStage.Tcp,
+                new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused), true);
+            Check("глубокий разбор: отказ в соединении -> REFUSED", refused == Diag.BlockKind.Refused,
+                Diag.BlockKindText.Short(refused));
+
+            Diag.BlockKind reset = classify(Diag.DeepProbe.ProbeStage.Tls,
+                new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionReset), true);
+            Check("глубокий разбор: RST остаётся RST", reset == Diag.BlockKind.TcpReset,
+                Diag.BlockKindText.Short(reset));
+
+            // Подменённый сертификат раньше проходил как успех — это и был баг.
+            Diag.BlockKind mitm = classify(Diag.DeepProbe.ProbeStage.Tls, null, false);
+            Check("глубокий разбор: подмена сертификата -> TLS MITM", mitm == Diag.BlockKind.TlsMitm,
+                Diag.BlockKindText.Short(mitm));
+
+            Diag.BlockKind clean = classify(Diag.DeepProbe.ProbeStage.Tls, null, true);
+            Check("глубокий разбор: исправный сертификат не MITM", clean == Diag.BlockKind.Ok,
+                Diag.BlockKindText.Short(clean));
+
+            // «Режут 1.3» видно только тогда, когда 1.2 живой.
+            Diag.BlockKind noTls13 = Diag.DeepProbe.DecideVersion(Diag.BlockKind.TlsDrop, Diag.BlockKind.Ok);
+            Check("глубокий разбор: 1.3 молчит, 1.2 живёт -> NO TLS1.3", noTls13 == Diag.BlockKind.NoTls13,
+                Diag.BlockKindText.Short(noTls13));
+
+            // Alert на 1.3 — обычно сервер без 1.3: сайт открывается, врать «блок» нельзя.
+            Diag.BlockKind alertFallback = Diag.DeepProbe.DecideVersion(Diag.BlockKind.TlsAlert, Diag.BlockKind.Ok);
+            Check("глубокий разбор: 1.3 отказал alert-ом, 1.2 живёт -> OK",
+                alertFallback == Diag.BlockKind.Ok, Diag.BlockKindText.Short(alertFallback));
+
+            Diag.BlockKind bothDead = Diag.DeepProbe.DecideVersion(Diag.BlockKind.TlsDrop, Diag.BlockKind.TlsDrop);
+            Check("глубокий разбор: обе версии мертвы -> не NO TLS1.3",
+                bothDead == Diag.BlockKind.TlsDrop, Diag.BlockKindText.Short(bothDead));
+
+            // Новые вердикты обязаны быть не-OK и иметь человеческий текст с советом:
+            // иначе UI покажет «ERR», и человеку нечего будет делать.
+            Check("глубокий разбор: новые вердикты не считаются OK",
+                !Diag.BlockKindText.IsOk(Diag.BlockKind.SynDrop) &&
+                !Diag.BlockKindText.IsOk(Diag.BlockKind.TlsDrop) &&
+                !Diag.BlockKindText.IsOk(Diag.BlockKind.ReadTimeout) &&
+                !Diag.BlockKindText.IsOk(Diag.BlockKind.Refused) &&
+                !Diag.BlockKindText.IsOk(Diag.BlockKind.TlsMitm) &&
+                !Diag.BlockKindText.IsOk(Diag.BlockKind.NoTls13), "ok");
+
+            Check("глубокий разбор: у новых вердиктов есть текст и совет",
+                Diag.BlockKindText.Short(Diag.BlockKind.TlsMitm) == "TLS MITM" &&
+                Diag.BlockKindText.Russian(Diag.BlockKind.SynDrop) != "неизвестно" &&
+                Diag.BlockKindText.Suggest(Diag.BlockKind.Refused).Length > 0 &&
+                Diag.BlockKindText.Suggest(Diag.BlockKind.TlsDrop).Length > 0 &&
+                Diag.BlockKindText.Suggest(Diag.BlockKind.NoTls13).Length > 0, "ok");
         }
 
         private static void TestCommandLine()
@@ -6414,6 +6516,143 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// Скан -> память автопилота.
+        ///
+        /// Раньше это были две независимые памяти: скан писал last-scan.json
+        /// (снимок для интерфейса), а ScoreStore узнавал о стратегии только
+        /// тогда, когда автопилот проверял её сам. Человек видел «0/6» в
+        /// таблице, включал авторежим — и автопилот ставил именно её.
+        ///
+        /// Здесь проверяется главное:
+        ///   * решение «писать или выбросить» (сеть/отмена) — чистая функция;
+        ///   * награда дробная: 5 из 6 должно быть ЛУЧШЕ, чем 0 из 6, иначе
+        ///     запись теряет ровно то различие, ради которого скан и делали;
+        ///   * партия пишется один раз и переживает перезапуск.
+        /// </summary>
+        private static void TestScanScores()
+        {
+            // ---- чистое решение: писать ли результаты
+            Check("скан: та же сеть — пишем",
+                AutoZapret.Orchestrator.ScoreStore.ShouldRecord("netA", "netA", false), "true");
+
+            Check("скан: сеть сменилась — выбрасываем",
+                !AutoZapret.Orchestrator.ScoreStore.ShouldRecord("netA", "netB", false), "false");
+
+            Check("скан: отменён — выбрасываем",
+                !AutoZapret.Orchestrator.ScoreStore.ShouldRecord("netA", "netA", true), "false");
+
+            // Снапшот старого формата не знает своей сети (пусто), а скан
+            // замерил текущую: приписать результаты некому, поэтому не пишем.
+            Check("скан: сеть неизвестна — выбрасываем",
+                !AutoZapret.Orchestrator.ScoreStore.ShouldRecord("", "netA", false), "false");
+
+            // ---- партия: один файл, дробная награда
+            string savedPath = System.IO.Path.Combine(Paths.StateDir, "scores.json");
+            string backup = System.IO.File.Exists(savedPath)
+                ? System.IO.File.ReadAllText(savedPath)
+                : null;
+
+            try
+            {
+                AutoZapret.Orchestrator.ScoreStore store = new AutoZapret.Orchestrator.ScoreStore();
+
+                List<AutoZapret.Orchestrator.ScoreInput> batch =
+                    new List<AutoZapret.Orchestrator.ScoreInput>
+                    {
+                        new AutoZapret.Orchestrator.ScoreInput
+                        {
+                            StrategyId = "scan.full", Network = "netS",
+                            OkCount = 6, Total = 6, Score = 98, AvgMs = 210
+                        },
+                        new AutoZapret.Orchestrator.ScoreInput
+                        {
+                            StrategyId = "scan.part", Network = "netS",
+                            OkCount = 5, Total = 6, Score = 70, AvgMs = 400,
+                            Reasons = "таймаут ×1"
+                        },
+                        new AutoZapret.Orchestrator.ScoreInput
+                        {
+                            StrategyId = "scan.zero", Network = "netS",
+                            OkCount = 0, Total = 6, Score = 0,
+                            Reasons = "таймаут ×6"
+                        }
+                    };
+
+                store.RegisterBatch(batch);
+
+                AutoZapret.Orchestrator.StrategyStats full = store.Get("scan.full", "netS");
+                AutoZapret.Orchestrator.StrategyStats part = store.Get("scan.part", "netS");
+                AutoZapret.Orchestrator.StrategyStats zero = store.Get("scan.zero", "netS");
+
+                Check("скан: партия записана", full.Probes == 1 && part.Probes == 1 && zero.Probes == 1,
+                    full.Probes + "/" + part.Probes + "/" + zero.Probes);
+
+                Check("скан: 6/6 — успех", full.Successes == 1 && full.ConsecutiveFailures == 0,
+                    "успехов " + full.Successes);
+
+                Check("скан: alpha дробная (98 -> +0.98)",
+                    Math.Abs(full.Alpha - 1.98) < 0.01,
+                    full.Alpha.ToString("0.00", CultureInfo.InvariantCulture));
+
+                // Вот ради чего всё: 5 из 6 должно быть заметно лучше, чем 0 из 6.
+                Check("скан: 5/6 лучше, чем 0/6", part.Alpha > zero.Alpha,
+                    part.Alpha.ToString("0.00", CultureInfo.InvariantCulture) + " vs " +
+                    zero.Alpha.ToString("0.00", CultureInfo.InvariantCulture));
+
+                Check("скан: 5/6 не считается провалом подряд",
+                    part.ConsecutiveFailures == 0 && part.Successes == 0,
+                    "неудач " + part.ConsecutiveFailures);
+
+                Check("скан: 0/6 — неудача подряд и причина",
+                    zero.ConsecutiveFailures == 1 && zero.LastError == "таймаут ×6",
+                    zero.LastError);
+
+                // Не запустившаяся стратегия не получает награды за «процесс жив»:
+                // Total = 0 означает, что целей не проверяли вовсе.
+                AutoZapret.Orchestrator.ScoreInput notStarted =
+                    new AutoZapret.Orchestrator.ScoreInput
+                    {
+                        StrategyId = "scan.dead", Network = "netS",
+                        Total = 0, Score = 20, Error = "winws не стартовал"
+                    };
+
+                Check("скан: не запустившаяся — награда 0", notStarted.Reward == 0,
+                    notStarted.Reward.ToString("0.00", CultureInfo.InvariantCulture));
+
+                store.RegisterBatch(new List<AutoZapret.Orchestrator.ScoreInput> { notStarted });
+
+                Check("скан: не запустившаяся — в Beta",
+                    store.Get("scan.dead", "netS").Beta > 1.9,
+                    store.Get("scan.dead", "netS").Beta.ToString("0.00", CultureInfo.InvariantCulture));
+
+                // Одна запись файла на всю партию: после RegisterBatch статистика
+                // уже на диске, без отдельного Save.
+                Check("скан: партия сохранилась сама", System.IO.File.Exists(savedPath), savedPath);
+
+                AutoZapret.Orchestrator.ScoreStore reloaded = new AutoZapret.Orchestrator.ScoreStore();
+                reloaded.Load();
+
+                Check("скан: награда пережила перезапуск",
+                    Math.Abs(reloaded.Get("scan.full", "netS").Alpha - 1.98) < 0.01,
+                    reloaded.Get("scan.full", "netS").Alpha.ToString("0.00", CultureInfo.InvariantCulture));
+
+                Check("скан: причина пережила перезапуск",
+                    reloaded.Get("scan.zero", "netS").LastError == "таймаут ×6",
+                    reloaded.Get("scan.zero", "netS").LastError);
+            }
+            catch (Exception ex)
+            {
+                Check("скан -> статистика", false, ex.Message);
+            }
+            finally
+            {
+                // scores.json — рабочая память человека, selftest её не оставляет.
+                if (backup != null) System.IO.File.WriteAllText(savedPath, backup);
+                else try { System.IO.File.Delete(savedPath); } catch { }
+            }
+        }
+
+        /// <summary>
         /// Сброс кэша DNS: проверяем, что вызов не бросает и не висит.
         ///
         /// Сам факт сброса проверить нельзя (кэш не читается из кода), но можно
@@ -8181,6 +8420,158 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// Положительный признак перехвата DNS — по адресам выхода.
+        ///
+        /// DnsCheck умеет только «адреса разные, это geo-DNS», то есть не умеет
+        /// назвать перехватчика. Здесь проверяется обратное: две разные
+        /// компании не могут выходить в интернет из одной /24, и если это
+        /// случилось — перед нами один прозрачный перехватчик.
+        ///
+        /// Адреса в тестах взяты настоящие (проверены на живой сети): именно
+        /// 193.232.132.48-51 отдают перехваченные UDP-запросы к 1.1.1.1,
+        /// 8.8.8.8 и OpenDNS, тогда как DoH тех же серверов отвечает из сетей
+        /// Cloudflare и Google. Сеть в selftest не участвует: провайдер у
+        /// каждого свой, и провал из-за него не должен краснеть CI.
+        /// </summary>
+        private static void TestDnsEgress()
+        {
+            // ---- два разных бренда в одной /24: это один перехватчик
+            Dictionary<string, string> collision = new Dictionary<string, string>
+            {
+                { "Cloudflare", "193.232.132.49" },
+                { "Google", "193.232.132.51" },
+                { "Quad9", "74.63.22.234" }
+            };
+
+            Diag.EgressVerdict found = Diag.EgressCheck.Judge(collision);
+
+            Check("egress: два бренда в одной /24 — перехват",
+                found.Kind == Diag.EgressKind.Collision, found.Kind.ToString());
+
+            Check("egress: подсеть названа",
+                found.Subnet == "193.232.132.0/24", found.Subnet);
+
+            Check("egress: в перехвате ровно два бренда",
+                found.Brands.Count == 2, found.Brands.Count + " шт.");
+
+            Check("egress: перехват считается находкой",
+                found.Intercepted, found.Text());
+
+            // ---- два бренда в разных /24: обычная сеть, тревоги нет
+            Dictionary<string, string> clean = new Dictionary<string, string>
+            {
+                { "Cloudflare", "104.23.224.39" },
+                { "Google", "192.178.92.17" }
+            };
+
+            Diag.EgressVerdict noIntercept = Diag.EgressCheck.Judge(clean);
+
+            Check("egress: разные /24 — перехвата нет",
+                noIntercept.Kind == Diag.EgressKind.NoIntercept, noIntercept.Kind.ToString());
+
+            Check("egress: нет перехвата — не находка",
+                !noIntercept.Intercepted, noIntercept.Text());
+
+            // ---- один резолвер: сравнивать не с чем
+            Dictionary<string, string> single = new Dictionary<string, string>
+            {
+                { "Google", "192.178.92.17" }
+            };
+
+            Diag.EgressVerdict one = Diag.EgressCheck.Judge(single);
+
+            Check("egress: один резолвер — SingleIntercept",
+                one.Kind == Diag.EgressKind.SingleIntercept, one.Kind.ToString());
+
+            Check("egress: один резолвер — это не доказательство перехвата",
+                !one.Intercepted, one.Text());
+
+            // ---- пустой вход: проверять нечего, и это не находка
+            Diag.EgressVerdict empty = Diag.EgressCheck.Judge(new Dictionary<string, string>());
+
+            Check("egress: пустой вход — NoIntercept",
+                empty.Kind == Diag.EgressKind.NoIntercept, empty.Kind.ToString());
+
+            Check("egress: пустой вход не считается перехватом",
+                !empty.Intercepted, empty.Text());
+
+            // ---- тот же адрес у двух брендов — та же /24, то же решение
+            Dictionary<string, string> sameIp = new Dictionary<string, string>
+            {
+                { "Cloudflare", "193.232.132.49" },
+                { "Google", "193.232.132.49" }
+            };
+
+            Check("egress: одинаковый адрес у двух брендов — перехват",
+                Diag.EgressCheck.Judge(sameIp).Kind == Diag.EgressKind.Collision,
+                Diag.EgressCheck.Judge(sameIp).Kind.ToString());
+
+            // ---- /24, а не точный адрес: соседние адреса — одна подсеть
+            Check("egress: /24 считается верно",
+                Diag.EgressCheck.Subnet24(IPAddress.Parse("193.232.132.51")) == "193.232.132.0/24",
+                Diag.EgressCheck.Subnet24(IPAddress.Parse("193.232.132.51")));
+
+            Check("egress: соседняя /24 — другая подсеть",
+                Diag.EgressCheck.Subnet24(IPAddress.Parse("193.232.133.51")) == "193.232.133.0/24",
+                Diag.EgressCheck.Subnet24(IPAddress.Parse("193.232.133.51")));
+
+            // ---- приватный адрес выхода: публичный резолвер так ответить не может
+            Dictionary<string, string> privateEgress = new Dictionary<string, string>
+            {
+                { "Cloudflare", "10.0.0.1" },
+                { "Google", "192.178.92.17" }
+            };
+
+            Diag.EgressVerdict privateVerdict = Diag.EgressCheck.Judge(privateEgress);
+
+            Check("egress: приватный адрес выхода отмечен",
+                privateVerdict.Note.Length > 0, privateVerdict.Note);
+
+            // ---- сверка ответов: перехват делает ответ недостоверным
+            Diag.AnswerTrust byEgress =
+                Diag.EgressCheck.JudgeAnswer(found, controlAnswered: true, subjectAnswered: true);
+
+            Check("egress: при перехвате ответ не доверяем",
+                byEgress.Kind == Diag.AnswerKind.Suspicious, byEgress.Reason);
+
+            // ---- молчание на запрещённом при живом разрешённом — тоже признак
+            Diag.AnswerTrust silence =
+                Diag.EgressCheck.JudgeAnswer(noIntercept, controlAnswered: true, subjectAnswered: false);
+
+            Check("egress: молчание на запрещённом — подозрительно",
+                silence.Kind == Diag.AnswerKind.Suspicious, silence.Reason);
+
+            // ---- обычный ответ при чистом egress — доверяем
+            Diag.AnswerTrust trusted =
+                Diag.EgressCheck.JudgeAnswer(noIntercept, controlAnswered: true, subjectAnswered: true);
+
+            Check("egress: чистый egress и ответ — доверяем",
+                trusted.Kind == Diag.AnswerKind.Trusted, trusted.Reason);
+
+            // ---- не ответил контрольный домен: судить нельзя вовсе
+            Diag.AnswerTrust unknown =
+                Diag.EgressCheck.JudgeAnswer(noIntercept, controlAnswered: false, subjectAnswered: false);
+
+            Check("egress: без контрольного домена — Unknown",
+                unknown.Kind == Diag.AnswerKind.Unknown, unknown.Reason);
+
+            // ---- список резолверов: бренды должны быть разными, иначе
+            //      «совпадение» внутри одного бренда ничего не доказывает
+            List<KeyValuePair<string, string>> resolvers = Diag.EgressCheck.Resolvers();
+            List<string> brands = new List<string>();
+
+            foreach (KeyValuePair<string, string> resolver in resolvers)
+                if (!brands.Contains(resolver.Key)) brands.Add(resolver.Key);
+
+            Check("egress: у каждого резолвера свой бренд",
+                brands.Count == resolvers.Count && resolvers.Count >= 2,
+                resolvers.Count + " резолверов, " + brands.Count + " брендов");
+
+            Check("egress: хост whoami задан",
+                Diag.EgressCheck.WhoamiHost == "whoami.akamai.net", Diag.EgressCheck.WhoamiHost);
+        }
+
+        /// <summary>
         /// Источники обновлений.
         ///
         /// Проверяем адреса, а не константы: ошибка «владелец репозитория
@@ -8589,6 +8980,190 @@ namespace AutoZapret.App
             AutoZapret.Proxy.PortPlan.Reset();
         }
 
+        /// <summary>
+        /// Пул прогретых WS-соединений: срок годности и поведение на пустом пуле.
+        ///
+        /// Проверяем БЕЗ сети: сеть в selftest бывает любой, а правило «какое
+        /// соединение можно отдать клиенту» обязано работать всегда. Живой
+        /// прокси здесь не поднимаем — это стоило бы настоящих TLS-рукопожатий
+        /// и мешало бы остальным проверкам.
+        /// </summary>
+        private static void TestWarmPool()
+        {
+            DateTime now = new DateTime(2026, 11, 30, 12, 0, 0, DateTimeKind.Utc);
+            const int ttl = 120;
+
+            Check("пул WS: свежее соединение годно",
+                AutoZapret.Proxy.WsPool.IsUsable(now.AddSeconds(-10), now, ttl), "10 с из 120");
+
+            Check("пул WS: старше TTL не годно",
+                !AutoZapret.Proxy.WsPool.IsUsable(now.AddSeconds(-(ttl + 1)), now, ttl), "121 с");
+
+            // Ровно TTL — НЕ годно. Обоснование (оно же в IsUsable): на границе
+            // неизвестно, живёт сокет или сервер закрыл его секунду назад, а
+            // ошибки несимметричны. Выбросить живое стоит одного рукопожатия —
+            // фон его восполнит; отдать мёртвое стоит ожидания клиента.
+            Check("пул WS: ровно TTL уже не годно",
+                !AutoZapret.Proxy.WsPool.IsUsable(now.AddSeconds(-ttl), now, ttl), "120 с из 120");
+
+            Check("пул WS: часы прыгнули назад — не годно",
+                !AutoZapret.Proxy.WsPool.IsUsable(now.AddSeconds(5), now, ttl), "возраст -5 с");
+
+            Check("пул WS: TTL 0 = пул выключен",
+                !AutoZapret.Proxy.WsPool.IsUsable(now, now, 0), "0");
+
+            // Пустой пул: null без исключения и БЕЗ обращения к сети. Фабрика
+            // не должна зваться ни разу — иначе «проверка» поднимала бы
+            // настоящие соединения к Telegram.
+            bool factoryCalled = false;
+            bool got;
+
+            using (AutoZapret.Proxy.WsPool pool = new AutoZapret.Proxy.WsPool(
+                       delegate(int dc, bool media) { factoryCalled = true; return null; }, 4))
+            {
+                AutoZapret.Proxy.WsClient taken;
+                got = pool.TryTake(2, false, out taken);
+
+                Check("пул WS: пустой отдаёт null", !got && taken == null, "null");
+                Check("пул WS: пустой не ходит в сеть", !factoryCalled, "фабрика не вызвана");
+            }
+
+            // Размер — в границах 1..16: «0» выключал бы пул молча, а «99»
+            // поднимал бы сотню простаивающих сокетов к Telegram.
+            Check("пул WS: размер 0 -> 1", AutoZapret.Proxy.WsPool.ClampSize(0) == 1, "1");
+            Check("пул WS: размер 99 -> 16", AutoZapret.Proxy.WsPool.ClampSize(99) == 16, "16");
+            Check("пул WS: размер 4 остаётся 4", AutoZapret.Proxy.WsPool.ClampSize(4) == 4, "4");
+
+            // ---- пул реально наполняется и отдаёт готовое
+            //
+            // Фабрика отдаёт WsClient поверх MemoryStream: настоящий протокол
+            // здесь не нужен и вреден (это были бы живые TLS к Telegram).
+            // Проверяется механика: фон наполняет очередь до размера, TryTake
+            // забирает готовое, а Dispose не виснет.
+            int created = 0;
+
+            using (AutoZapret.Proxy.WsPool live = new AutoZapret.Proxy.WsPool(
+                       delegate(int dc, bool media)
+                       {
+                           created++;
+
+                           return new AutoZapret.Proxy.WsPool.Entry
+                           {
+                               Ws = new AutoZapret.Proxy.WsClient(new MemoryStream()),
+                               CreatedUtc = DateTime.UtcNow,
+                               Dc = dc,
+                               IsMedia = media
+                           };
+                       }, 2))
+            {
+                live.Warmup(2, false);
+
+                bool filled = false;
+                DateTime until = DateTime.UtcNow.AddSeconds(3);
+
+                while (DateTime.UtcNow < until)
+                {
+                    if (live.Count >= 2) { filled = true; break; }
+                    Thread.Sleep(50);
+                }
+
+                Check("пул WS: фон наполняет пул", filled, "создано " + created);
+                Check("пул WS: фон не превышает размер", created <= 2,
+                    created.ToString(CultureInfo.InvariantCulture));
+
+                AutoZapret.Proxy.WsClient taken;
+                bool gotLive = live.TryTake(2, false, out taken);
+
+                Check("пул WS: готовое соединение отдаётся", gotLive && taken != null,
+                    gotLive ? "ok" : "null");
+            }
+
+            // ---- настройки
+            //
+            // Дефолт — ВКЛЮЧЁН: без пула каждое соединение платит два TLS, и
+            // это ровно то, ради чего пул сделан. Проверка фиксирует решение,
+            // чтобы дефолт не «поправили» случайно.
+            Settings fresh = new Settings();
+            Check("пул WS: включён по умолчанию", fresh.ProxyWarmPool, fresh.ProxyWarmPool.ToString());
+            Check("пул WS: размер по умолчанию 4", fresh.ProxyWarmPoolSize == 4,
+                fresh.ProxyWarmPoolSize.ToString(CultureInfo.InvariantCulture));
+
+            Settings zero = new Settings { ProxyWarmPoolSize = 0, ProxyWarmPool = false };
+            zero.Normalize();
+
+            Check("пул WS: размер нормализован снизу", zero.ProxyWarmPoolSize == 1,
+                zero.ProxyWarmPoolSize.ToString(CultureInfo.InvariantCulture));
+
+            // Грабля проекта: новое поле забыли в Normalize — и значение молча
+            // заменяется первым допустимым. Выключенный пул обязан остаться
+            // выключенным.
+            Check("пул WS: выключенный не включается сам", !zero.ProxyWarmPool, "false");
+
+            Settings big = new Settings { ProxyWarmPoolSize = 99 };
+            big.Normalize();
+
+            Check("пул WS: размер нормализован сверху", big.ProxyWarmPoolSize == 16,
+                big.ProxyWarmPoolSize.ToString(CultureInfo.InvariantCulture));
+
+            Check("пул WS: настройка попадает в файл",
+                big.ToJson().IndexOf("\"warmPool\"", StringComparison.Ordinal) >= 0, "warmPool");
+
+            // Чтение: без этой проверки поле легко «забыть» в Load, и тогда
+            // настройка сохраняется, но никогда не применяется — то есть флаг
+            // существует только в данных.
+            Settings original = Settings.Load();
+
+            try
+            {
+                AtomicFile.WriteAllText(Paths.SettingsFile,
+                    "{\"schema\":1,\"proxy\":{\"warmPool\":false,\"warmPoolSize\":9}}");
+
+                Settings read = Settings.Load();
+
+                Check("пул WS: настройка читается из файла",
+                    !read.ProxyWarmPool && read.ProxyWarmPoolSize == 9,
+                    read.ProxyWarmPool + "/" +
+                    read.ProxyWarmPoolSize.ToString(CultureInfo.InvariantCulture));
+            }
+            catch (Exception ex)
+            {
+                Check("пул WS: настройка читается из файла", false, ex.Message);
+            }
+            finally
+            {
+                // Файл настроек возвращаем как было: следующие проверки читают
+                // его после нас, и подменённый JSON выглядел бы как их поломка.
+                AtomicFile.WriteAllText(Paths.SettingsFile, original.ToJson());
+                Settings.SetCurrent(original);
+            }
+        }
+
+        /// <summary>
+        /// Сторож слушающего сокета: когда пересоздавать, а когда сдаваться.
+        ///
+        /// Проверяется без сокетов и без запуска прокси — правило чистое.
+        /// Ошибка здесь не косметическая: «пересоздавать всегда» крутит
+        /// бесконечный цикл на заблокированном порте, «не пересоздавать
+        /// никогда» возвращает тихую смерть, ради которой сторож и появился.
+        /// </summary>
+        private static void TestAcceptWatchdog()
+        {
+            Check("сторож: живой прокси пересоздаёт сокет",
+                AutoZapret.Proxy.TgProxyServer.ShouldRetry(true, 0), "retry");
+
+            Check("сторож: остановленный прокси не пересоздаёт",
+                !AutoZapret.Proxy.TgProxyServer.ShouldRetry(false, 0), "не retry");
+
+            Check("сторож: четвёртая неудача подряд ещё разрешает попытку",
+                AutoZapret.Proxy.TgProxyServer.ShouldRetry(true, 4), "retry");
+
+            Check("сторож: пятая неудача подряд — сдаёмся",
+                !AutoZapret.Proxy.TgProxyServer.ShouldRetry(true, 5), "не retry");
+
+            Check("сторож: остановка важнее остатка попыток",
+                !AutoZapret.Proxy.TgProxyServer.ShouldRetry(false, 4), "не retry");
+        }
+
         private static void TestDnsSafety()
         {
             // Резолвер не запущен — самопроверка обязана отказать.
@@ -8937,6 +9512,59 @@ namespace AutoZapret.App
             // ---- реальная проверка против ЛОКАЛЬНОГО сервера:
             //      он читает всё, поэтому обрыва быть не должно
             TestTcp16Local();
+
+            // ---- чистая функция Judge: вердикты проверяются без сети,
+            //      на подготовленных числах. «На моей машине обрыва нет»
+            //      ничего не доказывает: решение может не ловить обрыв нигде.
+
+            // 0 байт и упёрлись в таймаут — это «молчит», а не «обрезано»
+            Check("TCP16 judge: 0 Б + таймаут -> Timeout",
+                AutoZapret.Diag.Tcp16Test.Judge(0, 1500, 1500) == AutoZapret.Diag.Tcp16Verdict.Timeout,
+                AutoZapret.Diag.Tcp16Test.Judge(0, 1500, 1500).ToString());
+
+            // часть потока пришла и оборвалась — вот это обрезка
+            Check("TCP16 judge: 5000 Б -> Detected",
+                AutoZapret.Diag.Tcp16Test.Judge(5000, 1500, 800) == AutoZapret.Diag.Tcp16Verdict.Detected,
+                AutoZapret.Diag.Tcp16Test.Judge(5000, 1500, 800).ToString());
+
+            Check("TCP16 judge: 20000 Б -> Ok",
+                AutoZapret.Diag.Tcp16Test.Judge(20000, 1500, 800) == AutoZapret.Diag.Tcp16Verdict.Ok,
+                AutoZapret.Diag.Tcp16Test.Judge(20000, 1500, 800).ToString());
+
+            // Ровно порог — уже прошло; на байт меньше — ещё нет.
+            // Порог считается в килобайтах по 1024: 12 * 1024 = 12288,
+            // поэтому 12000 Б — это НИЖЕ порога, а не «ровно».
+            Check("TCP16 judge: 12288 Б (ровно порог) -> Ok",
+                AutoZapret.Diag.Tcp16Test.Judge(12288, 1500, 800) == AutoZapret.Diag.Tcp16Verdict.Ok,
+                AutoZapret.Diag.Tcp16Test.Judge(12288, 1500, 800).ToString());
+
+            Check("TCP16 judge: 12287 Б (на байт меньше порога) -> Detected",
+                AutoZapret.Diag.Tcp16Test.Judge(12287, 1500, 800) == AutoZapret.Diag.Tcp16Verdict.Detected,
+                AutoZapret.Diag.Tcp16Test.Judge(12287, 1500, 800).ToString());
+
+            // ---- динамический таймаут: max(rtt * 3, 1.5 с) с потолком
+            Check("TCP16: таймаут при RTT 50 мс -> 1500 (нижняя граница)",
+                AutoZapret.Diag.Tcp16Test.TimeoutForRtt(50) == 1500,
+                AutoZapret.Diag.Tcp16Test.TimeoutForRtt(50) + " мс");
+
+            Check("TCP16: таймаут при RTT 1000 мс -> 3000 (три RTT)",
+                AutoZapret.Diag.Tcp16Test.TimeoutForRtt(1000) == 3000,
+                AutoZapret.Diag.Tcp16Test.TimeoutForRtt(1000) + " мс");
+
+            Check("TCP16: таймаут не растёт бесконечно",
+                AutoZapret.Diag.Tcp16Test.TimeoutForRtt(600000) == AutoZapret.Diag.Tcp16Test.MaxTimeoutMs,
+                AutoZapret.Diag.Tcp16Test.TimeoutForRtt(600000) + " мс");
+
+            // ---- список целей остаётся рабочим при новом расчёте таймаута:
+            //      полю RTT/TimeoutMs в результате не нужен ни один файл,
+            //      поэтому проверяем, что все цели из tcp16.json по-прежнему
+            //      разбираются и годятся для подключения
+            if (System.IO.File.Exists(path))
+            {
+                Check("tcp16.json: у всех целей валидный порт",
+                    targets.TrueForAll(t => t.Port > 0 && t.Port < 65536),
+                    targets.Count + " целей");
+            }
         }
 
         /// <summary>
