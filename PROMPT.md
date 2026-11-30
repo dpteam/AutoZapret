@@ -42,13 +42,22 @@ GUI «всё-в-одном» для обхода DPI на Windows:
 
 ### Конфиги и стратегии
 
-- https://github.com/Flowseal/zapret-discord-youtube — 22 стратегии v1 (база по умолчанию)
-- https://github.com/SnAnVl/zapret-discord-youtube/tree/zapret2 — те же на zapret2
+- https://github.com/Flowseal/zapret-discord-youtube — **оба каталога**: 22 стратегии v1
+  (ветка до тега `1.10.4`) и **26 стратегий v2** на `winws2` (ветка `main`, с 2.0.0-rc2)
+- https://github.com/SnAnVl/zapret-discord-youtube/tree/zapret2 — старый форк zapret2;
+  источником v2 больше не является (отстал от Flowseal и не знает блобов `quic_google2/3`)
 - https://github.com/StressOzz/Zapret-Manager — каталог v1-v10, Yv01-Yv33, Dv1-Dv17, Gv1-Gv4 + автоподбор
 
 ### Бинарники
 
-- https://github.com/bol-van/zapret-win-bundle — `winws.exe`, `winws2.exe`, `WinDivert.dll/.sys`, `lua/`
+- https://github.com/bol-van/zapret-win-bundle — `zapret-winws\winws.exe` (движок v1),
+  `elevator.exe`, `killall.exe`, `windivert.filter\`
+- https://github.com/Flowseal/zapret-discord-youtube — `bin\winws2.exe`, `lua\`,
+  `cygwin1.dll`, `WinDivert.dll/.sys`, фейки `.bin`, `lists\`
+
+Flowseal 26.11.2026 перешёл на zapret2 и удалил `winws.exe`, поэтому движок v1
+берётся из бандла bol-van. `winws2.exe` и `lua\` обязаны быть из ОДНОГО архива:
+`NFQWS2_COMPAT_VER` связывает exe и скрипты жёстко.
 
 ### Прокси
 
@@ -90,7 +99,7 @@ GUI «всё-в-одном» для обхода DPI на Windows:
 - [x] **P4 — диагностика** (probe / deep / перебор / 12 проверок / TCP16-20 / ZIP / счёт / пресеты)
 - [x] **P5 — обновления** (движок + приложение + CI + SHA-256 + каналы + автопроверка)
 - [~] **P6 — Telegram-прокси** (крипто + сервер + экран; в этой сети TCP до Telegram заблокирован)
-- [x] **P7 — zapret2** (44 стратегии: 22 v1 + 22 v2, переключатель движка, проверено вживую)
+- [x] **P7 — zapret2** (48 стратегий: 22 v1 + 26 v2 от Flowseal 2.0.0, переключатель движка, проверено вживую)
 - [~] **P9 — полировка** (hosts-менеджер с умным дедупом и проверкой IP готов)
 - [x] **P8 — оркестратор** (Thompson Sampling + Wilson, автопилот, статистика по сетям)
 - [ ] P10 ⭐ — свой движок

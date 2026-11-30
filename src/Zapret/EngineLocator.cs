@@ -9,8 +9,8 @@ namespace AutoZapret.Zapret
     /// <summary>Какой движок используем.</summary>
     public enum EngineKind
     {
-        V1,   // winws.exe  — zapret 1 (Flowseal)
-        V2,   // winws2.exe — zapret 2 (snanvl), требует lua/
+        V1,   // winws.exe  — zapret 1 (движок v1: bol-van zapret-win-bundle)
+        V2,   // winws2.exe — zapret 2 (Flowseal с 2.0.0), требует lua/
 
         /// <summary>
         /// Наш собственный движок: свой перехват и свои техники.

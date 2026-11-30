@@ -887,9 +887,30 @@ namespace AutoZapret.App
             // ---- v2: другой синтаксис, свои глобальные флаги
             if (engine.HasV2)
             {
-                string v2Dir = System.IO.Path.Combine(Paths.BaseDir, "..", "refs", "snanvl-zapret2");
-                if (!System.IO.Directory.Exists(v2Dir))
-                    v2Dir = System.IO.Path.Combine(Paths.BaseDir, "..", "..", "refs", "snanvl-zapret2");
+                // v2-набор ищем так же, как приложение (ZapretService.FindBatDirectory):
+                // сначала Flowseal — с 2.0.0 он сам поставляет zapret2; форк snanvl
+                // оставлен запасным. Каталог принимается только если его .bat
+                // действительно v2-стиля (winws2.exe), иначе локальный клон
+                // Flowseal на теге 1.10.4 дал бы сюда v1-набор.
+                string[] v2Candidates =
+                {
+                    System.IO.Path.Combine(Paths.BaseDir, "..", "refs", "zapret-discord-youtube"),
+                    System.IO.Path.Combine(Paths.BaseDir, "..", "..", "refs", "zapret-discord-youtube"),
+                    System.IO.Path.Combine(Paths.BaseDir, "..", "refs", "snanvl-zapret2"),
+                    System.IO.Path.Combine(Paths.BaseDir, "..", "..", "refs", "snanvl-zapret2")
+                };
+
+                string v2Dir = null;
+                foreach (string candidate in v2Candidates)
+                {
+                    if (System.IO.Directory.Exists(candidate) &&
+                        AutoZapret.Zapret.ZapretService.DirMatchesEngine(
+                            candidate, AutoZapret.Zapret.EngineKind.V2))
+                    {
+                        v2Dir = candidate;
+                        break;
+                    }
+                }
 
                 if (System.IO.Directory.Exists(v2Dir))
                 {
@@ -909,6 +930,20 @@ namespace AutoZapret.App
                             string.Join(" ", v2.GlobalArgs.ToArray()));
                         Check("v2: --wf-tcp-out (а не --wf-tcp)",
                             v2.GlobalArgs.Exists(a => a.StartsWith("--wf-tcp-out=", StringComparison.OrdinalIgnoreCase)), "ok");
+
+                        // --ipcache-hostname= и --ipcache-lifetime= — флаги
+                        // ПРОЦЕССА, а не профиля. Пока их не было в
+                        // IsGlobalArg, они уезжали в args первого профиля
+                        // (шаблона `--template=i`), и winws2 получал флаг
+                        // там, где его не ждёт. Проверяем на живом каталоге:
+                        // в Flowseal 2.0.0 эти флаги стоят в общем блоке.
+                        if (v2.GlobalArgs.Exists(a => a.StartsWith("--ipcache-hostname=", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            Check("v2: --ipcache-hostname в глобальных, а не в профиле",
+                                !v2.Profiles.Exists(p => p.Args.Exists(a =>
+                                    a.StartsWith("--ipcache-hostname=", StringComparison.OrdinalIgnoreCase))),
+                                "ok");
+                        }
 
                         // имена профилей берутся из --name
                         Check("v2: имя профиля из --name",
@@ -930,6 +965,43 @@ namespace AutoZapret.App
                 else
                 {
                     Skip("v2: каталог стратегий", v2Dir);
+                }
+
+                // ---- классификация флагов процесса в v2
+                //
+                // Проверяем на СИНТЕТИЧЕСКОМ тексте, а не на каталоге: каталог
+                // обновляется из чужого репозитория, и если автор переставит
+                // флаги, тест начнёт падать «не по делу». А правило одно:
+                // --ipcache-hostname= и --ipcache-lifetime= относятся ко ВСЕМУ
+                // процессу, а не к профилю. Пока их не было в IsGlobalArg, они
+                // уезжали в args первого профиля (шаблона) — winws2 получал
+                // флаг не там, где ждёт.
+                {
+                    string sample =
+                        "@echo off\r\n" +
+                        "set \"BIN=%~dp0bin\\\"\r\n" +
+                        "start \"zapret\" /min \"%BIN%winws2.exe\" --wf-tcp-out=443 " +
+                        "--ipcache-hostname=1 --ipcache-lifetime=86400 " +
+                        "--lua-init=@x.lua --new --filter-tcp=443 --lua-desync=fake\r\n";
+
+                    AutoZapret.Zapret.Strategy ipcache =
+                        AutoZapret.Zapret.StrategyParser.ParseBatText(
+                            sample, "t.bat", null, engine.BinDir, engine.ListsDir, null, "custom.");
+
+                    Check("v2: --ipcache-hostname отнесён к глобальным",
+                        ipcache != null && ipcache.GlobalArgs.Exists(a =>
+                            a.StartsWith("--ipcache-hostname=", StringComparison.OrdinalIgnoreCase)),
+                        ipcache == null ? "null" : string.Join(" ", ipcache.GlobalArgs.ToArray()));
+
+                    Check("v2: --ipcache-lifetime отнесён к глобальным",
+                        ipcache != null && ipcache.GlobalArgs.Exists(a =>
+                            a.StartsWith("--ipcache-lifetime=", StringComparison.OrdinalIgnoreCase)),
+                        "ok");
+
+                    Check("v2: --ipcache не попал в профиль",
+                        ipcache != null && !ipcache.Profiles.Exists(p => p.Args.Exists(a =>
+                            a.StartsWith("--ipcache-", StringComparison.OrdinalIgnoreCase))),
+                        "ok");
                 }
             }
             else
@@ -3404,9 +3476,17 @@ namespace AutoZapret.App
             Check("стратегии: названия совпадают (нужен фильтр по движку)",
                 sameNames > 0, sameNames + " совпадающих названий");
 
-            // v2 требует lua: это и есть причина «не находит blobs.lua»
-            bool v2HasLua = v2.Exists(s => s.Profiles.Count > 0 &&
-                                           s.Profiles[0].Args.Exists(a => a.IndexOf("lua", StringComparison.OrdinalIgnoreCase) >= 0));
+            // v2 требует lua: это и есть причина «не находит blobs.lua».
+            //
+            // Смотреть надо И в globalArgs, И в профилях. `--lua-init=@...lua`
+            // — флаг ПРОЦЕССА (он стоит до первого профиля), и в новом каталоге
+            // он живёт именно в globalArgs. Проверка только по Profiles[0].Args
+            // объявляла «lua нет» на правильном наборе — то есть краснела
+            // на верном каталоге и ничего не доказывала.
+            bool v2HasLua = v2.Exists(s =>
+                (s.GlobalArgs != null && s.GlobalArgs.Exists(a => a.IndexOf("lua", StringComparison.OrdinalIgnoreCase) >= 0)) ||
+                (s.Profiles.Count > 0 &&
+                 s.Profiles[0].Args.Exists(a => a.IndexOf("lua", StringComparison.OrdinalIgnoreCase) >= 0)));
 
             Check("стратегии: v2 использует lua", v2HasLua, v2HasLua ? "ok" : "не найдено ни одной");
 
@@ -3992,6 +4072,22 @@ namespace AutoZapret.App
             Check("архив: пустая строка",
                 AutoZapret.Zapret.EngineInstaller.StripArchiveRoot("") == "", "ok");
 
+            // ---- что берём из бандла bol-van
+            // winws.exe там — единственный источник движка v1 (у Flowseal его нет
+            // с 26.11.2026), а winws2.exe брать нельзя: lua и exe обязаны быть
+            // из одного архива, иначе NFQWS2_COMPAT_VER не сойдётся.
+            Check("бандл: winws.exe берём",
+                AutoZapret.Zapret.EngineInstaller.IsBundleEntry("zapret-winws/winws.exe"), "ok");
+
+            Check("бандл: winws2.exe НЕ берём",
+                !AutoZapret.Zapret.EngineInstaller.IsBundleEntry("zapret-winws/winws2.exe"), "ok");
+
+            Check("бандл: чужая папка отброшена",
+                !AutoZapret.Zapret.EngineInstaller.IsBundleEntry("zapret-winws/files/list-youtube.txt"), "ok");
+
+            Check("бандл: путь без папки отброшен",
+                !AutoZapret.Zapret.EngineInstaller.IsBundleEntry("winws.exe"), "ok");
+
             // ---- zip-slip: запись обязана остаться внутри каталога
             string root = Path.Combine(Paths.DataDir, "selftest-engine");
 
@@ -4041,6 +4137,18 @@ namespace AutoZapret.App
 
                 Check("zip: настоящий архив распознан",
                     AutoZapret.Zapret.EngineInstaller.LooksLikeZip(zipPath), "ok");
+
+                // Архив приходит в память (на диск его не кладём: Defender забирает
+                // файл с WinDivert64.sys внутри). Проверяем сигнатуру и в буфере.
+                Check("zip: сигнатура в буфере",
+                    AutoZapret.Zapret.EngineInstaller.IsZipHeader(new byte[] { 0x50, 0x4B, 0x03, 0x04 }), "ok");
+
+                Check("zip: HTML в буфере не архив",
+                    !AutoZapret.Zapret.EngineInstaller.IsZipHeader(
+                        System.Text.Encoding.ASCII.GetBytes("<html>")), "ok");
+
+                Check("zip: пустой буфер не архив",
+                    !AutoZapret.Zapret.EngineInstaller.IsZipHeader(new byte[0]), "ok");
 
                 // HTML вместо архива — типичный ответ при ошибке или редиректе
                 string htmlPath = Path.Combine(dir, "error.html");

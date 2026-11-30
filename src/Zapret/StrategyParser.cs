@@ -306,6 +306,14 @@ namespace AutoZapret.Zapret
                 if (arg.StartsWith("--blob=", StringComparison.OrdinalIgnoreCase)) return true;
                 if (arg.StartsWith("--lua-gc=", StringComparison.OrdinalIgnoreCase)) return true;
                 if (arg.StartsWith("--intercept=", StringComparison.OrdinalIgnoreCase)) return true;
+
+                // Кэш DNS-имён появился в 2.0.0-rc2 и действует на процесс целиком:
+                // без этих строк `--ipcache-hostname=1` уезжал в args первого профиля
+                // (шаблона), и профиль, который настраивает ipset-exclude, начинался
+                // с чужого флага. Проверяются оба имени, потому что rc2 использует
+                // и `--ipcache-hostname=`, и `--ipcache-lifetime=`.
+                if (arg.StartsWith("--ipcache-hostname=", StringComparison.OrdinalIgnoreCase)) return true;
+                if (arg.StartsWith("--ipcache-lifetime=", StringComparison.OrdinalIgnoreCase)) return true;
             }
 
             return false;
@@ -447,7 +455,7 @@ namespace AutoZapret.Zapret
         /// КЛЮЧЕВОЕ РЕШЕНИЕ: %BIN%, %LISTS%, %LUA% заменяются сразу на плейсхолдеры
         /// (${BIN}/, ${LISTS}/, ${LUA}/), а не на реальные пути. Причина: эти
         /// переменные указывают на подкаталоги того каталога, где лежит .bat
-        /// (например refs\snanvl-zapret2\lists\), а движок живёт совсем в другом
+        /// (например refs\zapret-discord-youtube\lists\), а движок живёт совсем в другом
         /// месте (bin\engine\lists). Если подставлять реальные пути, потом
         /// приходится угадывать их обратной заменой — и жадный regex съедает
         /// имя опции вместе с путём: "--hostlist=C:\...\lists\x.txt" превращается

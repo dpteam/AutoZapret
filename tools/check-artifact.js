@@ -174,7 +174,59 @@ for (const key of Object.keys(counts)) {
   }
 }
 
-// ---- 5. Мусор
+// ---- 5. Каждый фейк, на который ссылается стратегия, лежит в пакете
+//
+// Зачем отдельная проверка. Стратегии ссылаются на фейки как `${BIN}/x.bin`,
+// а `${BIN}` — это `engine/bin`. В пакете `assets/fakes/` и `engine/bin/`
+// лежат РАЗДЕЛЬНО, и до 30.11.2026 пять фейков жили только в `assets/fakes`:
+// на машине разработчика они были скопированы в `engine/bin` руками, поэтому
+// всё работало, а на чистой установке winws не находил файл и стратегия
+// молча не срабатывала. Проверка «папка не пуста» такое не ловит.
+{
+  const binFiles = new Set(
+    names.filter((n) => n.startsWith("engine/bin/")).map((n) => n.replace("engine/bin/", ""))
+  );
+
+  const refs = new Set();
+
+  const collect = function (value) {
+    if (typeof value === "string") {
+      const found = value.match(/[A-Za-z0-9_.\-]+\.bin/g);
+      if (found) found.forEach((f) => refs.add(f));
+    } else if (Array.isArray(value)) {
+      value.forEach(collect);
+    } else if (value && typeof value === "object") {
+      Object.keys(value).forEach((k) => collect(value[k]));
+    }
+  };
+
+  for (const name of ["strategies.v1.json", "strategies.v2.json"]) {
+    // Читаем из РЕПОЗИТОРИЯ, а не из zip: скрипт умеет разбирать только
+    // имена записей архива, а не их содержимое. Наличие самих JSON в пакете
+    // проверяет список `required` выше, так что источник здесь — репозиторий.
+    const local = path.join(__dirname, "..", "assets", "strategies", name);
+
+    try {
+      const json = JSON.parse(fs.readFileSync(local, "utf8"));
+      collect(Array.isArray(json) ? json : (json.strategies || []));
+    } catch (e) {
+      console.log("[FAIL] " + name + ": не разобран (" + e.message + ")");
+      problems++;
+    }
+  }
+
+  const absent = Array.from(refs).filter((f) => !binFiles.has(f)).sort();
+
+  if (absent.length === 0) {
+    console.log("[ok]   фейки стратегий в engine/bin: " + refs.size + " из " + refs.size);
+  } else {
+    console.log("[FAIL] фейков нет в engine/bin: " + absent.length + " из " + refs.size);
+    absent.slice(0, 8).forEach((f) => console.log("       " + f));
+    problems++;
+  }
+}
+
+// ---- 6. Мусор
 const junk = names.filter((n) => /\.(bak|backup|upd)$/i.test(n));
 console.log((junk.length === 0 ? "[ok]   " : "[FAIL] ") + "мусорных файлов: " + junk.length);
 if (junk.length > 0) {

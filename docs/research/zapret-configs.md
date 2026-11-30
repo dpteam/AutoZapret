@@ -1,4 +1,13 @@
-# Конфиги zapret: разбор `zapret-discord-youtube` (v1) и `snanvl-zapret2` (zapret2)
+# Конфиги zapret: разбор `zapret-discord-youtube` (v1) и zapret2
+
+> **Источники (актуально с 30.11.2026).** v1-движок (`winws.exe`) поставляется
+> бандлом `bol-van/zapret-win-bundle` (`zapret-winws\winws.exe`, 223 232 Б):
+> Flowseal 26.11.2026 удалил его, перейдя на zapret2. Каталог v2 разбирался по
+> форку `snanvl-zapret2`, но источником больше не является — с Flowseal 2.0.0
+> `winws2.exe`, `lua\` и новые фейки (`quic_initial_www_google_com_2/3.bin`,
+> `tls_clienthello_www_google_com_2/3.bin`) приходят из `Flowseal/zapret-discord-youtube`
+> (`main`). Разборы ниже описывают синтаксис и остаются верными; размеры файлов
+> и структура `bin\` относятся к тем сборкам, что изучались.
 
 Источники: `README.md`, `general*.bat` (22 файла в каждом репо), `service.bat` (v1 — 1311 строк, v2 — 1266),
 `lists/`, `utils/`, `.service/`, `bin/`, `lua/`. Версия обеих сборок: `LOCAL_VERSION=1.10.4` (`service.bat:2`),
@@ -771,7 +780,7 @@ v2 дополнительно убивает **оба** процесса: `taskk
 
 ### 5.1 Бинарники и структура
 
-| | v1 `zapret-discord-youtube` | zapret2 `snanvl-zapret2` |
+| | v1 `zapret-discord-youtube` | zapret2 `snanvl-zapret2` (изучался; сейчас источник — Flowseal `main`) |
 |---|---|---|
 | exe | `bin\winws.exe` (203 776 Б) | `bin\winws2.exe` (656 384 Б) |
 | Lua | нет | `lua\blobs.lua` (3 226 Б), `lua\zapret-lib.lua` (96 453 Б), `lua\zapret-antidpi.lua` (53 116 Б) |

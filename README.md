@@ -106,13 +106,18 @@ certutil -hashfile AutoZapret-0.3.0-setup.exe SHA256
 
 | Набор | Движок | Сколько | Что это |
 |---|---|---|---|
-| **Flowseal** | zapret 1 (`winws.exe`) | 22 | `ALT1`…`ALT12`, `general`, `discord` — самый обкатанный набор |
+| **Flowseal 1.10.4** | zapret 1 (`winws.exe`) | 22 | `ALT1`…`ALT12`, `general`, `discord` — самый обкатанный набор |
 | **StressOzz** | zapret 1 (`winws.exe`) | 71 | `Yv01`–`Yv35`, `v1`–`v10`, `Dv1`–`Dv17`, `gVideo1`–`gVideo11` |
 | **Zapret-Mods** | zapret 1 (`winws.exe`) | 26 | игровые моды: Dota 2, Minecraft, EA, Fortnite, Shizapret |
 | **DNS GANWO** | zapret 1 (`winws.exe`) | 22 | `ALT14`/`ALT15`, профили под Steam, DOUBLE FAKE, HOSTFAKESPLIT |
-| **SnAnVl** | zapret 2 (`winws2.exe`) | 22 | те же имена, что у Flowseal, но с Lua-скриптами и `--lua-desync` |
+| **Flowseal 2.0.0** | zapret 2 (`winws2.exe`) | 26 | те же имена, что у Flowseal, но на `winws2`: Lua-скрипты, `--lua-desync`, `--template`/`--import` |
 
-Итого **141 стратегия для zapret 1 и 22 для zapret 2**.
+Итого **141 стратегия для zapret 1 и 26 для zapret 2**.
+
+Каталог zapret 2 берётся из того же репозитория, что и zapret 1 (Flowseal): с версии
+2.0.0 он поставляет `winws2.exe` и Lua-скрипты сам. Старый форк SnAnVl источником
+больше не является — он отстал и не знает блобов `quic_google2/3` и `tls_google2/3`,
+без которых `blobs.lua` не грузится и не стартует ни одна v2-стратегия.
 
 Стратегии StressOzz изначально написаны для Linux (`/opt/zapret/...`, запуск через
 `iptables`). В каталог они попадают через `tools/import-stressozz.js`, который
@@ -580,6 +585,21 @@ AutoZapret.exe --selftest              :: пишет selftest.txt, код воз
 powershell -File tools\ci-local.ps1    :: полный локальный CI (+артефакт)
 ```
 
+### Откуда берётся движок
+
+`engine\` собирается из двух репозиториев, и это не взаимозаменяемо:
+
+| Что | Откуда | Почему именно оттуда |
+|---|---|---|
+| `bin\winws.exe` (движок v1) | [bol-van/zapret-win-bundle](https://github.com/bol-van/zapret-win-bundle), `zapret-winws\winws.exe` | Flowseal 26.11.2026 перешёл на zapret2 и **удалил** `winws.exe`. Бандл ведёт автор zapret, и все имена опций наших v1-стратегий в нём есть |
+| `bin\winws2.exe`, `lua\` (движок v2) | [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube), `main` | С 2.0.0 Flowseal сам поставляет zapret2: `winws2.exe`, полный `lua\` и новые фейки. `NFQWS2_COMPAT_VER` связывает exe и скрипты жёстко, поэтому оба берутся из ОДНОГО архива |
+| `bin\cygwin1.dll`, `WinDivert.dll/.sys`, фейки `.bin`, `lists\` | тот же Flowseal | Он шипит проверенный комплект под свои же стратегии |
+| `bin\elevator.exe`, `killall.exe`, `windivert.filter\` | бандл bol-van | Этого у Flowseal нет |
+
+То же самое делают `tools\fetch-engine.ps1` (через `git clone`) и кнопка
+**Скачать движок** в приложении (через HTTPS-архив): приложение не требует
+ни git, ни PowerShell.
+
 Установщик требует [Inno Setup 6](https://jrsoftware.org/isdl.php)
 (`choco install innosetup -y`) и собирается из того же `publish\`, что и архив —
 две разные сборки одного продукта неизбежно разъезжаются.
@@ -701,7 +721,6 @@ AutoZapret распространяется под лицензией **MIT**.
 | [zapret](https://github.com/bol-van/zapret) | MIT | bol-van |
 | [zapret-win-bundle](https://github.com/bol-van/zapret-win-bundle) | MIT | bol-van |
 | [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) | MIT | Flowseal |
-| [SnAnVl/zapret-discord-youtube](https://github.com/SnAnVl/zapret-discord-youtube) | MIT | SnAnVl |
 | [StressOzz/Zapret-Manager](https://github.com/StressOzz/Zapret-Manager) | MIT | StressOzz |
 | [byedpi](https://github.com/hufrea/byedpi) | MIT | hufrea |
 | [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) | MIT | heiher |
@@ -709,6 +728,11 @@ AutoZapret распространяется под лицензией **MIT**.
 
 WinDivert распространяется **отдельными файлами** (`WinDivert.dll`,
 `WinDivert64.sys`) и не встраивается в exe — так требует LGPL.
+
+Форк `SnAnVl/zapret-discord-youtube` раньше был источником zapret2 и остался в
+истории каталога v2. С Flowseal 2.0.0 он не используется: отстал и не знает блобов
+`quic_google2/3` и `tls_google2/3`, без которых `blobs.lua` не грузится. Его код
+(MIT, форк Flowseal) в поставку больше не входит.
 
 Код FluxRoute (GPL-3.0) не копировался: взяты только идеи и переосмысленная
 реализация.

@@ -105,7 +105,7 @@ if not exist "%OUT%\assets\strategies\strategies.v1.json" (
     echo       strategies: v1 present
   ) else (
     echo [WARN] could not create the strategy cache.
-    echo        Needs the source .bat files in refs\zapret-discord-youtube and refs\snanvl-zapret2
+    echo        Needs the source .bat files in refs\zapret-discord-youtube - v1 from tag 1.10.4, v2 from main
     echo        and an installed engine\ from tools\fetch-engine.ps1.
     echo        Without the cache the app on a user machine will have no strategies.
   )

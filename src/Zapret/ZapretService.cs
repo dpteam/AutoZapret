@@ -155,9 +155,11 @@ namespace AutoZapret.Zapret
         /// </summary>
         private static string FindBatDirectory(EngineKind kind)
         {
-            // v2 живёт в отдельном репозитории (ветка zapret2)
+            // v2 и v1 живут в одном репозитории: с 2.0.0 Flowseal поставляет
+            // zapret2 (winws2.exe + lua + .bat нового стиля) прямо в main.
+            // Форк snanvl оставлен запасным: он отстал и новых стратегий там нет.
             string[] names = kind == EngineKind.V2
-                ? new[] { "snanvl-zapret2", "zapret2" }
+                ? new[] { "zapret-discord-youtube", "snanvl-zapret2", "zapret2" }
                 : new[] { "zapret-discord-youtube" };
 
             string[] roots =
@@ -176,7 +178,8 @@ namespace AutoZapret.Zapret
                     try
                     {
                         string candidate = Path.Combine(root, name);
-                        if (Directory.Exists(candidate) && Directory.GetFiles(candidate, "general*.bat").Length > 0)
+                        if (Directory.Exists(candidate) && Directory.GetFiles(candidate, "general*.bat").Length > 0 &&
+                            DirMatchesEngine(candidate, kind))
                             return Path.GetFullPath(candidate);
                     }
                     catch { }
@@ -184,6 +187,36 @@ namespace AutoZapret.Zapret
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Тот ли это набор .bat: v1 зовёт winws.exe, v2 — winws2.exe.
+        ///
+        /// Проверять обязательно, а не по имени каталога. Один и тот же
+        /// репозиторий Flowseal бывает обоих стилей: тег 1.10.4 — v1, main
+        /// с 2.0.0 — v2. Если импортировать «не тот» набор, движок в стратегиях
+        /// окажется чужим, и ImportFromDirectory заменит стратегии ДРУГОГО
+        /// движка (он группирует по полю Engine) — то есть молча пропадёт
+        /// рабочий каталог.
+        /// </summary>
+        public static bool DirMatchesEngine(string dir, EngineKind kind)
+        {
+            try
+            {
+                string[] files = Directory.GetFiles(dir, "general*.bat");
+                if (files.Length == 0) return false;
+
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+
+                string text = File.ReadAllText(files[0]);
+                bool v2 = text.IndexOf("winws2.exe", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                return kind == EngineKind.V2 ? v2 : !v2;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // ------------------------------------------------------------- control

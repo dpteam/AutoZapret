@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
@@ -32,29 +31,76 @@ namespace AutoZapret.Zapret
     ///
     /// Почему zip, хотя в AGENTS.md написано «качать только git clone»: там речь
     /// про скачивание В БРАУЗЕРЕ — антивирус рвёт архив целиком из-за
-    /// WinDivert64.sys. Приложение качает HTTPS-потоком и сразу распаковывает
-    /// в память/файл, без сохранения архива на видном месте, поэтому проверка
-    /// архива как «скачанного файла» не срабатывает. Если антивирус всё же
-    /// вмешается — мы это увидим по размеру/сигнатуре и скажем честно.
+    /// WinDivert64.sys. Приложение качает HTTPS-потоком и держит архив В ПАМЯТИ,
+    /// распаковывая прямо из буфера: на диск попадают только нужные файлы, и
+    /// антивирусу нечего удалять (проверено: пока архив писался в %TEMP%,
+    /// Defender забирал `bundle.zip` и установка падала с «это не ZIP»).
+    /// Если антивирус вмешается и здесь — мы это увидим по размеру/сигнатуре
+    /// и скажем честно, что делать.
     ///
     /// Что берём и откуда (те же источники, что у fetch-engine.ps1):
-    ///   v1: Flowseal/zapret-discord-youtube, ветка main → bin\* и lists\*
-    ///   v2: SnAnVl/zapret-discord-youtube, ветка zapret2 → только winws2.exe и lua\
+    ///   Flowseal/zapret-discord-youtube, ветка main → bin\* (фейки, dll, sys),
+    ///       lists\*, а также bin\winws2.exe и lua\ (это и есть v2)
+    ///   bol-van/zapret-win-bundle, ветка master → zapret-winws\winws.exe (это v1)
     ///
-    /// ВАЖНО: из v2 берём ТОЛЬКО winws2.exe и lua. Смешивать bin-наборы двух
-    /// репозиториев нельзя — получится комбинация, которую никто не проверял
-    /// (см. AGENTS.md: winws.exe у Flowseal 203 776 байт, у бандла 223 232).
+    /// Почему v1-движок больше не из Flowseal: 26.11.2026 Flowseal перешёл на
+    /// zapret2 и УБРАЛ bin\winws.exe из репозитория. Пока источником v1 был он,
+    /// кнопка «обновить движок» падала на проверке «нет bin\winws.exe» у всех
+    /// и всегда. Теперь v1 берётся из официального бандла bol-van (он же автор
+    /// zapret): zapret-winws\winws.exe, 223 232 байта.
+    ///
+    /// Почему v2 больше не из форка SnAnVl: в 2.0.0 Flowseal сам поставляет
+    /// zapret2 — winws2.exe, полный lua\ (blobs.lua, zapret-lib.lua,
+    /// zapret-antidpi.lua, wssize-compensate.lua, quic-upgrade.lua) и новые
+    /// фейки quic_initial_www_google_com_2/3.bin, tls_clienthello_www_google_com_2/3.bin.
+    /// SnAnVl с тех пор не двигался, а blobs.lua без этих фейков падает с
+    /// `error("N of M blobs failed")` — то есть не стартует НИ ОДНА v2-стратегия.
+    ///
+    /// ВАЖНО: exe и lua для v2 берутся из ОДНОГО архива. NFQWS2_COMPAT_VER
+    /// жёстко связывает winws2.exe и скрипты: смешав lua из бандла с exe из
+    /// Flowseal, получим отказ запуска, который снаружи выглядит как «стратегия
+    /// не помогает». bin\ бандла (кроме winws.exe) не берём вовсе.
     /// </summary>
     public sealed class EngineInstaller
     {
-        private const string FlowsealRepo = "Flowseal/zapret-discord-youtube";
-        private const string Zapret2Repo = "SnAnVl/zapret-discord-youtube";
+        private static readonly string FlowsealRepo = "Flowseal/zapret-discord-youtube";
+        private static readonly string BundleRepo = "bol-van/zapret-win-bundle";
+
+        /// <summary>
+        /// Источник v2. Сейчас это тот же репозиторий, что и v1, и это НЕ ошибка:
+        /// с 2.0.0 Flowseal поставляет оба движка сразу. Поле оставлено отдельным,
+        /// чтобы источник можно было сменить в одном месте, а совпадение
+        /// с Flowseal проверяется в Install() — тогда архив не качается дважды.
+        /// </summary>
+        private static readonly string Zapret2Repo = "Flowseal/zapret-discord-youtube";
 
         private const long MinZipBytes = 100 * 1024;
         private const long MinWinwsBytes = 100 * 1024;
 
+        /// <summary>Потолок на архив: движок весит ~20 МБ, больше — это не он.</summary>
+        private const long MaxArchiveBytes = 250L * 1024 * 1024;
+
+        /// <summary>Папка внутри бандла bol-van, где лежит движок v1.</summary>
+        private const string BundleWinwsDir = "zapret-winws";
+
+        /// <summary>
+        /// Что берём из бандла: сам движок v1 и служебные мелочи рядом с ним.
+        /// winws2.exe бандла НЕ берём — он должен приехать из того же архива,
+        /// что и lua.
+        /// </summary>
+        private static readonly string[] BundleExtras =
+        {
+            "winws.exe",
+            "elevator.exe",
+            "killall.exe",
+            "windivert_delete.cmd",
+            "enable_timestamps.cmd",
+            "_CMD_ADMIN.cmd"
+        };
+
         public string FlowsealRef = "main";
-        public string Zapret2Ref = "zapret2";
+        public string Zapret2Ref = "main";
+        public string BundleRef = "master";
 
         /// <summary>Прогресс для UI: одна строка без переносов.</summary>
         public event Action<string> Progress;
@@ -91,16 +137,18 @@ namespace AutoZapret.Zapret
                 Directory.CreateDirectory(binDir);
                 Directory.CreateDirectory(listsDir);
 
-                // ---- v1: основной комплект
-                Report("скачиваю zapret 1 (Flowseal)…");
-                string v1Zip = Path.Combine(temp, "v1.zip");
-                string error = Download(FlowsealRepo, FlowsealRef, v1Zip, token);
-                if (error != null) { result.Error = "не удалось скачать движок: " + error; return result; }
+                // ---- Flowseal: bin\ (фейки, dll, sys), lists\ и заодно v2
+                Report("скачиваю комплект Flowseal…");
+                string error;
+                byte[] v1Zip = Download(FlowsealRepo, FlowsealRef, token, out error);
+                if (v1Zip == null) { result.Error = "не удалось скачать движок: " + error; return result; }
 
-                Report("распаковываю zapret 1…");
+                Report("распаковываю bin\\ и lists\\…");
                 int v1Files = ExtractRepo(v1Zip, temp, "v1", dir =>
                 {
-                    // bin\ и lists\ целиком
+                    // bin\ и lists\ целиком: в bin лежат dll, sys и ВСЕ фейки,
+                    // включая quic_initial_www_google_com_2/3.bin и
+                    // tls_clienthello_www_google_com_2/3.bin (без них v2 не стартует)
                     return IsUnder(dir, "bin") || IsUnder(dir, "lists");
                 });
 
@@ -111,19 +159,51 @@ namespace AutoZapret.Zapret
                 }
 
                 // версия лежит в .service\version.txt
-                result.Version = ReadVersionFromZip(v1Zip, "v1");
+                result.Version = ReadVersionFromZip(v1Zip);
 
-                // ---- v2: только winws2.exe и lua\
-                Report("скачиваю zapret 2…");
-                string v2Zip = Path.Combine(temp, "v2.zip");
-                string v2Error = Download(Zapret2Repo, Zapret2Ref, v2Zip, token);
+                // ---- v1-движок: бандл bol-van (у Flowseal winws.exe больше нет)
+                Report("скачиваю движок v1 (bol-van/zapret-win-bundle)…");
+                string bundleError;
+                byte[] bundleZip = Download(BundleRepo, BundleRef, token, out bundleError);
+                if (bundleZip == null)
+                {
+                    result.Error = "не удалось скачать движок v1 (bol-van): " + bundleError;
+                    return result;
+                }
 
-                List<string> staged = new List<string>();
+                Report("распаковываю движок v1…");
+                int bundleFiles = ExtractRepo(bundleZip, temp, "bundle", IsBundleEntry);
+                if (bundleFiles == 0)
+                {
+                    result.Error = "в бандле bol-van нет " + BundleWinwsDir +
+                                   "\\winws.exe — источник изменился, движок v1 взять неоткуда";
+                    return result;
+                }
+
+                // ---- v2: winws2.exe + lua\ (по умолчанию — из того же архива)
+                bool sameSource = string.Equals(Zapret2Repo, FlowsealRepo, StringComparison.OrdinalIgnoreCase) &&
+                                  string.Equals(Zapret2Ref, FlowsealRef, StringComparison.OrdinalIgnoreCase);
+
+                byte[] v2Zip = v1Zip;
+                string v2Error = null;
+
+                if (sameSource)
+                {
+                    // Качать второй раз тот же архив — это минуты и трафик впустую.
+                    Report("zapret 2 — из того же архива, что и bin\\");
+                }
+                else
+                {
+                    Report("скачиваю zapret 2…");
+                    v2Zip = Download(Zapret2Repo, Zapret2Ref, token, out v2Error);
+                }
+
+                int v2Files = 0;
 
                 if (v2Error == null)
                 {
                     Report("распаковываю zapret 2…");
-                    int v2Files = ExtractRepo(v2Zip, temp, "v2", dir =>
+                    v2Files = ExtractRepo(v2Zip, temp, "v2", dir =>
                     {
                         if (IsUnder(dir, "lua")) return true;
 
@@ -154,6 +234,10 @@ namespace AutoZapret.Zapret
                 CopyTree(Path.Combine(v1Root, "bin"), binDir);
                 CopyTree(Path.Combine(v1Root, "lists"), listsDir);
 
+                // движок v1 и служебные файлы бандла -> engine\bin
+                string bundleRoot = Path.Combine(temp, "bundle", BundleWinwsDir);
+                CopyTree(bundleRoot, binDir);
+
                 string v2Root = Path.Combine(temp, "v2");
                 if (Directory.Exists(v2Root))
                 {
@@ -163,11 +247,12 @@ namespace AutoZapret.Zapret
                     CopyTree(Path.Combine(v2Root, "lua"), Path.Combine(engineDir, "lua"));
                 }
 
-                // ---- проверка результата: без winws.exe движок не движок
+                // ---- проверка результата
+                // winws.exe — обязателен: на нём работает весь каталог v1 (141 стратегия).
                 string winws = Path.Combine(binDir, "winws.exe");
                 if (!File.Exists(winws))
                 {
-                    result.Error = "после распаковки нет bin\\winws.exe";
+                    result.Error = "после распаковки нет bin\\winws.exe — движок v1 не встал";
                     return result;
                 }
 
@@ -178,16 +263,33 @@ namespace AutoZapret.Zapret
                     return result;
                 }
 
+                // winws2.exe — желателен, но не обязателен: без него остаётся v1.
+                // Поэтому это Note, а не Error: «v1 работает, v2 не встал» — не повод
+                // считать установку проваленной и оставлять человека без обхода.
+                bool hasV2 = File.Exists(Path.Combine(binDir, "winws2.exe")) &&
+                             Directory.Exists(Path.Combine(engineDir, "lua"));
+
+                if (!hasV2 && result.Note.Length == 0)
+                    result.Note = "zapret 2 не установлен — доступен только zapret 1";
+
                 if (result.Version.Length > 0)
                 {
                     File.WriteAllText(Path.Combine(engineDir, "version.txt"), result.Version,
                         new UTF8Encoding(false));
+
+                    // version2.txt читает EngineLocator: без него версия v2 в UI пустая
+                    if (hasV2)
+                    {
+                        File.WriteAllText(Path.Combine(engineDir, "version2.txt"), result.Version,
+                            new UTF8Encoding(false));
+                    }
                 }
 
                 Report("готово");
                 Log.Info("ENGINE", "движок установлен из приложения, версия " +
                                    (result.Version.Length > 0 ? result.Version : "неизвестна") +
-                                   ", winws.exe " + size + " байт");
+                                   ", winws.exe " + size + " байт" +
+                                   ", v2: " + (hasV2 ? "есть" : "нет"));
 
                 result.Ok = true;
                 return result;
@@ -200,7 +302,7 @@ namespace AutoZapret.Zapret
             catch (Exception ex)
             {
                 Log.Exception("ENGINE", "установка движка из приложения", ex);
-                result.Error = ex.GetType().Name + ": " + ex.Message;
+                result.Error = HumanError(ex);
                 return result;
             }
             finally
@@ -212,10 +314,22 @@ namespace AutoZapret.Zapret
         // ------------------------------------------------------------ загрузка
 
         /// <summary>
-        /// GitHub отдаёт архив ветки по codeload. Возвращает null при успехе.
+        /// Скачивает архив ветки с codeload в ПАМЯТЬ. Возвращает null при ошибке,
+        /// причина — в error.
+        ///
+        /// Почему в память, а не в файл: внутри `zapret-win-bundle` лежит
+        /// `WinDivert64.sys`, который Defender флагует как RiskTool. Пока архив
+        /// писался в %TEMP%, антивирус удалял его между записью и проверкой
+        /// сигнатуры — и установка падала с «это не ZIP», хотя архив был целый
+        /// (проверено: `Get-MpThreatDetection` показывает кражу файла
+        /// `az-engine-*\bundle.zip`). Отдельные файлы антивирус пропускает,
+        /// поэтому распаковываем прямо из буфера и на диск кладём только то,
+        /// что нужно движку.
         /// </summary>
-        private string Download(string repo, string reference, string target, CancellationToken token)
+        private byte[] Download(string repo, string reference, CancellationToken token, out string error)
         {
+            error = null;
+
             try
             {
                 string url = "https://codeload.github.com/" + repo + "/zip/refs/heads/" + reference;
@@ -225,39 +339,73 @@ namespace AutoZapret.Zapret
                                                           .GetAwaiter().GetResult())
                 {
                     if (!response.IsSuccessStatusCode)
-                        return "сервер ответил " + (int)response.StatusCode;
-
-                    using (Stream stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
-                    using (FileStream file = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
-                        byte[] buffer = new byte[81920];
-                        long total = 0;
-                        int read;
+                        error = "сервер ответил " + (int)response.StatusCode;
+                        return null;
+                    }
 
-                        while ((read = stream.ReadAsync(buffer, 0, buffer.Length, token).GetAwaiter().GetResult()) > 0)
+                    using (MemoryStream memory = new MemoryStream())
+                    {
+                        using (Stream stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
                         {
-                            file.Write(buffer, 0, read);
-                            total += read;
+                            byte[] buffer = new byte[81920];
+                            int read;
 
-                            if (total > 200L * 1024 * 1024) return "архив больше 200 МБ — это не движок";
+                            while ((read = stream.ReadAsync(buffer, 0, buffer.Length, token).GetAwaiter().GetResult()) > 0)
+                            {
+                                memory.Write(buffer, 0, read);
+
+                                if (memory.Length > MaxArchiveBytes)
+                                {
+                                    error = "архив больше " + (MaxArchiveBytes / (1024 * 1024)) + " МБ — это не движок";
+                                    return null;
+                                }
+                            }
                         }
+
+                        byte[] data = memory.ToArray();
+
+                        if (data.Length < MinZipBytes)
+                        {
+                            error = "архив подозрительно мал (" + data.Length + " байт)";
+                            return null;
+                        }
+
+                        if (!IsZipHeader(data))
+                        {
+                            error = "это не ZIP (возможно, страница ошибки вместо файла)";
+                            return null;
+                        }
+
+                        return data;
                     }
                 }
-
-                FileInfo info = new FileInfo(target);
-                if (info.Length < MinZipBytes)
-                    return "архив подозрительно мал (" + info.Length + " байт)";
-
-                if (!LooksLikeZip(target))
-                    return "это не ZIP (возможно, страница ошибки вместо файла)";
-
-                return null;
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                return ex.GetType().Name + ": " + ex.Message;
+                error = HumanError(ex);
+                return null;
             }
+        }
+
+        /// <summary>
+        /// Причина отказа человеческими словами. Имя класса исключения человеку
+        /// ничего не говорит: «IOException» и «HttpRequestException» требуют
+        /// разных действий, а по названию это не видно.
+        /// </summary>
+        private static string HumanError(Exception ex)
+        {
+            if (ex is UnauthorizedAccessException)
+                return "нет прав на запись в папку движка — запустите программу от администратора";
+
+            if (ex is HttpRequestException)
+                return "нет связи с github.com: " + ex.Message;
+
+            if (ex is IOException)
+                return "не удалось записать файлы движка: " + ex.Message;
+
+            return "неожиданная ошибка: " + ex.Message;
         }
 
         /// <summary>ZIP начинается с "PK\x03\x04". HTML и прочий мусор отсекаем сразу.</summary>
@@ -269,10 +417,17 @@ namespace AutoZapret.Zapret
                 {
                     byte[] head = new byte[4];
                     if (fs.Read(head, 0, 4) < 4) return false;
-                    return head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04;
+                    return IsZipHeader(head);
                 }
             }
             catch { return false; }
+        }
+
+        /// <summary>Первые четыре байта — сигнатура ZIP.</summary>
+        public static bool IsZipHeader(byte[] data)
+        {
+            if (data == null || data.Length < 4) return false;
+            return data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04;
         }
 
         // --------------------------------------------------------- распаковка
@@ -282,13 +437,14 @@ namespace AutoZapret.Zapret
         /// Пути внутри архива проверяются на выход за пределы каталога (zip-slip).
         /// Возвращает число распакованных файлов.
         /// </summary>
-        private static int ExtractRepo(string zipPath, string temp, string stage, Func<string, bool> allowed)
+        private static int ExtractRepo(byte[] archive, string temp, string stage, Func<string, bool> allowed)
         {
             int count = 0;
             string target = Path.Combine(temp, stage);
             Directory.CreateDirectory(target);
 
-            using (ZipArchive zip = ZipFile.OpenRead(zipPath))
+            using (MemoryStream memory = new MemoryStream(archive, false))
+            using (ZipArchive zip = new ZipArchive(memory, ZipArchiveMode.Read))
             {
                 foreach (ZipArchiveEntry entry in zip.Entries)
                 {
@@ -310,8 +466,18 @@ namespace AutoZapret.Zapret
                     string dir = Path.GetDirectoryName(destination);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-                    entry.ExtractToFile(destination, true);
-                    count++;
+                    // Один файл может не записаться (антивирус держит .sys, файл занят
+                    // прошлым запуском). Это не повод валить всю установку: остальные
+                    // нужны, а недостачу поймает проверка обязательных файлов.
+                    try
+                    {
+                        entry.ExtractToFile(destination, true);
+                        count++;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("ENGINE", "не распакован " + relative + ": " + ex.Message);
+                    }
                 }
             }
 
@@ -359,6 +525,33 @@ namespace AutoZapret.Zapret
             return normalized.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// Что берём из бандла bol-van: zapret-winws\winws.exe и служебные файлы
+        /// рядом с ним (windivert.filter\ — целиком). Остальное не нужно: bin\
+        /// и lua\ приезжают из Flowseal, и смешивать их с бандловыми нельзя.
+        ///
+        /// Отдельная функция, а не лямбда в Install: её проверяет selftest,
+        /// и ошибка здесь стоит дорого — без winws.exe установка падает целиком.
+        /// </summary>
+        public static bool IsBundleEntry(string relative)
+        {
+            if (string.IsNullOrEmpty(relative)) return false;
+
+            string normalized = relative.Replace('/', '\\');
+            if (!IsUnder(normalized, BundleWinwsDir)) return false;
+
+            string rest = normalized.Substring(BundleWinwsDir.Length + 1);
+
+            if (rest.StartsWith("windivert.filter\\", StringComparison.OrdinalIgnoreCase)) return true;
+
+            foreach (string name in BundleExtras)
+            {
+                if (string.Equals(rest, name, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+
+            return false;
+        }
+
         private static void CopyTree(string source, string target)
         {
             if (!Directory.Exists(source)) return;
@@ -377,11 +570,12 @@ namespace AutoZapret.Zapret
             }
         }
 
-        private static string ReadVersionFromZip(string zipPath, string stage)
+        private static string ReadVersionFromZip(byte[] archive)
         {
             try
             {
-                using (ZipArchive zip = ZipFile.OpenRead(zipPath))
+                using (MemoryStream memory = new MemoryStream(archive, false))
+                using (ZipArchive zip = new ZipArchive(memory, ZipArchiveMode.Read))
                 {
                     foreach (ZipArchiveEntry entry in zip.Entries)
                     {

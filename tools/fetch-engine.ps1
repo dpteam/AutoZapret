@@ -10,16 +10,21 @@
 
     Ставим ОБА движка, каждый — из проекта, который его поддерживает:
 
-      v1 (winws.exe)  <- Flowseal/zapret-discord-youtube
-                         шипит свой winws.exe (203776 байт), отличный от
-                         бандлового, и тестирует 22 стратегии именно с ним.
-      v2 (winws2.exe) <- SnAnVl/zapret-discord-youtube (ветка zapret2)
-                         шипит свой winws2.exe и СВОЙ lua/ с blobs.lua.
+      v1 (winws.exe)  <- bol-van/zapret-win-bundle (zapret-winws\winws.exe)
+                         Flowseal с 26.11.2026 winws.exe больше не поставляет:
+                         он перешёл на zapret2. Бандл ведёт автор zapret, и все
+                         43 имени опций наших v1-стратегий в нём есть.
+      v2 (winws2.exe) <- Flowseal/zapret-discord-youtube (main)
+                         С 2.0.0 Flowseal сам поставляет zapret2: winws2.exe,
+                         полный lua/ (blobs.lua, wssize-compensate.lua,
+                         quic-upgrade.lua) и новые фейки quic_google2/3,
+                         tls_google2/3. До этого v2 брали из форка SnAnVl —
+                         он с тех пор не двигался, и blobs.lua оттуда падает
+                         с `error("N of M blobs failed")` на новых стратегиях.
                          Смешивать lua из разных источников нельзя:
                          NFQWS2_COMPAT_VER жёстко связывает exe и скрипты.
 
-      Общее (cygwin1.dll, WinDivert.dll/.sys, фейки .bin) — идентично
-      у обоих, берём из Flowseal.
+      Общее (cygwin1.dll, WinDivert.dll/.sys, фейки .bin) — берём из Flowseal.
       Дополнения (elevator.exe, killall.exe, windivert.filter/) — из бандла.
 
     Раскладка на выходе:
@@ -40,14 +45,14 @@
     Ветка/тег zapret-discord-youtube (v1). По умолчанию main.
 
 .PARAMETER Zapret2Ref
-    Ветка snanvl (v2). По умолчанию zapret2.
+    Ветка/тег zapret-discord-youtube (v2). По умолчанию main.
 #>
 [CmdletBinding()]
 param(
     [switch]$Force,
     [string]$BundleRef   = 'master',
     [string]$FlowsealRef = 'main',
-    [string]$Zapret2Ref  = 'zapret2'
+    [string]$Zapret2Ref  = 'main'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,6 +67,7 @@ if (-not $Force -and (Test-Path (Join-Path $binDir 'winws.exe'))) {
     $v = if (Test-Path (Join-Path $engine 'version.txt')) { (Get-Content (Join-Path $engine 'version.txt') -Raw).Trim() } else { '?' }
     Write-Host "[ok] engine уже установлен (версия $v) - пропускаю."
     Write-Host "     Перекачать: tools\fetch-engine.ps1 -Force"
+    Write-Host "     (fakes from assets\fakes are topped up only by a full layout: -Force)"
     exit 0
 }
 
@@ -112,7 +118,7 @@ try {
     #
     # Бандл нужен только для того, чего у Flowseal нет:
     #   elevator.exe, killall.exe, windivert.filter/, lua/ (для zapret2).
-    Write-Host "[1/5] конфиги и бинарники Flowseal ($FlowsealRef) ..."
+    Write-Host "[1/6] конфиги и бинарники Flowseal ($FlowsealRef) ..."
     $flowDir = Join-Path $temp 'flowseal'
     CloneRepo 'https://github.com/Flowseal/zapret-discord-youtube.git' $flowDir $FlowsealRef
 
@@ -169,18 +175,40 @@ try {
 
     # ---------------------------------------------------------------- zapret2
     #
-    # v2 ставим из snanvl: у него свой winws2.exe и СВОЙ lua/ с blobs.lua.
-    # lua из бандла НЕ подходит — там нет blobs.lua, и версии zapret-lib.lua
-    # отличаются (96453 против 93714 байт). NFQWS2_COMPAT_VER связывает
-    # exe и скрипты жёстко, смешивать нельзя.
-    Write-Host "[2/5] zapret2 ($Zapret2Ref) ..."
+    # v2 берём из Flowseal, а не из snanvl.
+    #
+    # ПОЧЕМУ СМЕНИЛИ ИСТОЧНИК (30.11.2026).
+    #   До 2.0.0 Flowseal поставлял только v1 (winws.exe), а zapret2 жил в
+    #   форке SnAnVl. В 2.0.0-rc2 Flowseal сам перешёл на zapret2: удалил
+    #   winws.exe, положил winws2.exe, полный lua/ (с blobs.lua,
+    #   wssize-compensate.lua, quic-upgrade.lua) и новые фейки
+    #   (quic_google2/3, tls_google2/3). SnAnVl с тех пор не двигался.
+    #
+    #   Если оставить snanvl, сборка на чистом клоне получится с ПОЛОВИНОЙ
+    #   нерабочих стратегий: blobs.lua без quic_google2/3 падает с
+    #   `error("N of M blobs failed")`, и «YouTube WS» просто не стартует.
+    #   При этом снаружи это выглядит как «стратегия не помогает».
+    #
+    #   lua из бандла по-прежнему НЕ подходит: там нет blobs.lua, а версии
+    #   zapret-lib.lua расходятся. NFQWS2_COMPAT_VER связывает exe и скрипты
+    #   жёстко, смешивать нельзя — поэтому lua берём из ТОГО ЖЕ репозитория,
+    #   откуда и winws2.exe.
+    Write-Host "[2/6] zapret2 ($Zapret2Ref) ..."
     $z2Dir = Join-Path $temp 'zapret2'
     $z2Ok = $true
-    try {
-        CloneRepo 'https://github.com/SnAnVl/zapret-discord-youtube.git' $z2Dir $Zapret2Ref
-    } catch {
-        $z2Ok = $false
-        Write-Host "      [warn] zapret2 недоступен — останется только v1" -ForegroundColor Yellow
+
+    # Тот же репозиторий, что и v1: клонировать второй раз незачем (это минуты
+    # и лишний трафик). Достаточно взять уже скачанный клон.
+    if ($Zapret2Ref -eq $FlowsealRef -and (Test-Path $flowDir)) {
+        $z2Dir = $flowDir
+        Write-Host "      беру из клона Flowseal ($Zapret2Ref) — тот же репозиторий"
+    } else {
+        try {
+            CloneRepo 'https://github.com/Flowseal/zapret-discord-youtube.git' $z2Dir $Zapret2Ref
+        } catch {
+            $z2Ok = $false
+            Write-Host "      [warn] zapret2 недоступен — останется только v1" -ForegroundColor Yellow
+        }
     }
 
     $z2Version = ''
@@ -203,16 +231,68 @@ try {
             Write-Host "      lua\ ($luaCount файлов)"
         }
 
+        # фейки, которых нет ни у кого другого.
+        #
+        # Без них blobs.lua падает целиком: он грузит ВСЕ блобы разом и
+        # проверяет наличие каждого. Один отсутствующий файл — и ни одна
+        # стратегия не запускается, хотя все остальные файлы на месте.
+        foreach ($fake in @(
+            'quic_initial_www_google_com_2.bin',
+            'quic_initial_www_google_com_3.bin',
+            'tls_clienthello_www_google_com_2.bin',
+            'tls_clienthello_www_google_com_3.bin')) {
+            $src = Join-Path $z2Bin $fake
+            if (Test-Path $src) {
+                Copy-Item $src (Join-Path $binDir $fake) -Force
+                Write-Host "      bin\$fake"
+            } else {
+                Write-Host "      [warn] нет $fake — blobs.lua не соберётся" -ForegroundColor Yellow
+            }
+        }
+
         # версия zapret2
+        #
+        # Из .service\version.txt берём как есть, НО в Flowseal с 2.0.0 этот
+        # файл забыли обновить: там до сих пор 1.10.4, хотя внутри уже
+        # zapret2. Писать в version2.txt «1.10.4» — значит врать в UI: человек
+        # выбрал стратегию из 2.0.0, а программа показывает чужой номер.
+        #
+        # Берём тег из git — это ФАКТ, а не догадка. `git describe --tags`
+        # на main после 2.0.0-rc2 даёт `2.0.0-rc2-N-g<hash>`: тег, число
+        # коммитов после него и хеш. Если тегов нет вовсе, остаётся то, что
+        # написал автор.
         $z2VersionFile = Join-Path $z2Dir '.service\version.txt'
         if (Test-Path $z2VersionFile) {
             $z2Version = (Get-Content $z2VersionFile -Raw).Trim()
+        }
+
+        $z2Describe = ''
+        try {
+            # stderr глушим: без тегов git пишет `fatal:` и PowerShell считает
+            # это ошибкой при ErrorActionPreference=Stop.
+            $z2Describe = (& git -C $z2Dir describe --tags 2>&1 | Out-String).Trim()
+        } catch {
+            $z2Describe = ''
+        }
+
+        # `2.0.0-rc2-3-g7b09000` -> `2.0.0-rc2`.
+        #
+        # Хвост `-<N>-g<hash>` означает «N коммитов после тега», и в номер
+        # версии он не входит. Отрезаем ТОЛЬКО его: `-rc2` — часть тега, и
+        # жадный разбор по дефису превратил бы 2.0.0-rc2 в 2.0.0.
+        $fromTag = ($z2Describe -replace '-\d+-g[0-9a-f]+$', '').TrimStart('v')
+
+        if ($fromTag -match '^\d+\.\d+\.\d+') {
+            if ($fromTag -ne $z2Version) {
+                Write-Host "      версия: $fromTag (в .service\version.txt у автора $z2Version)"
+                $z2Version = $fromTag
+            }
         }
     }
 
     # ---------------------------------------------------------------- bundle
     # Только дополнения, которых нет ни у Flowseal, ни у snanvl.
-    Write-Host "[3/5] дополнения из zapret-win-bundle ($BundleRef) ..."
+    Write-Host "[3/6] дополнения из zapret-win-bundle ($BundleRef) ..."
     $bundleDir = Join-Path $temp 'bundle'
     $bundleOk = $true
     try {
@@ -306,7 +386,7 @@ try {
     }
 
     # ---------------------------------------------------------------- utils
-    Write-Host "[3/5] служебные файлы ..."
+    Write-Host "[4/6] служебные файлы ..."
     $utilsSrc = Join-Path $flowDir 'utils'
     if (Test-Path $utilsSrc) {
         Get-ChildItem $utilsSrc -File | ForEach-Object {
@@ -324,8 +404,66 @@ try {
         if (-not (Test-Path $p)) { Set-Content -Path $p -Value '' -Encoding ASCII }
     }
 
+    # ---------------------------------------------------------------- fakes top-up
+    #
+    # Часть фейков есть ТОЛЬКО в assets\fakes (каталог в git), а источники
+    # движка их не поставляют: Flowseal кладёт свои bin\*.bin, бандл — свои
+    # blockcheck\zapret\files\fake. Стратегия же ссылается на `${BIN}\<имя>.bin`,
+    # то есть на engine\bin, и если файла там нет, winws молча ничего не делает:
+    # снаружи это «стратегия не помогает», а в логе тишина.
+    #
+    # Поэтому после раскладки источников дотягиваем недостающее из assets\fakes.
+    # Копируем ТОЛЬКО отсутствующие: -Force не должен затирать скачанное из
+    # источников (там файлы проверены авторами движка).
+    #
+    # Имена берём регуляркой по сырому тексту, а не через ConvertFrom-Json:
+    # PowerShell считает JSON регистронезависимым и падает на ключах, которые
+    # отличаются только регистром, — а JSON это допускает.
+    Write-Host "[5/6] фейки из assets\fakes ..."
+    $fakesSrc = Join-Path $root 'assets\fakes'
+    $stratDir = Join-Path $root 'assets\strategies'
+
+    if (-not (Test-Path $fakesSrc)) {
+        Write-Host "      [skip] assets\fakes not found - step skipped"
+    } elseif (-not (Test-Path $stratDir)) {
+        Write-Host "      [skip] assets\strategies not found - step skipped"
+    } else {
+        $referenced = New-Object System.Collections.ArrayList
+        $seen = @{}
+        foreach ($sf in @('strategies.v1.json', 'strategies.v2.json')) {
+            $sp = Join-Path $stratDir $sf
+            if (-not (Test-Path $sp)) { continue }
+            $raw = Get-Content $sp -Raw
+            foreach ($m in [regex]::Matches($raw, '[A-Za-z0-9_.\-]+\.bin')) {
+                if ($seen.ContainsKey($m.Value)) { continue }
+                $seen[$m.Value] = 1
+                $referenced.Add($m.Value) | Out-Null
+            }
+        }
+
+        $copied  = 0
+        $missing = New-Object System.Collections.ArrayList
+        foreach ($name in $referenced) {
+            $dest = Join-Path $binDir $name
+            if (Test-Path $dest) { continue }
+
+            $src = Join-Path $fakesSrc $name
+            if (Test-Path $src) {
+                Copy-Item $src $dest -Force
+                $copied++
+            } else {
+                $missing.Add($name) | Out-Null
+            }
+        }
+
+        Write-Host "      refs: $($referenced.Count), topped up: $copied, missing everywhere: $($missing.Count)"
+        foreach ($name in $missing) {
+            Write-Host "      [warn] $name - referenced by a strategy, absent in sources and in assets\fakes" -ForegroundColor Yellow
+        }
+    }
+
     # ---------------------------------------------------------------- manifest
-    Write-Host "[4/5] считаю SHA-256 ..."
+    Write-Host "[6/6] считаю SHA-256 ..."
     $entries = @()
     Get-ChildItem $engine -Recurse -File | Where-Object { $_.Name -ne 'manifest.json' } | ForEach-Object {
         $rel = $_.FullName.Substring($engine.Length).TrimStart('\')
@@ -342,7 +480,7 @@ try {
         generatedAt = (Get-Date).ToString('o')
         bundle      = @{ repo = 'bol-van/zapret-win-bundle'; ref = $BundleRef; commit = "$bundleCommit" }
         v1          = @{ repo = 'Flowseal/zapret-discord-youtube'; ref = $FlowsealRef; commit = "$flowCommit"; version = $flowVersion }
-        v2          = @{ repo = 'SnAnVl/zapret-discord-youtube'; ref = $Zapret2Ref; commit = "$z2Commit"; version = $z2Version }
+        v2          = @{ repo = 'Flowseal/zapret-discord-youtube'; ref = $Zapret2Ref; commit = "$z2Commit"; version = $z2Version }
         fileCount   = $entries.Count
         files       = $entries
     }
@@ -353,7 +491,7 @@ try {
     if ($z2Version.Length -gt 0) {
         Set-Content -Path (Join-Path $engine 'version2.txt') -Value $z2Version -Encoding ASCII -NoNewline
     }
-    Write-Host "[5/5] готово."
+    Write-Host "готово."
 
     $binSize  = [int](((Get-ChildItem $binDir  -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB)
     $listSize = [int](((Get-ChildItem $listDir -Recurse -File | Measure-Object Length -Sum).Sum) / 1KB)
