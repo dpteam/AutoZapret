@@ -2,6 +2,21 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
   <application android:allowBackup="true" android:icon="@mipmap/appicon" android:label="@string/app_name" android:roundIcon="@mipmap/appicon_round" android:supportsRtl="true">
+    <!--
+      Плитка в шторке (Quick Settings tile) объявлена НЕ здесь, а атрибутами
+      на классе: android/AutoZapret.Android/TileService.cs
+        [Service(Exported, Permission = BIND_QUICK_SETTINGS_TILE, Label, Icon)]
+        [IntentFilter(QS_TILE)]
+        [MetaData(TOGGLEABLE_TILE)]
+
+      Почему не записью в этом файле. .NET Android генерирует Java-имена
+      классов с префиксом crc64 (в собранном манифесте активность — это
+      crc64e9b175a717ffbd8c.MainActivity, а не AutoZapret.Android.MainActivity).
+      Рукописное android:name с таким префиксом сломалось бы при переименовании
+      сборки, а с обычным именем система просто не нашла бы класс: плитка не
+      появилась бы в списке, и ни одной ошибки сборки при этом не было бы.
+      Так же объявлены CommandReceiver и ZapretVpnService.
+    -->
   </application>
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

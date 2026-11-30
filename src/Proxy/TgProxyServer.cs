@@ -909,6 +909,11 @@ namespace AutoZapret.Proxy
 
                         if (relayTcp != null) { try { relayTcp.Close(); } catch { } }
 
+                        // Помечаем ТОЛЬКО 443, а не всё TLS-семейство. Смысл
+                        // флага — «443 уже отказал, следующий домен начнём с 80».
+                        // Если ставить его на любой TLS-порт, то отказ 2053
+                        // уведёт следующий домен на 80 мимо рабочего 443 —
+                        // это хуже, чем одна лишняя попытка (см. PortPlan.Attempts).
                         if (relayPort == PortPlan.Tls) relayHttpsFailed = true;
 
                         relayError = relayError.Length == 0
@@ -1439,7 +1444,7 @@ namespace AutoZapret.Proxy
             }
 
             Log.Info("PROXY", "пул CfProxy: " + host + " через порт " + port +
-                              (port == PortPlan.Plain ? " (без TLS)" : ""));
+                              (PortPlan.UsesTls(port) ? "" : " (без TLS)"));
         }
 
         /// <summary>

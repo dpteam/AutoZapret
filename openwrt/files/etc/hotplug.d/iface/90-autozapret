@@ -1,0 +1,44 @@
+#!/bin/sh
+#
+# Сменилась сеть — переставить правила и поднять движок заново.
+#
+# Зачем: у наших правил нет привязки к имени интерфейса (никаких «-o wan»),
+# поэтому смену WAN они переживают. Перезапуск нужен из-за состояния:
+# conntrack помнит соединения старой сети, а nfqws — свои потоки. Плюс
+# firewall может перезагрузиться и унести чужие правила вместе со своими.
+#
+# Событий при переподключении приходит пачкой (wan, wan6, lan, ...), а каждый
+# рестарт рвёт все соединения. Поэтому дребезг гасим: не чаще раза в 10 с.
+
+[ -n "$INTERFACE" ] || exit 0
+
+case "$ACTION" in
+	ifup|ifdown) ;;
+	*) exit 0 ;;
+esac
+
+INIT="/etc/init.d/autozapret"
+[ -x "$INIT" ] || exit 0
+
+# Обход выключен — перезапускать нечего.
+[ "$(uci -q get autozapret.main.enabled)" = "1" ] || exit 0
+
+STAMP="/var/run/autozapret.hotplug"
+NOW=$(date +%s)
+
+if [ -f "$STAMP" ]; then
+	LAST=$(cat "$STAMP" 2>/dev/null)
+	case "$LAST" in
+		''|*[!0-9]*) LAST=0 ;;
+	esac
+	if [ $((NOW - LAST)) -lt 10 ]; then
+		exit 0
+	fi
+fi
+
+echo "$NOW" > "$STAMP"
+
+logger -t autozapret "сеть: $ACTION $INTERFACE — переставляю правила и движок"
+"$INIT" restart >/dev/null 2>&1
+
+exit 0

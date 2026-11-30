@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using Android.App;
 using Android.Content;
+using Android.Net;
 using Android.OS;
 using AutoZapret.Android.Engine;
 
@@ -24,8 +25,21 @@ namespace AutoZapret.Android
     ///
     /// VPN включается и выключается напрямую через сервис:
     ///
-    ///   adb shell am start-foreground-service -n ru.autozapret.android/.ZapretVpnService -a ru.autozapret.android.START
-    ///   adb shell am startservice -n ru.autozapret.android/.ZapretVpnService -a ru.autozapret.android.STOP
+    ///   adb shell am broadcast -a ru.autozapret.android.VPN.ON
+    ///   adb shell am broadcast -a ru.autozapret.android.VPN.OFF
+    ///
+    /// Команды работают и при закрытом приложении: без активности VPN
+    /// поднимается через `StartVpnHeadless` (тот же путь, что у плитки в
+    /// шторке). Два ограничения, о которых команда честно пишет в logcat:
+    /// если система ещё не спрашивала согласие на VPN (диалог требует
+    /// активности) и если Android 12+ запретил старт foreground-сервиса из
+    /// фона — из шторки такого запрета нет, там нажатие считается действием
+    /// человека.
+    ///
+    /// Осторожно с `-n пакет/класс`: .NET Android генерирует Java-имена с
+    /// префиксом crc64, поэтому `-n ru.autozapret.android/.ZapretVpnService`
+    /// НЕ находит класс («Requires permission not exported» или «не существует»).
+    /// Проще звать по действию, как выше, — компонент не нужен.
     ///
     /// Всё, что делает приёмник, дублируется в logcat с тегом AutoZapret —
     /// оттуда результат и забирается.
@@ -81,37 +95,56 @@ namespace AutoZapret.Android
 
             try
             {
-                // Кнопка в уведомлении: останавливаем сервис напрямую. Активность
-                // при этом закрыта (человек в шторке), поэтому Forward здесь не
-                // годится — нужен сам экземпляр сервиса.
+                // Кнопка в уведомлении и плитка в шторке: останавливаем сервис
+                // напрямую. Активность при этом закрыта (человек в шторке),
+                // поэтому Forward здесь не годится — нужен сам экземпляр
+                // сервиса.
                 if (action == ActionStopVpn)
                 {
-                    ZapretVpnService running = ZapretVpnService.Current;
-
-                    if (running == null)
+                    if (ZapretVpnService.Current == null)
                     {
                         Say("VPN: уже выключен");
+                        RefreshTile(context);
                         return;
                     }
 
-                    Say("VPN: выключаю из уведомления");
-                    running.RequestStop();
+                    Say("VPN: выключаю (уведомление или плитка)");
 
+                    string stopError = StopVpnHeadless(context);
+
+                    if (stopError != null) Say("VPN: " + stopError);
+
+                    RefreshTile(context);
                     return;
                 }
 
-                // VPN — только через активность: см. комментарий у Forward.
+                // VPN из интерфейса — через активность: только она умеет
+                // показать системный диалог согласия и получить его результат.
                 if (action == ActionVpnOn || action == ActionVpnOff)
                 {
                     Action<string, Intent> forward = Forward;
 
-                    if (forward == null)
+                    if (forward != null)
                     {
-                        Say("VPN: приложение закрыто, откройте его и повторите");
+                        forward(action, intent);
+                        RefreshTile(context);
                         return;
                     }
 
-                    forward(action, intent);
+                    // Приложение закрыто (плитка в шторке, команда из adb).
+                    // Раньше здесь был отказ «откройте приложение», и такая
+                    // команда выглядела как мёртвая кнопка. Теперь включаем и
+                    // выключаем сами — тем же путём, что и активность.
+                    string error = action == ActionVpnOn
+                        ? StartVpnHeadless(context)
+                        : StopVpnHeadless(context);
+
+                    if (error != null)
+                        Say("VPN: " + error);
+                    else
+                        Say("VPN: " + (action == ActionVpnOn ? "включаю" : "выключаю") + " без активности");
+
+                    RefreshTile(context);
                     return;
                 }
 
@@ -610,6 +643,119 @@ namespace AutoZapret.Android
             catch
             {
                 return null;
+            }
+        }
+
+        // ------------------------------------------------- VPN без активности
+
+        /// <summary>
+        /// Включить VPN, не открывая приложение.
+        ///
+        /// Зачем отдельный путь. Раньше VPN поднимался только из активности
+        /// (`Forward`), поэтому всё, что запускалось без неё — плитка в
+        /// шторке, команда из adb — получало отказ «приложение закрыто».
+        /// Снаружи это выглядело как мёртвая кнопка, причём самая заметная:
+        /// именно плиткой и хотят включить обход, не открывая приложение.
+        ///
+        /// Логика здесь ОДНА и для плитки, и для adb: копия в двух местах
+        /// разошлась бы на первой же правке (так уже было с дефолтной
+        /// техникой в трёх местах).
+        ///
+        /// Возвращает null при успехе, иначе причину отказа строкой.
+        /// </summary>
+        public static string StartVpnHeadless(Context context)
+        {
+            if (context == null) return "нет контекста";
+
+            // Согласие на VPN выдаётся системным диалогом, а диалог требует
+            // активности: `Prepare` возвращает intent, который запускается
+            // через startActivityForResult. Отсюда его не показать, поэтому
+            // честно называем причину — вызывающий сам решит, что делать
+            // (плитка открывает приложение, adb пишет это в logcat).
+            Intent prepare = VpnService.Prepare(context);
+
+            if (prepare != null) return "нужно разрешение на VPN — оно выдаётся в приложении";
+
+            Intent intent = new Intent(context, typeof(ZapretVpnService));
+            intent.SetAction(ZapretVpnService.ActionStart);
+
+            try
+            {
+                // Сервис обязан быть foreground: без этого система ставит
+                // приложению APP_BACKGROUND и режет ему весь фоновый трафик,
+                // то есть обход «включён» и не работает.
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
+                    context.StartForegroundService(intent);
+                else
+                    context.StartService(intent);
+
+                return null;
+            }
+            catch (Exception ex)
+            {
+                // Android 12+ умеет отказать в foreground-старте из фона
+                // (ForegroundServiceStartNotAllowedException). Молчать об этом
+                // нельзя: нажатие выглядело бы как «ничего не произошло».
+                return ex.GetType().Name + ": " + ex.Message;
+            }
+        }
+
+        /// <summary>
+        /// Выключить VPN. Возвращает null, если останавливать нечего или
+        /// остановка запрошена, иначе причину отказа.
+        ///
+        /// Останавливаем через живой экземпляр, а не `StartService` с
+        /// `STOP`: для уже запущенного foreground-сервиса такой intent
+        /// доставляется не всегда (проверено, в logcat тишина), и кнопка
+        /// «выключить» молча не работала.
+        /// </summary>
+        public static string StopVpnHeadless(Context context)
+        {
+            ZapretVpnService running = ZapretVpnService.Current;
+
+            if (running == null) return null;
+
+            try
+            {
+                running.RequestStop();
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex.GetType().Name + ": " + ex.Message;
+            }
+        }
+
+        /// <summary>
+        /// Попросить SystemUI перечитать состояние плитки в шторке.
+        ///
+        /// Зачем: пока шторка закрыта, SystemUI держит у себя последнюю
+        /// картинку плитки. Если обход включили или выключили не из шторки
+        /// (adb-командой, кнопкой в уведомлении), без этого вызова шторка
+        /// покажет старое — «выключил, а плитка горит».
+        ///
+        /// Отдельная просьба к приложению: вызов нужен и там, где состояние
+        /// меняется из интерфейса. Пока такого вызова нет (MainActivity не
+        /// трогали), плитка всё равно показывает правду при каждом открытии
+        /// шторки — за счёт OnStartListening.
+        /// </summary>
+        public static void RefreshTile(Context context)
+        {
+            if (context == null) return;
+
+            try
+            {
+                ComponentName tile = new ComponentName(context,
+                    Java.Lang.Class.FromType(typeof(TileService)));
+
+                // global:: — иначе компилятор ищет Android.Service… внутри
+                // нашего пространства имён AutoZapret.Android (та же ловушка,
+                // что с Android.Net.Uri).
+                global::Android.Service.QuickSettings.TileService.RequestListeningState(context, tile);
+            }
+            catch (Exception ex)
+            {
+                Say("плитка: состояние не обновить — " + ex.GetType().Name);
             }
         }
 

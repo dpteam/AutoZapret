@@ -162,6 +162,160 @@ namespace AutoZapret.Android.Engine
             }
         }
 
+        // ------------------------------------------- подложные сети VPN
+
+        // GetAllNetworks помечен устаревшим в API 31: приложениям не положено
+        // видеть ВСЕ сети сразу. Замена (обратный вызов и свой список) не даёт
+        // набора в момент Establish — а он нужен Builder, иначе первую секунду
+        // VPN объявляет «подложной сети нет», и метрованность считается по
+        // пустому набору. Поэтому здесь тот же вызов, что и в AddressOf и
+        // Describe выше; предупреждение подавляем осознанно, чтобы сборка не
+        // росла в предупреждениях на ровном месте.
+#pragma warning disable CA1422
+
+        /// <summary>
+        /// Физические сети с интернетом — то, что может быть подложкой VPN.
+        ///
+        /// Порядок не случайный: документация `VpnService.setUnderlyingNetworks`
+        /// требует «в порядке убывания предпочтения», и Wi-Fi в нём первый —
+        /// телефон сам предпочитает Wi-Fi мобильной, а мы объявляем системе то
+        /// же самое. При двух живых сетях порядок решает, от какой из них
+        /// наследуется метрованность и к какой относится учёт трафика.
+        ///
+        /// VPN исключается по транспорту, а не по имени интерфейса (`tun`):
+        /// это наш же туннель. Если объявить подложкой его, исключённый из VPN
+        /// трафик уйдёт в него по кругу — ровно эта ошибка уже была при выборе
+        /// `ActiveNetwork` (см. комментарий в `ZapretVpnService.StartTunnel`).
+        /// </summary>
+        public static List<Network> PhysicalNetworks(Context context)
+        {
+            List<Network> result = new List<Network>();
+
+            try
+            {
+                ConnectivityManager manager =
+                    context.GetSystemService(Context.ConnectivityService) as ConnectivityManager;
+
+                if (manager == null) return result;
+
+                List<Network> wifi = new List<Network>();
+                List<Network> cellular = new List<Network>();
+                List<Network> ethernet = new List<Network>();
+                List<Network> other = new List<Network>();
+
+                foreach (Network network in manager.GetAllNetworks())
+                {
+                    NetworkCapabilities caps = manager.GetNetworkCapabilities(network);
+
+                    if (caps == null) continue;
+                    if (!caps.HasCapability(NetCapability.Internet)) continue;
+                    if (caps.HasTransport(TransportType.Vpn)) continue;
+
+                    if (caps.HasTransport(TransportType.Wifi)) wifi.Add(network);
+                    else if (caps.HasTransport(TransportType.Cellular)) cellular.Add(network);
+                    else if (caps.HasTransport(TransportType.Ethernet)) ethernet.Add(network);
+                    else other.Add(network);
+                }
+
+                result.AddRange(wifi);
+                result.AddRange(cellular);
+                result.AddRange(ethernet);
+                result.AddRange(other);
+            }
+            catch
+            {
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Надо ли сообщать системе новый набор подложных сетей.
+        ///
+        /// Здесь только приведение `Network` к идентификатору; само решение —
+        /// чистая функция `UnderlyingNetworks.ShouldUpdate`, и её проверяет
+        /// `--selftest` на десктопе (файл подключён ссылкой в
+        /// `AutoZapret.csproj`). Дублировать правило в двух местах нельзя:
+        /// поправят в одном — проверка останется зелёной на другом.
+        /// </summary>
+        public static bool ShouldUpdateUnderlying(Network[] current, Network[] next)
+        {
+            return UnderlyingNetworks.ShouldUpdate(Ids(current), Ids(next));
+        }
+
+        /// <summary>
+        /// Идентификаторы сетей для сравнения. `Network.ToString()` в Android —
+        /// это netId сети, то есть ровно её идентификатор в системе.
+        /// </summary>
+        public static string[] Ids(Network[] networks)
+        {
+            if (networks == null) return new string[0];
+
+            List<string> ids = new List<string>();
+
+            foreach (Network network in networks)
+            {
+                if (network == null) continue;
+
+                ids.Add(network.ToString());
+            }
+
+            return ids.ToArray();
+        }
+
+        /// <summary>
+        /// Набор сетей словами — для журнала: «Wi-Fi (wlan0), мобильная
+        /// (rmnet_data0)». Без этого строка «подложная сеть изменилась» не
+        /// говорит, что именно поменялось, а разбираться придётся по логу с
+        /// телефона, где netId ничего не значит.
+        /// </summary>
+        public static string DescribeNetworks(Context context, Network[] networks)
+        {
+            if (networks == null || networks.Length == 0) return "нет";
+
+            List<string> parts = new List<string>();
+
+            try
+            {
+                ConnectivityManager manager =
+                    context.GetSystemService(Context.ConnectivityService) as ConnectivityManager;
+
+                foreach (Network network in networks)
+                {
+                    if (network == null) continue;
+
+                    string kind = "другая";
+
+                    NetworkCapabilities caps = manager == null
+                        ? null
+                        : manager.GetNetworkCapabilities(network);
+
+                    if (caps != null)
+                    {
+                        if (caps.HasTransport(TransportType.Wifi)) kind = "Wi-Fi";
+                        else if (caps.HasTransport(TransportType.Cellular)) kind = "мобильная";
+                        else if (caps.HasTransport(TransportType.Ethernet)) kind = "Ethernet";
+                        else if (caps.HasTransport(TransportType.Vpn)) kind = "VPN";
+                    }
+
+                    LinkProperties props = manager == null
+                        ? null
+                        : manager.GetLinkProperties(network);
+
+                    parts.Add(kind + " (" + (props == null ? "?" : (props.InterfaceName ?? "?")) + ")");
+                }
+            }
+            catch
+            {
+            }
+
+            if (parts.Count == 0) return "нет";
+
+            return string.Join(", ", parts.ToArray());
+        }
+
+#pragma warning restore CA1422
+
         private static Network FindNetwork(ConnectivityManager manager, string mode)
         {
             foreach (Network network in manager.GetAllNetworks())

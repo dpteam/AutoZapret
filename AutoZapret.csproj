@@ -86,6 +86,21 @@
     <Compile Include="android\AutoZapret.Android\Engine\WindowClamp.cs">
       <Link>Android\WindowClamp.cs</Link>
     </Compile>
+
+    <!--
+      Подложная сеть VPN подключена ссылкой по той же причине: платформенного
+      в файле ничего нет (только строки и HashSet), а правило «дёргать ли
+      SetUnderlyingNetworks» обязано проверяться в selftest — иначе лишний
+      вызов на каждый сигнал ConnectivityManager пересчитывает маршруты для
+      всех приложений, и заметить это можно только на телефоне.
+
+      Приведение Android.Net.Network к строке живёт в NetworkBinding.cs,
+      который собирается только под Android: на десктопе проверяется правило
+      сравнения наборов, а не вызов API.
+    -->
+    <Compile Include="android\AutoZapret.Android\Engine\UnderlyingNetworks.cs">
+      <Link>Android\UnderlyingNetworks.cs</Link>
+    </Compile>
   </ItemGroup>
 
   <!-- Единственная сторонняя зависимость. Скачивается tools\fetch-webview2.ps1 -->

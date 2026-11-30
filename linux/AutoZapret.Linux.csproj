@@ -90,6 +90,13 @@
          и ссылка на него сломала бы сборку. -->
     <Compile Include="../src/Diag/WhiteSni.cs" />
 
+    <!-- RouteProbe: тип маршрута к имени (блок по адресу или по SNI).
+         Только BCL — сокеты и SslStream, — поэтому работает и на Linux.
+         Файл добавлен явно: десктопная сборка берёт src/**/*.cs целиком,
+         а Linux перечисляет файлы поимённо, и пропуск здесь ломает
+         Linux-сборку, не задев Windows. -->
+    <Compile Include="../src/Diag/RouteProbe.cs" />
+
     <!-- Своё -->
     <Compile Include="*.cs" />
   </ItemGroup>

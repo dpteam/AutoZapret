@@ -109,6 +109,9 @@ namespace AutoZapret.App
                 Section("вердикты глубокой проверки");
                 TestDeepProbeStages();
 
+                Section("тип маршрута к имени");
+                TestRouteProbe();
+
                 Section("квотирование аргументов");
                 TestCommandLine();
 
@@ -178,6 +181,9 @@ namespace AutoZapret.App
                 Section("окно TCP (аналог wssize)");
                 TestWindowClamp();
 
+                Section("подложная сеть VPN (Android)");
+                TestUnderlyingNetworks();
+
                 Section("UDP и udplen");
                 TestUdpPacket();
 
@@ -222,6 +228,9 @@ namespace AutoZapret.App
 
                 Section("прокси: запасной порт 80");
                 TestPlainPortFallback();
+
+                Section("прокси: порты Cloudflare");
+                TestCloudflarePorts();
 
                 Section("пул прогретых WS-соединений");
                 TestWarmPool();
@@ -2361,6 +2370,177 @@ namespace AutoZapret.App
                 Diag.BlockKindText.Suggest(Diag.BlockKind.Refused).Length > 0 &&
                 Diag.BlockKindText.Suggest(Diag.BlockKind.TlsDrop).Length > 0 &&
                 Diag.BlockKindText.Suggest(Diag.BlockKind.NoTls13).Length > 0, "ok");
+        }
+
+        /// <summary>
+        /// Тип маршрута к имени: блок по адресу, блок по имени, блок TLS целиком
+        /// или «здесь нет TLS».
+        ///
+        /// Проверяются только чистые функции <c>RouteProbe.Decide</c> и
+        /// <c>RouteProbe.Classify</c>: сеть в selftest не трогаем, а на живой
+        /// сети сегодня может ничего не резаться — тест «прошёл» бы, ничего не
+        /// проверив (ровно так было с DnsCheck.Judge).
+        ///
+        /// Порядок флагов в этих проверках — это и есть контракт: TCP важнее TLS,
+        /// успех настоящего имени важнее ответа на чужое, а «адрес мёртв»
+        /// ставится только по явному признаку (ответил не-TLS или закрыл
+        /// соединение). Всё остальное — блокировка, потому что ошибка в сторону
+        /// «блок» дешевле: совет «искать другой адрес» уводит от решения.
+        /// </summary>
+        private static void TestRouteProbe()
+        {
+            Check("маршрут: TCP не встал -> NoTcp",
+                Diag.RouteProbe.Decide(false, false, false) == Diag.RouteKind.NoTcp,
+                Diag.RouteProbe.Decide(false, false, false).ToString());
+
+            // TCP важнее TLS: если адрес не пускает, то, что где-то прошёл TLS,
+            // не делает маршрут рабочим. Иначе совет «включи обход» врал бы.
+            Check("маршрут: TCP важнее TLS",
+                Diag.RouteProbe.Decide(false, true, true) == Diag.RouteKind.NoTcp,
+                Diag.RouteProbe.Decide(false, true, true).ToString());
+
+            // Настоящее имя прошло — маршрут рабочий, даже если чужое тоже прошло:
+            // anycast-адрес вправе ответить на example.org как угодно.
+            Check("маршрут: оба имени прошли -> Works",
+                Diag.RouteProbe.Decide(true, true, true) == Diag.RouteKind.Works,
+                Diag.RouteProbe.Decide(true, true, true).ToString());
+
+            Check("маршрут: своё имя прошло -> Works",
+                Diag.RouteProbe.Decide(true, true, false) == Diag.RouteKind.Works,
+                Diag.RouteProbe.Decide(true, true, false).ToString());
+
+            // Главный случай: адрес жив, режут ровно имя в SNI.
+            Check("маршрут: своё рвётся, чужое проходит -> SniFilter",
+                Diag.RouteProbe.Decide(true, false, true) == Diag.RouteKind.SniFilter,
+                Diag.RouteProbe.Decide(true, false, true).ToString());
+
+            // Упрощённая форма без подробностей: провал обоих имён — это блок,
+            // а не «адрес мёртв». Так безопаснее: «искать другой адрес» уводит
+            // человека от обхода, а «включи обход» в худшем случае бесполезен.
+            Check("маршрут: провал без подробностей -> TlsBlocked, а не DeadEndpoint",
+                Diag.RouteProbe.Decide(true, false, false) == Diag.RouteKind.TlsBlocked,
+                Diag.RouteProbe.Decide(true, false, false).ToString());
+
+            // Тишина на оба имени — подпись DPI, который выбрасывает ClientHello.
+            // Ровно так отвечали youtube, discord и «мёртвые» адреса из прошлого
+            // прогона (refs/_Add301126_2/classify_dead.py называл их dead-endpoint).
+            Check("маршрут: тишина на оба имени -> TlsBlocked",
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Silence, Diag.TlsOutcome.Silence) == Diag.RouteKind.TlsBlocked,
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Silence, Diag.TlsOutcome.Silence).ToString());
+
+            // Сброс после ClientHello — штатный приём DPI (BlockKind.TcpReset).
+            // Отличить его от сброса мёртвого сервера нельзя, поэтому — блок.
+            Check("маршрут: сброс на оба имени -> TlsBlocked",
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Reset, Diag.TlsOutcome.Reset) == Diag.RouteKind.TlsBlocked,
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Reset, Diag.TlsOutcome.Reset).ToString());
+
+            // Адрес ответил не-TLS (порт 80, чужой протокол) — здесь нет TLS,
+            // и никакой обход этого не изменит.
+            Check("маршрут: ответил не-TLS -> DeadEndpoint",
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.NotTls, Diag.TlsOutcome.NotTls) == Diag.RouteKind.DeadEndpoint,
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.NotTls, Diag.TlsOutcome.NotTls).ToString());
+
+            // Собеседник закрыл соединение, не сказав ни байта: за портом нет TLS.
+            Check("маршрут: закрыл без ответа -> DeadEndpoint",
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Closed, Diag.TlsOutcome.Closed) == Diag.RouteKind.DeadEndpoint,
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Closed, Diag.TlsOutcome.Closed).ToString());
+
+            // Смешанный случай (тишина на своё, FIN на чужое) — тоже «нет TLS»:
+            // адрес жив и умеет закрывать, значит он не блокирует нас молча.
+            Check("маршрут: тишина + FIN -> DeadEndpoint",
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Silence, Diag.TlsOutcome.Closed) == Diag.RouteKind.DeadEndpoint,
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Silence, Diag.TlsOutcome.Closed).ToString());
+
+            // Alert и прочие отказы рукопожатия — не признак «здесь нет TLS»:
+            // поддельный alert тоже приём DPI. Остаётся блокировкой.
+            Check("маршрут: alert не делает адрес мёртвым",
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Failed, Diag.TlsOutcome.Failed) == Diag.RouteKind.TlsBlocked,
+                Diag.RouteProbe.Decide(true, Diag.TlsOutcome.Failed, Diag.TlsOutcome.Failed).ToString());
+
+            // Признаки обязаны распознаваться по исключениям так, как это
+            // реально приходит от SslStream: проверено на локальных слушателях.
+            System.Net.Sockets.SocketException timedOut = new System.Net.Sockets.SocketException(
+                (int)System.Net.Sockets.SocketError.TimedOut);
+            System.Net.Sockets.SocketException reset = new System.Net.Sockets.SocketException(
+                (int)System.Net.Sockets.SocketError.ConnectionReset);
+
+            Check("маршрут: таймаут опознаётся как тишина",
+                Diag.RouteProbe.Classify(new System.IO.IOException("Unable to read data from the transport connection.",
+                    timedOut)) == Diag.TlsOutcome.Silence, "10060");
+
+            Check("маршрут: сброс опознаётся как RST",
+                Diag.RouteProbe.Classify(new System.IO.IOException("Unable to read data from the transport connection.",
+                    reset)) == Diag.TlsOutcome.Reset, "10054");
+
+            Check("маршрут: FIN опознаётся как закрытие",
+                Diag.RouteProbe.Classify(new System.IO.IOException(
+                    "Received an unexpected EOF or 0 bytes from the transport stream.")) == Diag.TlsOutcome.Closed,
+                "unexpected EOF");
+
+            Check("маршрут: мусор вместо TLS опознаётся как не-TLS",
+                Diag.RouteProbe.Classify(new System.Security.Authentication.AuthenticationException(
+                    "Cannot determine the frame size or a corrupted frame was received.")) == Diag.TlsOutcome.NotTls,
+                "corrupted frame");
+
+            // Без текста UI покажет пустую строку, и человеку нечего будет делать.
+            Diag.RouteKind[] kinds =
+            {
+                Diag.RouteKind.Works, Diag.RouteKind.SniFilter, Diag.RouteKind.TlsBlocked,
+                Diag.RouteKind.DeadEndpoint, Diag.RouteKind.NoTcp
+            };
+
+            bool texts = true;
+            foreach (Diag.RouteKind k in kinds)
+                if (Diag.RouteProbe.Russian(k).Length == 0 || Diag.RouteProbe.Russian(k) == "не проверено")
+                    texts = false;
+
+            Check("маршрут: у всех пяти вердиктов есть русский текст", texts,
+                Diag.RouteProbe.Russian(Diag.RouteKind.TlsBlocked));
+
+            // Совет есть у проблем и пуст у «работает»: совет «всё хорошо»
+            // занимает на экране место, где должен быть вывод.
+            Check("маршрут: совет есть у проблем, у Works пустой",
+                Diag.RouteProbe.Suggest(Diag.RouteKind.NoTcp).Length > 0 &&
+                Diag.RouteProbe.Suggest(Diag.RouteKind.SniFilter).Length > 0 &&
+                Diag.RouteProbe.Suggest(Diag.RouteKind.TlsBlocked).Length > 0 &&
+                Diag.RouteProbe.Suggest(Diag.RouteKind.DeadEndpoint).Length > 0 &&
+                Diag.RouteProbe.Suggest(Diag.RouteKind.Works).Length == 0,
+                "ok");
+
+            // Совет при блоке по имени не должен отправлять в hosts: запись
+            // в hosts уводит на тот же зарезанный адрес, то есть делает хуже.
+            // То же для блока TLS целиком — там тоже режут имя, а не адрес.
+            string sniAdvice = Diag.RouteProbe.Suggest(Diag.RouteKind.SniFilter);
+            string tlsAdvice = Diag.RouteProbe.Suggest(Diag.RouteKind.TlsBlocked);
+
+            Check("маршрут: советы SniFilter и TlsBlocked не отправляют в hosts",
+                sniAdvice.IndexOf("hosts", StringComparison.OrdinalIgnoreCase) < 0 &&
+                tlsAdvice.IndexOf("hosts", StringComparison.OrdinalIgnoreCase) < 0,
+                sniAdvice + " / " + tlsAdvice);
+
+            // «Адрес не обслуживает TLS» — это не про обход: обходить нечего.
+            // Совет с «обходом» здесь отправил бы человека включать zapret там,
+            // где его включение ничего не меняет.
+            string deadAdvice = Diag.RouteProbe.Suggest(Diag.RouteKind.DeadEndpoint);
+            Check("маршрут: совет DeadEndpoint не зовёт обход",
+                deadAdvice.IndexOf("обход", StringComparison.OrdinalIgnoreCase) < 0 &&
+                deadAdvice.IndexOf("zapret", StringComparison.OrdinalIgnoreCase) < 0, deadAdvice);
+
+            string noTcpAdvice = Diag.RouteProbe.Suggest(Diag.RouteKind.NoTcp);
+            Check("маршрут: совет NoTcp зовёт туннель",
+                noTcpAdvice.IndexOf("туннель", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                noTcpAdvice.IndexOf("VPN", StringComparison.OrdinalIgnoreCase) >= 0, noTcpAdvice);
+
+            // Советы обязаны различаться: два одинаковых совета означают, что
+            // вердикты неразличимы по смыслу, и человеку они не помогают.
+            System.Collections.Generic.HashSet<string> advices =
+                new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+            bool distinct = true;
+            foreach (Diag.RouteKind k in kinds)
+                if (!advices.Add(Diag.RouteProbe.Suggest(k))) distinct = false;
+
+            Check("маршрут: советы всех пяти вердиктов различны", distinct,
+                string.Join(" | ", advices));
         }
 
         private static void TestCommandLine()
@@ -4773,6 +4953,119 @@ namespace AutoZapret.App
             Check("preflight: у проблем есть текст",
                 problems.TrueForAll(p => p.Title.Length > 0), problems.Count + " проблем");
 
+            // ---- TTL вне 0..255
+            //
+            // `--dpi-desync-ttl` winws читает как `(uint8_t)atoi()` (nfqws.c:2811),
+            // поэтому 300 молча становится 44. Проверка чистая, от системы не
+            // зависит, поэтому гоняем её до любых условий про движок.
+            int ttlValue;
+
+            Check("ttl: 120 в диапазоне",
+                AutoZapret.Zapret.Preflight.TtlInRange("120", out ttlValue) && ttlValue == 120,
+                "value=" + ttlValue);
+
+            Check("ttl: 0 в диапазоне",
+                AutoZapret.Zapret.Preflight.TtlInRange("0", out ttlValue) && ttlValue == 0,
+                "value=" + ttlValue);
+
+            Check("ttl: 255 в диапазоне",
+                AutoZapret.Zapret.Preflight.TtlInRange("255", out ttlValue) && ttlValue == 255,
+                "value=" + ttlValue);
+
+            Check("ttl: 256 вне диапазона",
+                !AutoZapret.Zapret.Preflight.TtlInRange("256", out ttlValue) && ttlValue == 256,
+                "value=" + ttlValue);
+
+            Check("ttl: 300 вне диапазона",
+                !AutoZapret.Zapret.Preflight.TtlInRange("300", out ttlValue) && ttlValue == 300,
+                "value=" + ttlValue);
+
+            Check("ttl: 300 превращается в 44",
+                AutoZapret.Zapret.Preflight.WrapTtl(300) == 44,
+                AutoZapret.Zapret.Preflight.WrapTtl(300).ToString());
+
+            Check("ttl: 255 не меняется",
+                AutoZapret.Zapret.Preflight.WrapTtl(255) == 255,
+                AutoZapret.Zapret.Preflight.WrapTtl(255).ToString());
+
+            Check("ttl: 256 превращается в 0",
+                AutoZapret.Zapret.Preflight.WrapTtl(256) == 0,
+                AutoZapret.Zapret.Preflight.WrapTtl(256).ToString());
+
+            // Отрицательное — синтаксис авто-TTL, а не TTL. Валидным не
+            // считается, но и разбор не ломает: winws сделает из -3 253.
+            Check("ttl: -3 не валидный TTL",
+                !AutoZapret.Zapret.Preflight.TtlInRange("-3", out ttlValue) && ttlValue == -3,
+                "value=" + ttlValue);
+
+            Check("ttl: -3 превращается в 253",
+                AutoZapret.Zapret.Preflight.WrapTtl(-3) == 253,
+                AutoZapret.Zapret.Preflight.WrapTtl(-3).ToString());
+
+            // `2:2-12` — выражение авто-TTL, а не число: проверка не должна
+            // ни считать его TTL, ни падать на нём.
+            Check("ttl: 2:2-12 не считается TTL",
+                !AutoZapret.Zapret.Preflight.TtlInRange("2:2-12", out ttlValue) &&
+                ttlValue == AutoZapret.Zapret.Preflight.NotANumber,
+                "value=" + ttlValue);
+
+            Check("ttl: пустое значение не роняет",
+                !AutoZapret.Zapret.Preflight.TtlInRange(null, out ttlValue), "ok");
+
+            // Текст предупреждения обязан называть ОБА числа: иначе человек
+            // не поймёт, что написано в конфиге и что реально уйдёт в пакет.
+            string ttlText = AutoZapret.Zapret.Preflight.TtlProblemText("--dpi-desync-ttl", "300");
+
+            Check("ttl: текст содержит исходное и итоговое число",
+                ttlText.IndexOf("300", StringComparison.Ordinal) >= 0 &&
+                ttlText.IndexOf("44", StringComparison.Ordinal) >= 0,
+                ttlText);
+
+            Check("ttl: для 120 текста нет",
+                AutoZapret.Zapret.Preflight.TtlProblemText("--dpi-desync-ttl", "120").Length == 0,
+                "ok");
+
+            Check("ttl: авто-TTL не считается проблемой",
+                AutoZapret.Zapret.Preflight.TtlProblemText("--dpi-desync-autottl", "2:2-12").Length == 0,
+                "ok");
+
+            // Синтетика: сам обход аргументов. Проверяем обе записи, которые
+            // понимает winws, и то, что предупреждение не блокер.
+            List<AutoZapret.Zapret.PreflightProblem> ttlArgsProblems =
+                AutoZapret.Zapret.Preflight.TtlProblems(
+                    new List<string> { "--dpi-desync-ttl=300", "--dpi-desync=fake" });
+
+            Check("ttl: --dpi-desync-ttl=300 даёт предупреждение",
+                ttlArgsProblems.Count == 1 && ttlArgsProblems[0].Code == "ttl-out-of-range",
+                ttlArgsProblems.Count + " шт.");
+
+            Check("ttl: предупреждение не блокер",
+                !AutoZapret.Zapret.Preflight.HasBlockers(ttlArgsProblems), "ok");
+
+            // `--dpi-desync-ttl 300` (через пробел) getopt_long принимает тоже,
+            // и значение приезжает отдельным токеном — без этого случая
+            // проверка молчала бы на таком наборе.
+            Check("ttl: значение через пробел найдено",
+                AutoZapret.Zapret.Preflight.TtlProblems(
+                    new List<string> { "--dpi-desync-ttl", "300" }).Count == 1, "ok");
+
+            Check("ttl: 120 через пробел не ругаем",
+                AutoZapret.Zapret.Preflight.TtlProblems(
+                    new List<string> { "--dpi-desync-ttl", "120" }).Count == 0, "ok");
+
+            Check("ttl: одна опция в двух профилях — одно предупреждение",
+                AutoZapret.Zapret.Preflight.TtlProblems(
+                    new List<string> { "--dpi-desync-ttl=300", "--new", "--dpi-desync-ttl=300" }).Count == 1,
+                "ok");
+
+            Check("ttl: ttl6 проверяется наравне",
+                AutoZapret.Zapret.Preflight.TtlProblems(
+                    new List<string> { "--dpi-desync-ttl6=999" }).Count == 1, "ok");
+
+            Check("ttl: null не роняет",
+                AutoZapret.Zapret.Preflight.TtlProblems(null).Count == 0, "ok");
+
+
             // ---- без движка проверка сообщает именно об этом и дальше не идёт
             if (!engine.Ready)
             {
@@ -4899,6 +5192,50 @@ namespace AutoZapret.App
 
                     Check("fooling: в каталоге есть стратегии с ts", tsStrategies > 0,
                         tsStrategies + " шт. из " + store.Count);
+                }
+
+                // ---- TTL в реальном каталоге
+                //
+                // Если в поставляемых стратегиях появится TTL вне 0..255, то
+                // написано в конфиге будет одно, а в пакет уйдёт другое — и
+                // виноватой окажется стратегия. Узнать об этом надо здесь,
+                // а не на живом провайдере.
+                if (store != null)
+                {
+                    int ttlOptions = 0;
+                    int ttlBad = 0;
+                    string firstBadTtl = "";
+
+                    foreach (AutoZapret.Zapret.Strategy s in store.All)
+                    {
+                        List<string> built;
+                        try { built = s.BuildArguments(engine.BuildPlaceholders("off")); }
+                        catch { continue; }
+
+                        if (built == null) continue;
+
+                        foreach (string a in built)
+                        {
+                            if (a == null) continue;
+                            if (a.IndexOf("--dpi-desync-ttl", StringComparison.Ordinal) < 0) continue;
+
+                            ttlOptions++;
+
+                            List<AutoZapret.Zapret.PreflightProblem> bad =
+                                AutoZapret.Zapret.Preflight.TtlProblems(new List<string> { a });
+
+                            if (bad.Count == 0) continue;
+
+                            ttlBad++;
+                            if (firstBadTtl.Length == 0) firstBadTtl = s.Id + ": " + bad[0].Title;
+                        }
+                    }
+
+                    Check("ttl: в каталоге нет TTL вне 0..255",
+                        ttlBad == 0,
+                        ttlBad == 0
+                            ? "TTL-опций " + ttlOptions + " из " + store.Count + " стратегий"
+                            : ttlBad + " плохих, первая: " + firstBadTtl);
                 }
 
                 // ---- fake-IP от VPN-туннеля: 198.18.0.0/15
@@ -7705,6 +8042,65 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// Подложная сеть VPN (`VpnService.setUnderlyingNetworks`): когда её
+        /// надо сообщать системе заново.
+        ///
+        /// Почему это проверяется на десктопе. Каждый вызов пересчитывает
+        /// маршруты и возможности VPN-сети для всех приложений, поэтому решение
+        /// принимает чистая функция, а её можно проверить здесь — файл
+        /// подключён ссылкой (см. `AutoZapret.csproj`).
+        ///
+        /// Чего здесь нет и быть не может: самого вызова `SetUnderlyingNetworks`
+        /// и обратного вызова `ConnectivityManager` — `Android.Net.Network` в
+        /// десктопной сборке не существует. Эти два места проверяются только
+        /// на телефоне.
+        ///
+        /// Проверяем ровно те случаи, на которых ошибаются: порядок, повторы,
+        /// null и «сеть ушла».
+        /// </summary>
+        private static void TestUnderlyingNetworks()
+        {
+            string[] a = { "100" };
+            string[] b = { "101" };
+
+            Check("подложная сеть: пусто → пусто — не обновляем",
+                !UnderlyingNetworks.ShouldUpdate(new string[0], new string[0]), "без изменений");
+
+            Check("подложная сеть: та же сеть — не обновляем",
+                !UnderlyingNetworks.ShouldUpdate(a, new[] { "100" }), "100 → 100");
+
+            Check("подложная сеть: другая сеть — обновляем",
+                UnderlyingNetworks.ShouldUpdate(a, b), "100 → 101");
+
+            // Порядок берётся из GetAllNetworks, а он произвольный. Сравнение
+            // по порядку дало бы пересчёт маршрутов на каждом событии.
+            Check("подложная сеть: порядок не важен",
+                !UnderlyingNetworks.ShouldUpdate(new[] { "100", "101" }, new[] { "101", "100" }),
+                "оба набора те же");
+
+            Check("подложная сеть: сеть пропала — обновляем",
+                UnderlyingNetworks.ShouldUpdate(new[] { "100", "101" }, a), "две → одна");
+
+            Check("подложная сеть: null → сеть — обновляем",
+                UnderlyingNetworks.ShouldUpdate(null, a), "неизвестно → 100");
+
+            // Сеть ушла — сказать системе обязательно: иначе VPN останется
+            // привязанным к мёртвой сети, и это «интернета нет» при живом Wi-Fi.
+            Check("подложная сеть: сеть → null — обновляем",
+                UnderlyingNetworks.ShouldUpdate(a, null), "100 → нет сети");
+
+            // null и пустой массив — одно и то же «сети нет». На этом держится
+            // «первое событие применяем всегда»: сравнивать не с чем.
+            Check("подложная сеть: null и пустой массив равны",
+                !UnderlyingNetworks.ShouldUpdate(null, new string[0]), "оба «нет»");
+
+            // GetAllNetworks может показать одну и ту же сеть дважды (обёртка и
+            // физический интерфейс). Повтор — не изменение.
+            Check("подложная сеть: повтор не считается изменением",
+                !UnderlyingNetworks.ShouldUpdate(new[] { "100", "100" }, a), "100, 100 → 100");
+        }
+
+        /// <summary>
         /// Счёт техник. Отдельно от счёта стратегий, потому что шкала другая,
         /// и есть ловушка, которую надо проверить: техника, которая НЕ
         /// применилась ни разу, но чьи цели открылись сами, не должна получать
@@ -8565,6 +8961,32 @@ namespace AutoZapret.App
         }
 
         /// <summary>
+        /// То же, но профиль по UDP-портам — так в конфигах задан QUIC
+        /// (`--filter-udp=443`). Отдельный вход, потому что TCP-профиль с
+        /// `udplen` ведёт себя совсем иначе (эта техника только для UDP), и
+        /// проверять одно на месте другого значит ничего не проверить.
+        /// </summary>
+        private static AutoZapret.Zapret.Strategy OneUdpProfileStrategy(string id, params string[] args)
+        {
+            AutoZapret.Zapret.Strategy strategy = new AutoZapret.Zapret.Strategy { Id = id, Name = id };
+
+            strategy.GlobalArgs.Add("--wf-udp=443");
+
+            AutoZapret.Zapret.StrategyProfile profile = new AutoZapret.Zapret.StrategyProfile
+            {
+                Name = id,
+                Label = "udp:443"
+            };
+
+            profile.Args.Add("--filter-udp=443");
+            profile.Args.AddRange(args);
+
+            strategy.Profiles.Add(profile);
+
+            return strategy;
+        }
+
+        /// <summary>
         /// Разбор конфигов winws в нашу модель (P10.5).
         ///
         /// Проверяем на НАСТОЯЩЕЙ стратегии из assets, а не на выдуманной:
@@ -8691,6 +9113,182 @@ namespace AutoZapret.App
                     u.IndexOf("не разбирает", StringComparison.Ordinal) >= 0),
                 string.Join(", ", alienCompat.Unsupported.ToArray()));
 
+            // ---- udplen и ipfrag: что ИСПОЛНЯЕМ, а что только ПОНИМАЕМ
+            //
+            // Обе группы нужны для QUIC, и обе раньше уходили в общий default
+            // («наш движок такую опцию не разбирает»). Общий ответ здесь
+            // бесполезен: из него не видно ни того, что udplen у нас ЕСТЬ (в
+            // своём виде), ни того, что фрагментации IP нет вовсе.
+            //
+            // Проверки идут ДО выхода по спискам: UDP-профилю с udplen списки
+            // целей не нужны (цели — порты), поэтому от `lists\` они не зависят.
+            //
+            // ВАЖНО про имена. В winws НЕТ опций `--dpi-desync-udplen` и
+            // `--dpi-desync-ipfrag2`: это РЕЖИМЫ `--dpi-desync=`. Позиция тоже
+            // называется раздельно — `--dpi-desync-ipfrag-pos-tcp` и `-udp`
+            // (проверено поиском литерала в winws.exe). Поэтому проверяем и
+            // настоящие имена, и «написанные по памяти»: вторые обязаны
+            // разобраться, но с указанием, как опция называется на самом деле.
+            AutoZapret.Zapret.Own.CompatResult udplenCompat =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneUdpProfileStrategy("test.udplen",
+                        "--dpi-desync=udplen",
+                        "--dpi-desync-udplen-increment=32"),
+                    placeholders);
+
+            AutoZapret.Zapret.Own.OwnProfile udplenProfile =
+                udplenCompat.Profiles.Count > 0 ? udplenCompat.Profiles.All[0] : null;
+
+            Check("совместимость: udplen стал техникой профиля",
+                udplenProfile != null &&
+                udplenProfile.Technique.Kind == AutoZapret.Zapret.Own.Technique.UdpLen,
+                udplenProfile == null ? "профиль выброшен" : udplenProfile.Technique.Describe());
+
+            Check("совместимость: профиль с udplen не выброшен",
+                udplenCompat.ProfilesUsable == 1, udplenCompat.Summary());
+
+            AutoZapret.Zapret.Own.ProfileUdpLen udplenModel =
+                udplenCompat.UdpLenMods.Count > 0 ? udplenCompat.UdpLenMods[0] : null;
+
+            Check("совместимость: --dpi-desync-udplen-increment разобран",
+                udplenModel != null && udplenModel.Increment == 32 && udplenModel.IncrementSet,
+                udplenModel == null ? "нет записи в модели" : udplenModel.Describe());
+
+            // Значение из конфига мы НЕ применяем (наш udplen — другое действие),
+            // и это обязано быть видно словами, а не только числом в модели.
+            Check("совместимость: udplen назван «исполняется иначе»",
+                udplenCompat.Unsupported.Exists(u =>
+                    u.StartsWith("udplen (", StringComparison.Ordinal) &&
+                    u.IndexOf("иначе", StringComparison.Ordinal) >= 0),
+                string.Join(", ", udplenCompat.Unsupported.ToArray()));
+
+            Check("совместимость: increment назван неподдержанным",
+                udplenCompat.Unsupported.Exists(u =>
+                    u.StartsWith("--dpi-desync-udplen-increment=32", StringComparison.Ordinal)),
+                string.Join(", ", udplenCompat.Unsupported.ToArray()));
+
+            // Режим, написанный как опция: `--dpi-desync-udplen=64`.
+            AutoZapret.Zapret.Own.CompatResult udplenAlias =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneUdpProfileStrategy("test.udplen-alias", "--dpi-desync-udplen=64"),
+                    placeholders);
+
+            AutoZapret.Zapret.Own.ProfileUdpLen udplenAliasModel =
+                udplenAlias.UdpLenMods.Count > 0 ? udplenAlias.UdpLenMods[0] : null;
+
+            Check("совместимость: --dpi-desync-udplen=64 разобран как increment",
+                udplenAliasModel != null && udplenAliasModel.Increment == 64,
+                udplenAliasModel == null
+                    ? udplenAlias.Summary()
+                    : udplenAlias.Summary() + " | " + udplenAliasModel.Describe());
+
+            Check("совместимость: у --dpi-desync-udplen названо настоящее имя",
+                udplenAlias.Unsupported.Exists(u =>
+                    u.StartsWith("--dpi-desync-udplen=64", StringComparison.Ordinal) &&
+                    u.IndexOf("--dpi-desync=udplen", StringComparison.Ordinal) >= 0),
+                string.Join(", ", udplenAlias.Unsupported.ToArray()));
+
+            // Фрагментация IP: разбираем позицию, но не исполняем.
+            AutoZapret.Zapret.Own.CompatResult fragCompat =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneProfileStrategy("test.ipfrag",
+                        "--dpi-desync=fake,ipfrag2",
+                        "--dpi-desync-ipfrag-pos-tcp=8",
+                        "--dpi-desync-ipfrag-pos-udp=16",
+                        "--dpi-desync-ipfrag-pos=24"),
+                    placeholders);
+
+            AutoZapret.Zapret.Own.ProfileFrag fragModel =
+                fragCompat.FragMods.Count > 0 ? fragCompat.FragMods[0] : null;
+
+            Check("совместимость: --dpi-desync=ipfrag2 разобран",
+                fragModel != null && fragModel.Second,
+                fragModel == null ? "нет записи в модели" : fragModel.Describe());
+
+            Check("совместимость: --dpi-desync-ipfrag-pos-tcp разобран",
+                fragModel != null && fragModel.PosTcp == 8,
+                fragModel == null ? "нет записи в модели" : fragModel.Describe());
+
+            Check("совместимость: --dpi-desync-ipfrag-pos-udp разобран",
+                fragModel != null && fragModel.PosUdp == 16,
+                fragModel == null ? "нет записи в модели" : fragModel.Describe());
+
+            Check("совместимость: --dpi-desync-ipfrag-pos (без семейства) разобран",
+                fragModel != null && fragModel.PosAny == 24,
+                fragModel == null ? "нет записи в модели" : fragModel.Describe());
+
+            Check("совместимость: профиль с ipfrag2 не выброшен",
+                fragCompat.ProfilesUsable == 1 && fragCompat.Dropped.Count == 0,
+                fragCompat.Summary());
+
+            Check("совместимость: ipfrag2 назван неподдержанным с причиной",
+                fragCompat.Unsupported.Exists(u =>
+                    u.IndexOf("ipfrag2", StringComparison.Ordinal) >= 0 &&
+                    u.IndexOf("фрагментац", StringComparison.Ordinal) >= 0),
+                string.Join(", ", fragCompat.Unsupported.ToArray()));
+
+            // Позиция не кратна 8 — winws такую не примет вовсе (nfqws.c:2970).
+            // Ловить это ДО запуска дешевле, чем объяснять «стратегия не помогла».
+            AutoZapret.Zapret.Own.CompatResult fragBadPos =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneProfileStrategy("test.ipfrag-bad",
+                        "--dpi-desync=fake,ipfrag2",
+                        "--dpi-desync-ipfrag-pos-tcp=9"),
+                    placeholders);
+
+            Check("совместимость: позиция фрагментации не кратна 8 названа",
+                fragBadPos.Unsupported.Exists(u =>
+                    u.StartsWith("--dpi-desync-ipfrag-pos-tcp=9", StringComparison.Ordinal) &&
+                    u.IndexOf("кратна 8", StringComparison.Ordinal) >= 0),
+                string.Join(", ", fragBadPos.Unsupported.ToArray()));
+
+            // Профиль, где фрагментация — ЕДИНСТВЕННАЯ техника, исполнять нечем.
+            // Держать его в наборе нельзя: в работе он молча пропускал бы
+            // пакеты, а в отчёте считался бы исполнённым.
+            AutoZapret.Zapret.Own.CompatResult fragOnly =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneProfileStrategy("test.ipfrag-only",
+                        "--dpi-desync=ipfrag2",
+                        "--dpi-desync-ipfrag-pos-tcp=8"),
+                    placeholders);
+
+            Check("совместимость: профиль «только ipfrag2» выброшен с причиной",
+                fragOnly.ProfilesUsable == 0 &&
+                fragOnly.Dropped.Exists(d => d.IndexOf("фрагментац", StringComparison.Ordinal) >= 0),
+                fragOnly.Dropped.Count > 0
+                    ? string.Join(", ", fragOnly.Dropped.ToArray())
+                    : fragOnly.Summary());
+
+            // udplen в TCP-профиле: winws такую комбинацию не примет (udplen
+            // существует только для UDP), а у нас она молчала бы.
+            AutoZapret.Zapret.Own.CompatResult udplenTcp =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneProfileStrategy("test.udplen-tcp", "--dpi-desync=udplen"),
+                    placeholders);
+
+            Check("совместимость: udplen в TCP-профиле не выдаёт себя за рабочий",
+                udplenTcp.ProfilesUsable == 0, udplenTcp.Summary());
+
+            // `--dpi-desync-split-seqovl-pattern` есть в движке и в наших
+            // стратегиях (flowseal.general и родня). Мы исполняем seqovl, но
+            // заполняем перекрытие своим фейком — и говорим это словами, а не
+            // голым именем опции.
+            AutoZapret.Zapret.Own.CompatResult seqovlCompat =
+                AutoZapret.Zapret.Own.WinwsCompat.Parse(
+                    OneProfileStrategy("test.seqovl",
+                        "--dpi-desync=multisplit",
+                        "--dpi-desync-split-seqovl=681",
+                        "--dpi-desync-split-seqovl-pattern=0x00010203"),
+                    placeholders);
+
+            Check("совместимость: seqovl разобран, шаблон назван с причиной",
+                seqovlCompat.ProfilesUsable == 1 &&
+                seqovlCompat.Profiles.All[0].Technique.Overlap == 681 &&
+                seqovlCompat.Unsupported.Exists(u =>
+                    u.StartsWith("--dpi-desync-split-seqovl-pattern", StringComparison.Ordinal) &&
+                    u.IndexOf("своим фейком", StringComparison.Ordinal) >= 0),
+                string.Join(", ", seqovlCompat.Unsupported.ToArray()));
+
             if (compat.ListsMissing)
             {
                 Check("совместимость: без списков отказ внятный",
@@ -8752,6 +9350,28 @@ namespace AutoZapret.App
             Check("совместимость: одиночный fake разобран",
                 fakeOnly.Prefix.Contains(AutoZapret.Zapret.Own.Technique.Fake),
                 fakeOnly.Describe());
+
+            // Псевдонимы winws: `fakeddisorder` — это DESYNC_FAKEDDISORDER, то
+            // есть разрез с обратным порядком кусков, а не «неизвестная
+            // техника». Пока их не было, стратегия с одиночным
+            // `--dpi-desync=fakeddisorder` оставалась без техники вовсе (а до
+            // этого получала split по умолчанию — тоже не то, что просили).
+            // Проверяем на строке, а не на каталоге: наборы меняются.
+            List<string> aliasUnsupported;
+            AutoZapret.Zapret.Own.TechniqueOptions disorder =
+                AutoZapret.Zapret.Own.WinwsCompat.ParseTechnique("fakeddisorder", out aliasUnsupported);
+
+            Check("совместимость: fakeddisorder разобран как multidisorder",
+                disorder.Kind == AutoZapret.Zapret.Own.Technique.MultiDisorder,
+                disorder.Describe());
+
+            AutoZapret.Zapret.Own.TechniqueOptions split2 =
+                AutoZapret.Zapret.Own.WinwsCompat.ParseTechnique("fake,split2", out aliasUnsupported);
+
+            Check("совместимость: split2 разобран как multisplit",
+                split2.Kind == AutoZapret.Zapret.Own.Technique.MultiSplit &&
+                split2.Prefix.Contains(AutoZapret.Zapret.Own.Technique.Fake),
+                split2.Describe());
 
             // `--dpi-desync-any-protocol` есть в конфигах — обязан доехать до модели
             bool anyProtocol = false;
@@ -8839,6 +9459,17 @@ namespace AutoZapret.App
 
                 if (sampleCompat.ProfilesUsable == 0)
                     samplesBroken.Add(id + ": " + sampleCompat.Summary());
+
+                // Новые ветки (udplen, ipfrag) не имеют права выбросить профиль
+                // из настоящей стратегии: в каталоге v1 таких техник нет вовсе.
+                // Если профиль пропал по нашей причине — это наша ошибка, а не
+                // свойство данных.
+                foreach (string dropped in sampleCompat.Dropped)
+                {
+                    if (dropped.IndexOf("фрагментац", StringComparison.Ordinal) >= 0 ||
+                        dropped.IndexOf("udplen", StringComparison.OrdinalIgnoreCase) >= 0)
+                        samplesBroken.Add(id + ": выброшен " + dropped);
+                }
             }
 
             if (samplesChecked == 0)
@@ -8852,6 +9483,41 @@ namespace AutoZapret.App
                     samplesBroken.Count == 0
                         ? samplesChecked + " шт. разобрано"
                         : string.Join("; ", samplesBroken.ToArray()));
+            }
+
+            // ---- каталог v1 целиком: «исполнимых» не стало меньше
+            //
+            // Ветки udplen/ipfrag добавляют в разбор новые имена техник, и
+            // главный риск здесь — не «не разобралось новое», а «съело старое»:
+            // опечатка в условии или новый return null уносит профили у
+            // стратегий, которые к udplen отношения не имеют.
+            //
+            // 136 — это сколько стратегий v1 разбиралось в исполнимые до этих
+            // веток (проверено `--own-compat` до и после). Нижняя граница, а не
+            // равенство: набор может вырасти, и это не повод краснеть.
+            if (!Directory.Exists(Paths.EngineListsDir))
+            {
+                Skip("совместимость: каталог v1 не стал хуже", "engine\\lists не установлен");
+            }
+            else
+            {
+                int catalogUsable = 0, catalogTotal = 0;
+
+                foreach (AutoZapret.Zapret.Strategy each in store.All)
+                {
+                    if (string.Equals(each.Engine, "v2", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    catalogTotal++;
+
+                    AutoZapret.Zapret.Own.CompatResult catalogCompat =
+                        AutoZapret.Zapret.Own.WinwsCompat.Parse(each, placeholders);
+
+                    if (catalogCompat.Ok) catalogUsable++;
+                }
+
+                Check("совместимость: каталог v1 не стал хуже",
+                    catalogUsable >= 136,
+                    catalogUsable + " из " + catalogTotal + " (было 136)");
             }
         }
 
@@ -9541,18 +10207,28 @@ namespace AutoZapret.App
             int[] order = AutoZapret.Proxy.PortPlan.Attempts(0);
 
             Check("порты: без памяти 443 первым, 80 вторым",
-                order.Length == 2 && order[0] == 443 && order[1] == 80,
+                order.Length >= 2 && order[0] == 443 && order[1] == 80,
                 string.Join(",", order));
 
-            // Главное свойство: перебор КОНЕЧЕН. После 443 идёт 80, после 80 —
-            // конец (0). Без этого «оба порта отказали» превращалось бы в
-            // бесконечный цикл на каждое соединение.
+            // Главное свойство: перебор КОНЕЧЕН. Цепочка After() идёт по полному
+            // порядку и обязана закончиться нулём, а не вернуться к первому
+            // порту: иначе «все порты отказали» стало бы бесконечным циклом на
+            // каждое соединение.
             int afterTls = AutoZapret.Proxy.PortPlan.After(443);
-            int afterPlain = AutoZapret.Proxy.PortPlan.After(afterTls);
+            int afterPlain = AutoZapret.Proxy.PortPlan.After(80);
+
+            int steps = 0;
+            int walk = afterTls;
+
+            while (walk != 0 && steps < 32)
+            {
+                walk = AutoZapret.Proxy.PortPlan.After(walk);
+                steps++;
+            }
 
             Check("порты: перебор заканчивается, а не ходит по кругу",
-                afterTls == 80 && afterPlain == 0,
-                "443 -> " + afterTls + " -> " + afterPlain);
+                afterTls == 80 && afterPlain != 0 && afterPlain != 443 && walk == 0,
+                "443 -> " + afterTls + " -> " + afterPlain + " -> ... -> " + walk + " (" + steps + " шагов)");
 
             Check("порты: на 80 TLS не поднимаем",
                 !AutoZapret.Proxy.PortPlan.UsesTls(80) &&
@@ -9570,7 +10246,7 @@ namespace AutoZapret.App
                 AutoZapret.Proxy.PortPlan.Remembered());
 
             Check("порты: запомненный 80 идёт первым, 443 остаётся вторым",
-                remembered.Length == 2 && remembered[0] == 80 && remembered[1] == 443,
+                remembered.Length >= 2 && remembered[0] == 80 && remembered[1] == 443,
                 string.Join(",", remembered));
 
             AutoZapret.Proxy.PortPlan.Reset();
@@ -9622,6 +10298,206 @@ namespace AutoZapret.App
                 uri == null ? error : uri.ToString());
 
             AutoZapret.Proxy.PortPlan.Reset();
+        }
+
+        /// <summary>
+        /// Порты Cloudflare в плане перебора.
+        ///
+        /// Основание — документация Cloudflare «Network ports»
+        /// (developers.cloudflare.com/fundamentals/reference/network-ports/):
+        /// HTTPS 443/2053/2083/2087/2096/8443, HTTP 80/8080/8880/2052/2082/2086/2095.
+        /// На нашей сети альтернативные порты не измерялись, поэтому проверяем
+        /// не «работает ли 2053», а правила: состав списка, порядок, отсутствие
+        /// дублей, потолок длины и семейство транспорта.
+        ///
+        /// Семейство важнее порядка: TLS на 8080 превращает рабочий порт в
+        /// «апгрейд не удался», и снаружи это выглядит как «провайдер режет
+        /// всё», а не как наша ошибка.
+        /// </summary>
+        private static void TestCloudflarePorts()
+        {
+            AutoZapret.Proxy.PortPlan.Reset();
+
+            int[] all = AutoZapret.Proxy.PortPlan.AllPorts();
+
+            // Тринадцать, а не двенадцать: 6 HTTPS + 7 HTTP по документации.
+            int[] expected =
+            {
+                443, 2053, 2083, 2087, 2096, 8443,
+                80, 8080, 8880, 2052, 2082, 2086, 2095
+            };
+
+            bool allPresent = all.Length == expected.Length;
+            string missing = "";
+
+            foreach (int port in expected)
+            {
+                if (Array.IndexOf(all, port) >= 0) continue;
+
+                allPresent = false;
+                missing += port + " ";
+            }
+
+            Check("порты: AllPorts знает все порты Cloudflare",
+                allPresent,
+                allPresent ? all.Length + " шт." : "нет: " + missing + "(всего " + all.Length + ")");
+
+            bool noDupes = true;
+
+            for (int i = 0; i < all.Length; i++)
+                for (int j = i + 1; j < all.Length; j++)
+                    if (all[i] == all[j]) noDupes = false;
+
+            Check("порты: в AllPorts нет дублей", noDupes, string.Join(",", all));
+
+            // Порядок не «по возрастанию номера»: 2052 меньше 2053, но открытый
+            // транспорт всегда идёт после защищённого. Первыми — 443 и 80,
+            // потому что именно они чаще всего открыты.
+            Check("порты: AllPorts идёт по вероятности, а не по номеру",
+                all.Length > 3 && all[0] == 443 && all[1] == 80 &&
+                AutoZapret.Proxy.PortPlan.UsesTls(all[2]) &&
+                !AutoZapret.Proxy.PortPlan.UsesTls(all[all.Length - 1]),
+                string.Join(",", all));
+
+            Check("порты: Cloudflare узнаётся по номеру",
+                AutoZapret.Proxy.PortPlan.IsCloudflarePort(443) &&
+                AutoZapret.Proxy.PortPlan.IsCloudflarePort(2053) &&
+                AutoZapret.Proxy.PortPlan.IsCloudflarePort(2095) &&
+                !AutoZapret.Proxy.PortPlan.IsCloudflarePort(1234) &&
+                !AutoZapret.Proxy.PortPlan.IsCloudflarePort(0),
+                "443/2053/2095 — да, 1234/0 — нет");
+
+            // TLS только у HTTPS-семейства. 8443 — TLS, 8080 — нет, и это
+            // разные ветки кода: SslStream либо поднимается, либо нет.
+            int[] tlsPorts = { 443, 2053, 2083, 2087, 2096, 8443 };
+
+            bool tlsOk = true;
+            string tlsBad = "";
+
+            foreach (int port in all)
+            {
+                bool want = Array.IndexOf(tlsPorts, port) >= 0;
+
+                if (AutoZapret.Proxy.PortPlan.UsesTls(port) == want) continue;
+
+                tlsOk = false;
+                tlsBad += port + " ";
+            }
+
+            Check("порты: TLS только на 443/2053/2083/2087/2096/8443",
+                tlsOk, tlsOk ? "ok" : "не то: " + tlsBad);
+
+            // ---- порядок перебора: память → 443 → 80 → альтернативы
+            int[] rememberedCases = { 443, 80, 2053, 2083, 2096, 8443, 8080, 2095 };
+
+            bool firstOk = true, uniqueOk = true, baseOk = true, capOk = true, narrowOk = true;
+            string detail = "";
+
+            foreach (int remembered in rememberedCases)
+            {
+                int[] list = AutoZapret.Proxy.PortPlan.Attempts(remembered);
+
+                if (list.Length == 0 || list[0] != remembered)
+                {
+                    firstOk = false;
+                    detail += remembered + ":не первым ";
+                }
+
+                if (CountOf(list, remembered) != 1)
+                {
+                    uniqueOk = false;
+                    detail += remembered + ":повтор ";
+                }
+
+                if (Array.IndexOf(list, 443) < 0 || Array.IndexOf(list, 80) < 0)
+                {
+                    baseOk = false;
+                    detail += remembered + ":нет 443/80 ";
+                }
+
+                if (list.Length > AutoZapret.Proxy.PortPlan.MaxAttempts)
+                {
+                    capOk = false;
+                    detail += remembered + ":длина " + list.Length + " ";
+                }
+
+                if (list.Length >= all.Length)
+                {
+                    narrowOk = false;
+                    detail += remembered + ":весь список ";
+                }
+            }
+
+            Check("порты: помненный порт идёт первым", firstOk, firstOk ? "ok" : detail);
+            Check("порты: помненный порт не повторяется", uniqueOk, uniqueOk ? "ok" : detail);
+            Check("порты: в переборе всегда есть 443 и 80", baseOk, baseOk ? "ok" : detail);
+
+            // Потолок — условие ожидания, а не косметика: 13 портов по 8 с это
+            // 104 с «соединение…», и человек считает прокси сломанным.
+            Check("порты: перебор не длиннее " + AutoZapret.Proxy.PortPlan.MaxAttempts + " портов",
+                capOk, capOk ? "ok" : detail);
+
+            Check("порты: рабочий перебор короче полного списка (не все 13 сразу)",
+                narrowOk, narrowOk ? "ok" : detail);
+
+            // Чужой номер в аргументе — не память, а мусор: план обязан
+            // начать с 443, а не пытаться соединиться с 1234.
+            int[] junk = AutoZapret.Proxy.PortPlan.Attempts(1234);
+
+            Check("порты: чужой порт в памяти игнорируется",
+                junk.Length >= 2 && junk[0] == 443 && junk[1] == 80 &&
+                Array.IndexOf(junk, 1234) < 0,
+                string.Join(",", junk));
+
+            int[] none = AutoZapret.Proxy.PortPlan.Attempts(0);
+
+            Check("порты: без памяти 443 → 80 → альтернативы",
+                none.Length >= 3 && none[0] == 443 && none[1] == 80 &&
+                AutoZapret.Proxy.PortPlan.UsesTls(none[2]) &&
+                CountOf(none, 443) == 1 && CountOf(none, 80) == 1,
+                string.Join(",", none));
+
+            // ---- срок годности памяти
+            DateTime now = DateTime.UtcNow;
+
+            Check("порты: память о порте живёт 180 с, но не дольше",
+                AutoZapret.Proxy.PortPlan.IsFresh(now.AddSeconds(-179), now) &&
+                AutoZapret.Proxy.PortPlan.IsFresh(now.AddSeconds(-180), now) &&
+                !AutoZapret.Proxy.PortPlan.IsFresh(now.AddSeconds(-181), now) &&
+                !AutoZapret.Proxy.PortPlan.IsFresh(DateTime.MinValue, now),
+                "179 с — да, 181 с — нет");
+
+            // ---- память и сброс на альтернативном порту
+            AutoZapret.Proxy.PortPlan.Remember(2053);
+
+            bool rememberedAlt = AutoZapret.Proxy.PortPlan.Remembered() == 2053;
+
+            AutoZapret.Proxy.PortPlan.Remember(1234);
+
+            Check("порты: альтернативный порт запоминается, чужой — нет",
+                rememberedAlt && AutoZapret.Proxy.PortPlan.Remembered() == 2053,
+                AutoZapret.Proxy.PortPlan.Remembered().ToString());
+
+            AutoZapret.Proxy.PortPlan.Reset();
+
+            Check("порты: сброс очищает память об альтернативном порте",
+                AutoZapret.Proxy.PortPlan.Remembered() == 0 &&
+                AutoZapret.Proxy.PortPlan.Attempts(
+                    AutoZapret.Proxy.PortPlan.Remembered())[0] == 443,
+                "443");
+
+            AutoZapret.Proxy.PortPlan.Reset();
+        }
+
+        /// <summary>Сколько раз порт встречается в списке (для проверки дублей).</summary>
+        private static int CountOf(int[] list, int port)
+        {
+            int count = 0;
+
+            foreach (int item in list)
+                if (item == port) count++;
+
+            return count;
         }
 
         /// <summary>

@@ -26,7 +26,10 @@ $checked = 0
 # Каталоги, которые не проверяем: чужой код, артефакты сборки
 $skipDirs = @('bin', 'obj', 'publish', 'refs', 'engine', 'data', '.git', 'stage', 'lib')
 
-$textExtensions = @('.cs', '.js', '.html', '.css', '.json', '.md', '.ps1', '.cmd', '.bat', '.yml', '.yaml', '.txt', '.xml', '.csproj')
+# .sh здесь обязателен. Без него shell-скрипты не проверялись ВООБЩЕ:
+# ни BOM, ни UTF-8, ни переводы строк. Файл, целиком записанный на CRLF,
+# выглядел «нормальным», а на роутере давал `$'\r': command not found`.
+$textExtensions = @('.cs', '.js', '.html', '.css', '.json', '.md', '.ps1', '.cmd', '.bat', '.sh', '.yml', '.yaml', '.txt', '.xml', '.csproj')
 
 function Fail([string]$message) {
     Write-Host "[FAIL] $message" -ForegroundColor Red
@@ -50,7 +53,29 @@ $files = Get-ChildItem -Recurse -File | Where-Object {
         if ($p -in $skipDirs) { $skip = $true; break }
     }
 
-    -not $skip -and $textExtensions -contains $_.Extension.ToLowerInvariant()
+    if ($skip) { return $false }
+
+    if ($textExtensions -contains $_.Extension.ToLowerInvariant()) { return $true }
+
+    # Shell-скрипты БЕЗ расширения. В OpenWrt это норма: служба лежит в
+    # `etc/init.d/autozapret`, хук — в `etc/hotplug.d/iface/90-autozapret`,
+    # и расширения у них нет. Без этой ветки самый важный файл (сама служба)
+    # не проверялся вовсе: ни BOM, ни UTF-8, ни переводы строк, ни бит
+    # исполнения — а именно он первым сломается на роутере.
+    #
+    # Признак — shebang в первых двух байтах. Читаем только начало файла.
+    if ($_.Length -lt 2) { return $false }
+
+    try {
+        $head = New-Object byte[] 2
+        $fs = [System.IO.File]::OpenRead($_.FullName)
+        try { [void]$fs.Read($head, 0, 2) } finally { $fs.Dispose() }
+
+        return ($head[0] -eq 0x23 -and $head[1] -eq 0x21)   # "#!"
+    }
+    catch {
+        return $false
+    }
 }
 
 Write-Host "== кодировки и переводы строк =="
@@ -135,6 +160,26 @@ foreach ($file in $files) {
         continue
     }
 
+    # .sh: ЛЮБОЙ CRLF — ошибка, а не «допустимая примесь».
+    #
+    # В общей ветке ниже допускается до 5% «другого» перевода строк, и файл,
+    # целиком записанный на CRLF, проходил её насквозь (lfOnly = 0, смеси нет).
+    # А ломается именно он: bash на роутере или в Linux читает `\r` как часть
+    # команды и отвечает `$'\r': command not found` — то есть «нет такого файла»,
+    # хотя файл на месте и `bash -n` на нём молчит.
+    if ($ext -eq '.sh') {
+        if (-not $isValidUtf8) {
+            Fail ("{0}: невалидный UTF-8 — shell прочитает байты как есть" -f $rel)
+            continue
+        }
+
+        if ($crlf -gt 0) {
+            Fail ("{0}: {1} строк с CRLF. Shell требует LF: с `\r` команда не найдётся" -f $rel, $crlf)
+        }
+
+        continue
+    }
+
     # всё остальное: UTF-8 обязателен
     if (-not $isValidUtf8) {
         Fail ("{0}: невалидный UTF-8 — скорее всего часть файла в cp1251" -f $rel)
@@ -169,11 +214,17 @@ Write-Host ("проверено файлов: {0}, проблем: {1}" -f $chec
 $git = Get-Command git -ErrorAction SilentlyContinue
 
 if ($git) {
+    # Не только `*.sh`: в OpenWrt служба и хук лежат БЕЗ расширения
+    # (`etc/init.d/autozapret`, `etc/hotplug.d/iface/90-autozapret`), и
+    # проверка «есть ли бит исполнения» их пропускала. А без бита после
+    # клона `/etc/init.d/autozapret start` отвечает «Permission denied» —
+    # и это выглядит как «пакет битый», а не как «режим файла не тот».
     $shellFiles = @(& git ls-files '*.sh' 2>$null)
+    $shellFiles += @(& git ls-files 'openwrt/files/etc/init.d/*' 2>$null)
+    $shellFiles += @(& git ls-files 'openwrt/files/etc/hotplug.d/*' 2>$null)
+    $shellFiles = @($shellFiles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
 
     foreach ($rel in $shellFiles) {
-        if ([string]::IsNullOrWhiteSpace($rel)) { continue }
-
         $entry = & git ls-files -s -- $rel 2>$null
 
         if ($entry -and $entry -notmatch '^100755') {
@@ -183,6 +234,79 @@ if ($git) {
 
     if ($shellFiles.Count -gt 0 -and $problems -eq 0) {
         Ok ("shell-скриптов исполняемых: {0}" -f $shellFiles.Count)
+    }
+}
+
+# ------------------------------------------------------------ синтаксис shell
+#
+# `bash -n` ловит опечатки, которые иначе всплывут только на роутере или в
+# Linux. Уже случалось: `$_19` вместо `${19}` читается как переменная с именем
+# `_19`, и проверка архитектуры падала с `arithmetic syntax error` — на живой
+# прошивке, а не при разработке.
+#
+# ГДЕ БРАТЬ bash. `where bash` на Windows отдаёт WSL-лончер
+# (`C:\Windows\System32\bash.exe`), а он получает путь в Linux, где диска `E:`
+# нет, и отвечает `No such file or directory` — то есть проверка объявляет
+# синтаксическую ошибку на правильном файле. Нужен Git Bash: он понимает пути
+# Windows. Путь передаём в ПРЯМЫХ слешах — для bash обратный слеш это escape.
+#
+# Если Git Bash нет — это [skip], а не провал: не у всех он есть, и краснеть
+# из-за отсутствия инструмента нельзя (правило проекта «нет файла ≠ нет движка»).
+
+$gitBash = Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'
+
+if (-not (Test-Path $gitBash)) {
+    $gitBash = Join-Path ${env:ProgramFiles(x86)} 'Git\bin\bash.exe'
+}
+
+$shellForSyntax = @()
+
+if ($git) {
+    $shellForSyntax = @(& git ls-files '*.sh' 2>$null) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+}
+
+if ($shellForSyntax.Count -eq 0) {
+    # нечего проверять — молчим, чтобы не плодить строк
+}
+elseif (-not (Test-Path $gitBash)) {
+    Ok ("синтаксис shell: skip, нет Git Bash ({0} файлов)" -f $shellForSyntax.Count)
+}
+else {
+    $syntaxBad = 0
+
+    # $ErrorActionPreference = 'Stop' в начале файла превращает stderr внешней
+    # программы в terminating error: bash пишет «syntax error» в stderr, и
+    # PowerShell роняет ВЕСЬ скрипт на первой же ошибке вместо того, чтобы
+    # показать [FAIL]. Проверка при этом выглядит «прошла», хотя не отработала.
+    # Ровно та грабля, что записана для `git clone` — глушим на время вызова.
+    $savedEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+
+    try {
+        foreach ($rel in $shellForSyntax) {
+            $abs = (Join-Path $root $rel) -replace '\\', '/'
+
+            if (-not (Test-Path -LiteralPath (Join-Path $root $rel))) {
+                # файл в индексе, но не на диске — это отдельная проблема, не наша
+                continue
+            }
+
+            $err = & $gitBash -n $abs 2>&1
+            $bashCode = $LASTEXITCODE
+
+            if ($bashCode -ne 0) {
+                $syntaxBad++
+                $first = @($err | ForEach-Object { "$_" }) | Select-Object -First 1
+                Fail ("{0}: синтаксическая ошибка shell — {1}" -f $rel, $first)
+            }
+        }
+    }
+    finally {
+        $ErrorActionPreference = $savedEap
+    }
+
+    if ($syntaxBad -eq 0) {
+        Ok ("синтаксис shell: {0} файлов" -f $shellForSyntax.Count)
     }
 }
 

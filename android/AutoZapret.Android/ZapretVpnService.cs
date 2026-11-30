@@ -118,6 +118,30 @@ namespace AutoZapret.Android
         private Thread _hevLogThread;
         private volatile bool _running;
 
+        /// <summary>
+        /// Какой набор подложных сетей мы объявили системе в последний раз.
+        /// null — ещё не объявляли (или объявили null), тогда первое событие
+        /// применяется всегда.
+        /// </summary>
+        private global::Android.Net.Network[] _underlying;
+
+        /// <summary>
+        /// Слежение за физическими сетями. null — не зарегистрировано, и тогда
+        /// подложную сеть мы не задаём вовсе (см. `StartUnderlyingWatch`).
+        /// </summary>
+        private UnderlyingNetworkCallback _underlyingWatch;
+
+        /// <summary>Менеджер сетей — чтобы не искать сервис на каждое событие.</summary>
+        private global::Android.Net.ConnectivityManager _connectivity;
+
+        /// <summary>
+        /// Защищает `_underlying` и вызов `SetUnderlyingNetworks` от гонки с
+        /// остановкой: событие о смене сети приходит из потока
+        /// `ConnectivityManager` и может прийти ровно в тот момент, когда мы
+        /// закрываем туннель.
+        /// </summary>
+        private readonly object _underlyingLock = new object();
+
         public static bool IsRunning { get; private set; }
 
         /// <summary>
@@ -418,39 +442,52 @@ namespace AutoZapret.Android
             // него по кругу, и дочерний byedpi получает
             // `connect: Connection timed out` на настоящий адрес, хотя наш
             // прокси в том же UID качает мегабайты.
-            try
+            //
+            // ПОЧЕМУ НАБОР, А НЕ ОДНА СЕТЬ. `setUnderlyingNetworks` принимает
+            // массив в порядке убывания предпочтения (так в документации).
+            // Телефон держит Wi-Fi и мобильную одновременно, и назвать одну из
+            // них — значит соврать про метрованность, когда трафик пойдёт по
+            // другой. Набор честнее: система сама возьмёт первую живую.
+            //
+            // ПОЧЕМУ СЛЕЖЕНИЕ ЗАВЕДЕНО ДО Establish. Между Establish и первым
+            // событием ConnectivityManager система считает VPN сетью без
+            // подложки, и смена сети в этот момент потерялась бы: мы остались
+            // бы с набором, которого уже нет. Снаружи это «интернета нет» при
+            // живом Wi-Fi.
+            bool watch = StartUnderlyingWatch();
+
+            if (watch)
             {
-                global::Android.Net.ConnectivityManager cm =
-                    GetSystemService(ConnectivityService) as global::Android.Net.ConnectivityManager;
+                global::Android.Net.Network[] physical =
+                    NetworkBinding.PhysicalNetworks(this).ToArray();
 
-                global::Android.Net.Network physical = PickPhysicalNetwork(cm);
+                builder.SetUnderlyingNetworks(physical);
 
-                if (physical != null)
-                {
-                    builder.SetUnderlyingNetworks(new[] { physical });
-                    LogLine("подложная сеть выбрана (не VPN)");
-
-                    // BindProcessToNetwork здесь НЕ вызываем, и это важно.
-                    //
-                    // Пробовали: привязка процесса к физической сети чинит
-                    // дочерний движок (YouTube через прокси даёт 975 КБ под
-                    // VPN), но отрезает сам VPN-сервис от его же туннеля —
-                    // страница в браузере перестаёт загружаться вовсе
-                    // (чёрный экран без ошибки). Процессу нужны ОБА пути:
-                    // tun для hev и физическая сеть для движка.
-                    //
-                    // Поэтому выбор сети делаем только для движка — через его
-                    // собственный флаг -I, а не привязкой процесса.
-                }
-                else
-                {
-                    LogLine("ВНИМАНИЕ: физическая сеть не найдена, UnderlyingNetworks не задан");
-                }
+                LogLine(physical.Length == 0
+                    ? "подложной сети нет (ни Wi-Fi, ни мобильной) — сообщаю это системе"
+                    : "подложная сеть: " + NetworkBinding.DescribeNetworks(this, physical));
             }
-            catch (Exception ex)
+            else
             {
-                LogLine("UnderlyingNetworks: " + ex.GetType().Name);
+                // Слежение не завелось — подложную сеть НЕ задаём вовсе. null
+                // означает «VPN использует сеть по умолчанию, система сама за
+                // ней следит»: это хуже точного набора (метрованность и учёт
+                // трафика останутся неточными), но безопаснее зафиксированного
+                // набора без слежения — тот оставил бы VPN привязанным к
+                // ушедшей сети.
+                LogLine("ВНИМАНИЕ: слежение за сетями недоступно — подложную сеть решает система");
             }
+
+            // BindProcessToNetwork здесь НЕ вызываем, и это важно.
+            //
+            // Пробовали: привязка процесса к физической сети чинит дочерний
+            // движок (YouTube через прокси даёт 975 КБ под VPN), но отрезает
+            // сам VPN-сервис от его же туннеля — страница в браузере перестаёт
+            // загружаться вовсе (чёрный экран без ошибки). Процессу нужны ОБА
+            // пути: tun для hev и физическая сеть для движка.
+            //
+            // Поэтому выбор сети делаем только для движка — через его
+            // собственный флаг -I, а не привязкой процесса.
 
             // IPv6 — целиком в туннель, но только если он в этой сети есть.
             // Без маршрута `::/0` весь IPv6-трафик приложений идёт мимо
@@ -507,10 +544,18 @@ namespace AutoZapret.Android
             if (_tun == null)
             {
                 LogLine("VPN не разрешён системой");
+                StopUnderlyingWatch();
                 _proxy.Stop();
                 StopSelf();
                 return;
             }
+
+            // Теперь, когда туннель поднят, объявляем подложную сеть ещё раз —
+            // уже боевым `VpnService.setUnderlyingNetworks`, а не только
+            // конфигом Builder. Между сборкой конфига и Establish прошло время,
+            // и сеть за него могла смениться (Wi-Fi отвалился, телефон ушёл в
+            // мобильную). force: сравнивать не с чем, применить обязательно.
+            if (_underlyingWatch != null) RefreshUnderlyingNetworks(true);
 
             // Только теперь, когда туннель поднят и UnderlyingNetworks задан,
             // запускаем движок. До Establish его сокеты создаются при старом
@@ -1150,6 +1195,12 @@ namespace AutoZapret.Android
             IsRunning = false;
             Running = null;
 
+            // Слежение снимаем ПЕРВЫМ. Его событие о смене сети приходит из
+            // чужого потока и иначе попытается объявить подложку VPN, которого
+            // уже нет. И регистрация, не снятая здесь, держит сервис живым
+            // после закрытия — та же грабля, что с NetworkChange на десктопе.
+            StopUnderlyingWatch();
+
             HevTunnel.Stop();
 
             // Снимаем protect вместе с туннелем: после Stop() VPN больше нет, а
@@ -1181,40 +1232,201 @@ namespace AutoZapret.Android
             StopSelf();
         }
 
+        // ------------------------------------------- подложная сеть VPN
+
         /// <summary>
-        /// Найти физическую сеть с интернетом, исключив VPN.
+        /// Начать следить за физическими сетями. Возвращает true, если слежение
+        /// работает — то есть подложную сеть поддерживаем мы, а не система.
         ///
-        /// Именно физическую: если взять «активную», ей может оказаться наш же
-        /// туннель, и исключённый трафик уйдёт в него по кругу.
+        /// ПОЧЕМУ НЕ `RegisterDefaultNetworkCallback`. Он сообщает о сети,
+        /// которой пользуются приложения, а после Establish это НАШ ЖЕ туннель:
+        /// подложной сетью стал бы сам VPN, и метрованность с учётом трафика
+        /// снова остались бы ни при чём. Поэтому обычный запрос с обязательной
+        /// возможностью Internet и с NotVpn — VPN в выборку не попадает.
+        ///
+        /// ПОЧЕМУ РЕГИСТРАЦИЯ МОЖЕТ НЕ УДАСТЬСЯ. С Android 9 на приложение
+        /// действует потолок обратных вызовов (TooManyRequestsException), а на
+        /// урезанных прошивках ConnectivityManager бывает неполным. Тогда
+        /// возвращаем false, и вызывающий не задаёт подложную сеть вовсе:
+        /// `null` означает «сеть по умолчанию, система следит сама», а
+        /// зафиксированный набор без слежения оставил бы VPN привязанным к
+        /// ушедшей сети.
         /// </summary>
-        private static global::Android.Net.Network PickPhysicalNetwork(
-            global::Android.Net.ConnectivityManager cm)
+        private bool StartUnderlyingWatch()
         {
-            if (cm == null) return null;
+            // Повторный старт (двойной StartTunnel) не должен заводить второй
+            // обратный вызов: старый никто не снимет, и он останется висеть
+            // после остановки сервиса.
+            if (_underlyingWatch != null) return true;
 
-            global::Android.Net.Network fallback = null;
-
-            foreach (global::Android.Net.Network network in cm.GetAllNetworks())
+            try
             {
-                global::Android.Net.NetworkCapabilities caps = cm.GetNetworkCapabilities(network);
+                _connectivity = GetSystemService(ConnectivityService) as global::Android.Net.ConnectivityManager;
 
-                if (caps == null) continue;
-                if (!caps.HasCapability(global::Android.Net.NetCapability.Internet)) continue;
+                if (_connectivity == null) return false;
 
-                // VPN-сеть не годится ни при каких условиях: это наш туннель.
-                if (caps.HasTransport(global::Android.Net.TransportType.Vpn)) continue;
+                global::Android.Net.NetworkRequest request =
+                    new global::Android.Net.NetworkRequest.Builder()
+                        .AddCapability(global::Android.Net.NetCapability.Internet)
+                        .AddCapability(global::Android.Net.NetCapability.NotVpn)
+                        .Build();
 
-                if (fallback == null) fallback = network;
+                UnderlyingNetworkCallback watch =
+                    new UnderlyingNetworkCallback(delegate { RefreshUnderlyingNetworks(false); });
 
-                // Wi-Fi и мобильная — то, что нужно; берём первую подходящую
-                if (caps.HasTransport(global::Android.Net.TransportType.Wifi) ||
-                    caps.HasTransport(global::Android.Net.TransportType.Cellular))
+                _connectivity.RegisterNetworkCallback(request, watch);
+
+                _underlyingWatch = watch;
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _underlyingWatch = null;
+                LogLine("слежение за сетями: " + ex.GetType().Name + ": " + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Снять слежение. Идемпотентно: остановка вызывается и из `OnDestroy`,
+        /// и по кнопке, и из `OnRevoke`.
+        /// </summary>
+        private void StopUnderlyingWatch()
+        {
+            lock (_underlyingLock)
+            {
+                UnderlyingNetworkCallback watch = _underlyingWatch;
+
+                _underlyingWatch = null;
+                _underlying = null;
+
+                if (watch == null) return;
+
+                try
                 {
-                    return network;
+                    if (_connectivity != null) _connectivity.UnregisterNetworkCallback(watch);
+                }
+                catch
+                {
+                }
+
+                try { watch.Dispose(); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Пересчитать набор подложных сетей и, если он изменился, сообщить
+        /// системе.
+        ///
+        /// Вызывается из двух мест: сразу после Establish (force — сравнивать
+        /// не с чем) и из обратного вызова ConnectivityManager при появлении и
+        /// потере сети. Больше ниоткуда: каждый вызов `SetUnderlyingNetworks`
+        /// пересчитывает маршруты для всех приложений.
+        ///
+        /// Если подложных сетей не осталось, отправляем ПУСТОЙ массив, а не
+        /// null: по документации пустой массив — «подложной сети нет, трафик не
+        /// отправляется и не принимается», и это правда (сети нет). null же
+        /// означает «VPN использует сеть по умолчанию», а по умолчанию сейчас
+        /// наш собственный туннель — система получила бы ссылку на саму себя.
+        /// </summary>
+        private void RefreshUnderlyingNetworks(bool force)
+        {
+            string report = null;
+
+            lock (_underlyingLock)
+            {
+                // Слежение уже снято — событие пришло во время остановки.
+                if (_underlyingWatch == null) return;
+
+                // Туннеля нет (ещё не поднят или уже закрыт): объявлять нечего.
+                if (_tun == null) return;
+
+                global::Android.Net.Network[] next = NetworkBinding.PhysicalNetworks(this).ToArray();
+
+                if (!force && !NetworkBinding.ShouldUpdateUnderlying(_underlying, next)) return;
+
+                try
+                {
+                    // false — VPN уже не установлен. Это не ошибка, а гонка с
+                    // остановкой: молча выходим, ничего не запоминая, чтобы
+                    // следующее событие попробовало снова.
+                    if (!SetUnderlyingNetworks(next)) return;
+                }
+                catch (Exception ex)
+                {
+                    report = "подложная сеть: " + ex.GetType().Name + ": " + ex.Message;
+                }
+
+                if (report == null)
+                {
+                    string before = NetworkBinding.DescribeNetworks(this, _underlying);
+
+                    _underlying = next;
+
+                    report = "подложная сеть: " + before + " → " +
+                             NetworkBinding.DescribeNetworks(this, next);
                 }
             }
 
-            return fallback;
+            // Журнал — уже без блокировки: он пишет в файл, а держать на этом
+            // замок, который ждёт остановка сервиса, незачем.
+            if (report != null) LogLine(report);
+        }
+
+        /// <summary>
+        /// Обратный вызов ConnectivityManager: физическая сеть появилась или
+        /// пропала.
+        ///
+        /// `OnCapabilitiesChanged` намеренно НЕ переопределён. Набор сетей от
+        /// него не меняется (метрованность и скорость система берёт из самой
+        /// сети, а не из нашего списка), а событий этого типа приходит по
+        /// несколько в секунду на каждую сеть — на них мы бы только зря
+        /// считали GetAllNetworks.
+        /// </summary>
+        private sealed class UnderlyingNetworkCallback : global::Android.Net.ConnectivityManager.NetworkCallback
+        {
+            private readonly Action _changed;
+
+            public UnderlyingNetworkCallback(Action changed)
+            {
+                _changed = changed;
+            }
+
+            public override void OnAvailable(global::Android.Net.Network network)
+            {
+                RaiseChanged();
+            }
+
+            public override void OnLost(global::Android.Net.Network network)
+            {
+                RaiseChanged();
+            }
+
+            public override void OnUnavailable()
+            {
+                RaiseChanged();
+            }
+
+            /// <summary>
+            /// Не `Notify`: у `Java.Lang.Object` есть свой `Notify()` (монитор
+            /// java.lang.Object), и метод с тем же именем его скрывал.
+            /// </summary>
+            private void RaiseChanged()
+            {
+                try
+                {
+                    Action handler = _changed;
+
+                    if (handler != null) handler();
+                }
+                catch
+                {
+                    // Исключение из чужого потока (binder) уронило бы процесс
+                    // целиком, а повод может быть пустяковый — гонка с
+                    // остановкой. Решение принимает RefreshUnderlyingNetworks.
+                }
+            }
         }
 
         /// <summary>

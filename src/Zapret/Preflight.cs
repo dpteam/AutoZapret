@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using AutoZapret.Core;
 using AutoZapret.Diag;
@@ -346,6 +347,22 @@ namespace AutoZapret.Zapret
                 }
             }
 
+            // ---- 9. TTL вне 0..255: winws обрежет его молча
+            //
+            // `--dpi-desync-ttl` и `--dpi-desync-ttl6` разбираются как
+            // `dp->desync_ttl = (uint8_t)atoi(optarg)` (refs/zapret-upstream/nfq/nfqws.c:2811
+            // и :2814), а поле профиля — `uint8_t desync_ttl, desync_ttl6`
+            // (nfq/params.h:147). Проверки диапазона нет ни одной: 300 молча
+            // становится 44 (300 mod 256), подставной пакет уходит с чужим TTL.
+            // Снаружи это «стратегия не работает», и виноватой будет стратегия,
+            // а не число, которое никто не пересчитал.
+            //
+            // Это предупреждение, а не отказ: winws запустится и что-то сделает,
+            // а TTL 44 может даже сработать (фейк умрёт по дороге — как и
+            // задумано). Запрещать запуск из-за числа, которое движок принял,
+            // значит отнять у человека обход, который, возможно, работает.
+            problems.AddRange(TtlProblems(args));
+
             return problems;
         }
 
@@ -381,6 +398,158 @@ namespace AutoZapret.Zapret
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// Значение, которое <see cref="TtlInRange"/> кладёт в out, если текст
+        /// вообще не является числом (`2:2-12`, `abc`, пусто).
+        ///
+        /// Отличать «не число» от «число вне диапазона» нужно ради текста:
+        /// `300` станет 44, а `2:2-12` winws прочитает как 0 — это разные
+        /// поломки и лечатся по-разному.
+        /// </summary>
+        public const int NotANumber = int.MinValue;
+
+        /// <summary>
+        /// Влезает ли значение TTL в uint8_t — то есть переживёт ли оно
+        /// `(uint8_t)atoi()` в winws без изменения.
+        ///
+        /// Принимает то, что реально встречается в аргументах: `120`, `0`,
+        /// `300`, `-3`, `2:2-12`. Отрицательное и выражение — НЕ валидный TTL,
+        /// но разбор от них не падает: `-3` вернёт false и value = -3 (winws
+        /// сделает из него 253), `2:2-12` вернёт false и NotANumber.
+        ///
+        /// Чистая функция без обращения к системе: её проверяет selftest.
+        /// </summary>
+        public static bool TtlInRange(string raw, out int value)
+        {
+            value = NotANumber;
+
+            string text = (raw ?? "").Trim();
+            if (text.Length == 0) return false;
+
+            int parsed;
+            if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                return false;
+
+            value = parsed;
+
+            return parsed >= 0 && parsed <= 255;
+        }
+
+        /// <summary>
+        /// Во что превратится TTL после `(uint8_t)` — для текста предупреждения.
+        ///
+        /// Не `value &amp; 0xFF` только ради читаемости: результат тот же, но
+        /// отрицательное значение нужно привести к 0..255 по математике
+        /// (в C# остаток от деления сохраняет знак: -3 % 256 = -3).
+        /// </summary>
+        public static int WrapTtl(int value)
+        {
+            int wrapped = value % 256;
+            return wrapped < 0 ? wrapped + 256 : wrapped;
+        }
+
+        /// <summary>
+        /// Текст проблемы с TTL или пустая строка, если значение в порядке.
+        /// Одна формулировка на все места: и для preflight, и для разбора
+        /// стратегии, иначе числа в двух предупреждениях разойдутся.
+        ///
+        /// Опции не из TTL возвращают пустую строку, а не «это не число»:
+        /// `--dpi-desync-autottl=2:2-12` — законное выражение, и функция,
+        /// которую случайно позвали с ним, не должна ругаться.
+        /// </summary>
+        public static string TtlProblemText(string option, string raw)
+        {
+            if (!IsTtlOption(option)) return "";
+
+            int value;
+            if (TtlInRange(raw, out value)) return "";
+
+            string shown = (raw ?? "").Trim();
+
+            if (value == NotANumber)
+            {
+                return option + "=" + shown + ": это не число — winws прочитает его как 0, " +
+                       "и подставной пакет уйдёт с TTL исходного";
+            }
+
+            return option + "=" + value + ": вне 0..255, станет " + WrapTtl(value) +
+                   " (" + value + " mod 256)";
+        }
+
+        /// <summary>
+        /// Предупреждения о TTL, которые не влезают в uint8_t.
+        ///
+        /// Разбираем собранные аргументы, а не JSON: так проверка видит и
+        /// импортированные наборы, и правки руками. Поддержаны обе записи,
+        /// которые понимает getopt_long в winws: `--dpi-desync-ttl=300` и
+        /// `--dpi-desync-ttl 300` (через пробел значение приезжает отдельным
+        /// токеном — без этого случая проверка молчала бы).
+        ///
+        /// Авто-TTL (`--dpi-desync-autottl=2:2-12`, `-3`) не проверяем вовсе:
+        /// это не uint8_t, а структура `autottl {int8_t delta; uint8_t min,max}`
+        /// (nfq/darkmagic.h:265), и диапазоны там проверяет сам движок
+        /// (`parse_autottl`, nfqws.c:830-836). Наше «0..255» сломало бы `-3`.
+        /// </summary>
+        public static List<PreflightProblem> TtlProblems(List<string> args)
+        {
+            List<PreflightProblem> problems = new List<PreflightProblem>();
+
+            if (args == null) return problems;
+
+            // одна и та же опция в девяти профилях — одно предупреждение
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < args.Count; i++)
+            {
+                string arg = args[i];
+                if (string.IsNullOrEmpty(arg)) continue;
+
+                string option, value;
+
+                int eq = arg.IndexOf('=');
+
+                if (eq > 0)
+                {
+                    option = arg.Substring(0, eq);
+                    value = arg.Substring(eq + 1);
+                }
+                else
+                {
+                    if (!IsTtlOption(arg)) continue;
+                    if (i + 1 >= args.Count) continue;
+
+                    // следующий токен — другая опция, значит значения нет;
+                    // сам winws на этом откажется стартовать, и это не наша
+                    // находка
+                    if (args[i + 1].StartsWith("--", StringComparison.Ordinal)) continue;
+
+                    option = arg;
+                    value = args[i + 1];
+                    i++;
+                }
+
+                if (!IsTtlOption(option)) continue;
+                if (!seen.Add(option + "=" + value)) continue;
+
+                string text = TtlProblemText(option, value);
+                if (text.Length == 0) continue;
+
+                problems.Add(Warning("ttl-out-of-range", text,
+                    "winws читает TTL как uint8_t и диапазон не проверяет. Стратегия " +
+                    "запустится, но подставной пакет уйдёт не с тем TTL, который написан — " +
+                    "исправьте значение в стратегии (0..255)"));
+            }
+
+            return problems;
+        }
+
+        /// <summary>Опции, которые winws читает в `uint8_t`.</summary>
+        private static bool IsTtlOption(string name)
+        {
+            return string.Equals(name, "--dpi-desync-ttl", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(name, "--dpi-desync-ttl6", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>Есть ли среди проблем блокеры. Предупреждения старт не отменяют.</summary>
