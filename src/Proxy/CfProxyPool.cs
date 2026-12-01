@@ -431,35 +431,41 @@ namespace AutoZapret.Proxy
         {
             try
             {
-                // HttpClient, а не WebRequest: на .NET 9/10 WebRequest
-                // помечен устаревшим (SYSLIB0014), а WebClient не умеет
-                // таймаут вовсе. Зависание здесь недопустимо: список
-                // качается в сети, где GitHub может быть недоступен.
-                using (System.Net.Http.HttpClient http = new System.Net.Http.HttpClient())
+                // PinnedHttp, а не HttpClient: на линии с подменой DNS системный
+                // резолв может указать в чужой адрес, и «список не получен»
+                // означало бы не «GitHub недоступен», а «нам подменили ответ».
+                //
+                // ВАЖНО: этот метод вызывается ТОЛЬКО из RefreshInBackground
+                // (фоновый поток) и из RefreshNow (человек нажал кнопку).
+                // EnsureLoaded — путь подключения Telegram — сеть не трогает
+                // вовсе, и правка этого не меняет.
+                //
+                // Nonce в адресе: Cloudflare кэширует по URL, и без него можно
+                // получить старый список из кэша CDN. Mirrors() переносит query
+                // в зеркало, поэтому nonce работает и там.
+                string url = ListUrl + "?" + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+                PinnedResult result = PinnedHttp.GetWithFallback(url, 10000, 1024 * 1024);
+
+                if (!result.Ok)
                 {
-                    http.Timeout = TimeSpan.FromSeconds(10);
-
-                    http.DefaultRequestHeaders.TryAddWithoutValidation(
-                        "User-Agent", "AutoZapret/" + AppInfo.Version);
-
-                    // Nonce: Cloudflare кэширует по URL, и без него можно
-                    // получить старый список из кэша CDN.
-                    string url = ListUrl + "?" + Guid.NewGuid().ToString("N").Substring(0, 8);
-
-                    string text = http.GetStringAsync(url).GetAwaiter().GetResult();
-
-                    List<string> domains = Parse(text);
-
-                    if (domains.Count < MinValidDomains)
-                    {
-                        Log.Warn("PROXY", "CfProxy: в списке всего " + domains.Count +
-                                          " доменов — не доверяю");
-                        return new List<string>();
-                    }
-
-                    SaveCache(text);
-                    return domains;
+                    Log.Debug("PROXY", "CfProxy: список из сети не получен (" + result.Error + ")");
+                    return new List<string>();
                 }
+
+                string text = result.Body;
+                List<string> domains = Parse(text);
+
+                if (domains.Count < MinValidDomains)
+                {
+                    Log.Warn("PROXY", "CfProxy: в списке всего " + domains.Count +
+                                      " доменов — не доверяю");
+                    return new List<string>();
+                }
+
+                Log.Debug("PROXY", "CfProxy: список получен " + result.Via);
+                SaveCache(text);
+                return domains;
             }
             catch (Exception ex)
             {

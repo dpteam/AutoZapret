@@ -305,6 +305,12 @@ namespace AutoZapret.App
 
                 Section("белые SNI по ASN");
                 TestWhiteSni();
+
+                Section("аварийный режим");
+                TestEmergencyMode();
+
+                Section("загрузка при подменённом DNS");
+                TestPinnedHttp();
             }
             catch (Exception ex)
             {
@@ -9698,6 +9704,146 @@ namespace AutoZapret.App
             Diag.DnsCheck.Judge(noDoh);
             Check("DNS-подмена: без DoH судить нельзя — no-doh",
                 noDoh.Verdict == "no-doh", noDoh.Verdict);
+
+            // ---------------------------------------------------- общий перехватчик
+            //
+            // Признак, которого geo-DNS объяснить не может: ОДИН адрес выдан
+            // разным сайтам, и этого адреса нет ни в одном ответе DoH.
+            //
+            // Замерено 01.12.2026: системный DNS отдавал 31.58.216.201 и для
+            // api.github.com, и для web.archive.org, а публичные резолверы —
+            // настоящие 140.82.121.5 и 207.241.237.3. GitHub и Internet
+            // Archive — разные организации на разном железе.
+            List<Diag.DnsCheckRow> colRows = new List<Diag.DnsCheckRow>();
+
+            colRows.Add(new Diag.DnsCheckRow
+            {
+                Host = "api.github.com",
+                System = new List<IPAddress> { IPAddress.Parse("31.58.216.201") },
+                Doh = new List<IPAddress> { IPAddress.Parse("140.82.121.5") }
+            });
+
+            colRows.Add(new Diag.DnsCheckRow
+            {
+                Host = "web.archive.org",
+                System = new List<IPAddress> { IPAddress.Parse("31.58.216.201") },
+                Doh = new List<IPAddress> { IPAddress.Parse("207.241.237.3") }
+            });
+
+            List<Diag.DnsCollapse> found = Diag.DnsCheck.FindCollapsed(colRows);
+            Check("DNS: общий адрес двух сайтов найден", found.Count == 1,
+                found.Count + " групп");
+
+            Check("DNS: общий адрес назван заглушкой",
+                found.Count == 1 && found[0].Ip.ToString() == "31.58.216.201",
+                found.Count == 1 ? found[0].Ip.ToString() : "—");
+
+            Check("DNS: у общего адреса оба домена",
+                found.Count == 1 && found[0].Hosts.Count == 2,
+                found.Count == 1 ? string.Join(", ", found[0].Hosts.ToArray()) : "—");
+
+            // Ложная тревога, которую нельзя допускать: два домена одного
+            // владельца (youtube и google) отдают один адрес — это нормально,
+            // и DoH его подтверждает. Признак обязан молчать.
+            List<Diag.DnsCheckRow> colSame = new List<Diag.DnsCheckRow>();
+
+            colSame.Add(new Diag.DnsCheckRow
+            {
+                Host = "www.youtube.com",
+                System = new List<IPAddress> { IPAddress.Parse("142.251.157.119") },
+                Doh = new List<IPAddress> { IPAddress.Parse("142.251.157.119") }
+            });
+
+            colSame.Add(new Diag.DnsCheckRow
+            {
+                Host = "www.google.com",
+                System = new List<IPAddress> { IPAddress.Parse("142.251.157.119") },
+                Doh = new List<IPAddress> { IPAddress.Parse("142.251.157.120") }
+            });
+
+            Check("DNS: одинаковый адрес, подтверждённый DoH — не тревога",
+                Diag.DnsCheck.FindCollapsed(colSame).Count == 0,
+                Diag.DnsCheck.FindCollapsed(colSame).Count + " групп");
+
+            // Один домен дважды с одним адресом — это не «два домена».
+            List<Diag.DnsCheckRow> colOne = new List<Diag.DnsCheckRow>();
+
+            colOne.Add(new Diag.DnsCheckRow
+            {
+                Host = "single.example",
+                System = new List<IPAddress>
+                {
+                    IPAddress.Parse("31.58.216.201"),
+                    IPAddress.Parse("31.58.216.201")
+                },
+                Doh = new List<IPAddress> { IPAddress.Parse("140.82.121.5") }
+            });
+
+            Check("DNS: повтор внутри одного домена не считается",
+                Diag.DnsCheck.FindCollapsed(colOne).Count == 0,
+                Diag.DnsCheck.FindCollapsed(colOne).Count + " групп");
+
+            Check("DNS: пустой список не падает",
+                Diag.DnsCheck.FindCollapsed(new List<Diag.DnsCheckRow>()).Count == 0, "0");
+
+            Check("DNS: null не падает",
+                Diag.DnsCheck.FindCollapsed(null).Count == 0, "0");
+
+            // -------------------------------------------------- вывод про выход резолверов
+            //
+            // Найдено на живом прогоне 01.12.2026: строка говорила ДВЕ
+            // противоположные вещи подряд — «перехвата не видно» и следом
+            // «расхождение подтверждает перехват». Снаружи это читается как
+            // «программа сама не знает».
+            //
+            // Причина была в порядке: вердикт строился по совпадению подсетей,
+            // а расхождение UDP/DoH дописывалось хвостом. Но расхождение — это
+            // ДОКАЗАТЕЛЬСТВО, а не примечание: один и тот же сервер обязан
+            // видеть себя одинаково по UDP и по HTTPS.
+            Diag.EgressProbeResult eg = new Diag.EgressProbeResult();
+
+            eg.Rows.Add(new Diag.EgressRow
+            {
+                Brand = "Cloudflare",
+                Server = "1.1.1.1",
+                Egress = "193.232.132.50"
+            });
+
+            eg.Verdict.Kind = Diag.EgressKind.NoIntercept;
+            eg.DohConfirms = true;
+            eg.DohServer = "https://1.1.1.1/dns-query";
+            eg.DohEgress = "172.69.50.55";
+            eg.DohUdp = "193.232.132.50";
+
+            string egressText = eg.Summary();
+
+            Check("egress: расхождение UDP/DoH даёт вердикт «перехват»",
+                egressText.StartsWith("ПЕРЕХВАТ"), egressText.Substring(0, Math.Min(40, egressText.Length)));
+
+            Check("egress: не говорит одновременно «не видно»",
+                egressText.IndexOf("не видно", StringComparison.Ordinal) < 0, "противоречия нет");
+
+            Check("egress: называет оба адреса",
+                egressText.IndexOf("193.232.132.50", StringComparison.Ordinal) >= 0 &&
+                egressText.IndexOf("172.69.50.55", StringComparison.Ordinal) >= 0,
+                "оба адреса в тексте");
+
+            // Без подтверждения DoH вердикт остаётся прежним и не выдумывает тревогу.
+            Diag.EgressProbeResult quiet = new Diag.EgressProbeResult();
+
+            quiet.Rows.Add(new Diag.EgressRow
+            {
+                Brand = "Cloudflare",
+                Server = "1.1.1.1",
+                Egress = "104.23.224.39"
+            });
+
+            quiet.Verdict.Kind = Diag.EgressKind.NoIntercept;
+            quiet.DohConfirms = false;
+
+            Check("egress: без доказательства тревоги нет",
+                quiet.Summary().StartsWith("перехвата не видно"),
+                quiet.Summary().Substring(0, Math.Min(30, quiet.Summary().Length)));
         }
 
         /// <summary>
@@ -10984,6 +11130,102 @@ namespace AutoZapret.App
             catch { return ""; }
         }
 
+        /// <summary>
+        /// Загрузка, устойчивая к подмене DNS.
+        ///
+        /// Живой прогон здесь ЗАПРЕЩЁН: провайдер у каждого свой, и проверка,
+        /// которая ходит в сеть, либо краснеет на чужой линии, либо зеленеет
+        /// там, где ничего не работает. Поэтому проверяются только чистые
+        /// функции — разбор адресов и сборка зеркал. Сам прибитый запрос
+        /// проверяется вручную и в `--check-updates`.
+        /// </summary>
+        private static void TestPinnedHttp()
+        {
+            // ---- зеркало для файла из репозитория
+            List<string> raw = PinnedHttp.Mirrors(
+                "https://raw.githubusercontent.com/a/b/main/c.txt");
+
+            Check("зеркало raw-файла найдено", raw.Count == 1, raw.Count + " шт.");
+            Check("зеркало указывает на jsDelivr",
+                raw.Count == 1 && raw[0] == "https://cdn.jsdelivr.net/gh/a/b@main/c.txt",
+                raw.Count == 1 ? raw[0] : "(пусто)");
+
+            // ---- адрес с вложенным путём: путь должен сохраниться целиком,
+            //      иначе зеркало отдаст другой файл (или 404)
+            List<string> nested = PinnedHttp.Mirrors(
+                "https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt");
+
+            Check("вложенный путь сохранён",
+                nested.Count == 1 &&
+                nested[0] == "https://cdn.jsdelivr.net/gh/Flowseal/tg-ws-proxy@main/.github/cfproxy-domains.txt",
+                nested.Count == 1 ? nested[0] : "(пусто)");
+
+            // ---- query (nonce против кэша CDN) должен переехать в зеркало:
+            //      без него зеркало вернёт вчерашний список
+            List<string> withQuery = PinnedHttp.Mirrors(
+                "https://raw.githubusercontent.com/a/b/main/c.txt?abc123");
+
+            Check("nonce перенесён в зеркало",
+                withQuery.Count == 1 && withQuery[0].EndsWith("?abc123", StringComparison.Ordinal),
+                withQuery.Count == 1 ? withQuery[0] : "(пусто)");
+
+            // ---- где зеркал быть не должно
+            Check("у API зеркал нет",
+                PinnedHttp.Mirrors("https://api.github.com/repos/a/b/releases/latest").Count == 0,
+                "пусто");
+
+            Check("у релиза зеркал нет",
+                PinnedHttp.Mirrors("https://github.com/a/b/releases/download/v1.0.0/x.zip").Count == 0,
+                "пусто");
+
+            Check("мусор -> пусто без исключения",
+                PinnedHttp.Mirrors("не url").Count == 0, "пусто");
+
+            Check("пустая строка -> пусто",
+                PinnedHttp.Mirrors("").Count == 0 && PinnedHttp.Mirrors(null).Count == 0, "пусто");
+
+            // ---- только https.
+            //
+            // По http содержимое обновления (код и правила обхода) подменяется
+            // любым узлом в пути, а подписи у нас нет — только SHA-256 из того
+            // же канала, что и архив. Значит http отвергается ДО сети, и это
+            // видно по тексту ошибки, а не по таймауту.
+            PinnedResult insecure = PinnedHttp.Get("http://example.com/x", 1000);
+            Check("http отвергнут до сети",
+                !insecure.Ok && insecure.Error != null && insecure.Error.IndexOf("https", StringComparison.Ordinal) >= 0,
+                insecure.Error ?? "(нет ошибки)");
+
+            // ---- заведомо неверный адрес: Ok=false и причина словами
+            PinnedResult bad = PinnedHttp.Get("https://no-such-host.invalid/x", 3000);
+            Check("неверный адрес -> Ok=false", !bad.Ok, bad.Status.ToString(CultureInfo.InvariantCulture));
+            Check("неверный адрес -> есть причина",
+                !string.IsNullOrEmpty(bad.Error), bad.Error ?? "(пусто)");
+            Check("неверный адрес -> Via заполнен", !string.IsNullOrEmpty(bad.Via), bad.Via ?? "(пусто)");
+
+            // ---- пустой адрес не должен бросать исключение
+            PinnedResult empty = PinnedHttp.Get("", 1000);
+            Check("пустой адрес -> Ok=false", !empty.Ok && !string.IsNullOrEmpty(empty.Error),
+                empty.Error ?? "(пусто)");
+
+            // ---- BOM отбрасывается.
+            //
+            // Прежнее чтение шло через StreamReader с detectEncodingFromByteOrderMarks,
+            // и BOM пропадал. Encoding.UTF8.GetString его оставляет, а первая строка
+            // ipset с U+FEFF — невалидная подсеть: строка молча выпадала из обхода.
+            // Проверяем на подготовленных байтах, а не на живом файле: у источника
+            // BOM может быть, а может не быть, и тест зависел бы от чужой воли.
+            byte[] withBom = new byte[] { 0xEF, 0xBB, 0xBF, (byte)'1', (byte)'.', (byte)'2' };
+            string decoded = PinnedHttp.DecodeText(withBom);
+
+            Check("BOM UTF-8 отброшен", decoded == "1.2", "[" + decoded + "]");
+            Check("без BOM текст цел",
+                PinnedHttp.DecodeText(new byte[] { (byte)'a', (byte)'b' }) == "ab", "ab");
+
+            byte[] utf16 = new byte[] { 0xFF, 0xFE, (byte)'o', 0x00, (byte)'k', 0x00 };
+            Check("UTF-16LE разобран", PinnedHttp.DecodeText(utf16) == "ok",
+                "[" + PinnedHttp.DecodeText(utf16) + "]");
+        }
+
         private static void TestTcp16()
         {
             // ---- загрузка списка целей
@@ -11786,6 +12028,199 @@ namespace AutoZapret.App
                 Check("версия движка читается", engine.Version.Length > 0, engine.Version);
             else
                 Skip("версия движка читается", "engine не установлен");
+        }
+
+        /// <summary>
+        /// Аварийный режим: чистые функции и целостность короткого списка.
+        ///
+        /// Живой прогон здесь НЕ делается: winws.exe имеет манифест
+        /// requireAdministrator, и каждая стратегия — это окно UAC. Selftest
+        /// обязан быть безопасным и быстрым, поэтому проверяем то, что можно
+        /// проверить без прав: что список не ссылается в пустоту и что три
+        /// исхода различаются словами.
+        /// </summary>
+        private static void TestEmergencyMode()
+        {
+            List<string> list = AutoZapret.Zapret.EmergencyMode.ShortList();
+
+            Check("аварийный: список непуст", list.Count > 0, list.Count + " шт.");
+            Check("аварийный: не длиннее 6", list.Count <= 6, list.Count + " шт.");
+
+            // ---- дубли: две одинаковые строки в коротком списке — это
+            // потраченные впустую 20 секунд и ложное «пробовали шесть, а не пять».
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int dupes = 0;
+
+            foreach (string id in list)
+                if (!seen.Add(id)) dupes++;
+
+            Check("аварийный: без дублей", dupes == 0, dupes + " шт.");
+
+            // ---- главная проверка: каждый id ЕСТЬ в каталоге.
+            //
+            // Список, который ссылается в пустоту, снаружи выглядит как
+            // «аварийный режим попробовал и ничего не нашёл» — то есть человек
+            // получает честный на вид отказ там, где просто опечатка в id.
+            // Сверяем через StrategyStore, а не по памяти.
+            AutoZapret.Zapret.StrategyStore store;
+
+            using (AutoZapret.Zapret.ZapretService svc = new AutoZapret.Zapret.ZapretService())
+            {
+                svc.EnsureStrategies();
+                store = svc.Strategies;
+            }
+
+            List<string> missing = new List<string>();
+
+            foreach (string id in list)
+                if (store.Find(id) == null) missing.Add(id);
+
+            Check("аварийный: все стратегии есть в каталоге", missing.Count == 0,
+                missing.Count == 0 ? list.Count + " из " + store.Count
+                                   : "нет: " + string.Join(", ", missing.ToArray()));
+
+            // ---- неподдержанные опции.
+            //
+            // Здесь два разных механизма, и путать их нельзя:
+            //   * WinwsCompat — «умеет ли НАШ движок» (не про аварийный режим:
+            //     он запускает winws, а не наш перехват);
+            //   * EngineLocator.SupportsOption — «есть ли литерал опции в
+            //     установленном winws.exe». Именно это решает, запустится
+            //     стратегия или движок откажется стартовать.
+            //
+            // Второе и проверяем. Без движка — [skip]: на чистом клоне engine/
+            // нет по определению, и это не провал.
+            AutoZapret.Zapret.EngineLocator engine = new AutoZapret.Zapret.EngineLocator();
+
+            if (!engine.IsAvailable(AutoZapret.Zapret.EngineKind.V1))
+            {
+                Skip("аварийный: опции есть в движке", "v1 не установлен");
+            }
+            else
+            {
+                List<string> alien = new List<string>();
+
+                foreach (string id in list)
+                {
+                    AutoZapret.Zapret.Strategy strategy = store.Find(id);
+                    if (strategy == null) continue;
+
+                    List<string> all = new List<string>();
+                    foreach (string a in strategy.GlobalArgs) all.Add(a);
+                    foreach (AutoZapret.Zapret.StrategyProfile p in strategy.Profiles)
+                        foreach (string a in p.Args) all.Add(a);
+
+                    HashSet<string> checkedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (string arg in all)
+                    {
+                        if (!arg.StartsWith("--", StringComparison.Ordinal)) continue;
+
+                        int eq = arg.IndexOf('=');
+                        string name = eq > 0 ? arg.Substring(0, eq) : arg;
+
+                        if (!checkedNames.Add(name)) continue;
+
+                        if (!engine.SupportsOption(AutoZapret.Zapret.EngineKind.V1, name))
+                            alien.Add(id + ": " + name);
+                    }
+                }
+
+                Check("аварийный: опции есть в движке", alien.Count == 0,
+                    alien.Count == 0 ? "ok" : string.Join(", ", alien.ToArray()));
+            }
+
+            // ---- у каждой стратегии из списка должен быть профиль и TCP, и UDP.
+            //
+            // Иначе список «покрывает discord» только на бумаге: профиль с
+            // `--filter-l7` без порта в WinDivert-фильтре не увидит пакет,
+            // и проверка discord провалится не по вине сети.
+            int withoutTcp = 0, withoutUdp = 0;
+
+            foreach (string id in list)
+            {
+                AutoZapret.Zapret.Strategy strategy = store.Find(id);
+                if (strategy == null) continue;
+
+                bool tcp = false, udp = false;
+
+                foreach (AutoZapret.Zapret.StrategyProfile p in strategy.Profiles)
+                {
+                    foreach (string a in p.Args)
+                    {
+                        if (a.StartsWith("--filter-tcp=", StringComparison.Ordinal)) tcp = true;
+                        if (a.StartsWith("--filter-udp=", StringComparison.Ordinal) ||
+                            a.StartsWith("--filter-l7=", StringComparison.Ordinal)) udp = true;
+                    }
+                }
+
+                if (!tcp) withoutTcp++;
+                if (!udp) withoutUdp++;
+            }
+
+            Check("аварийный: у всех есть TCP 80/443", withoutTcp == 0, withoutTcp + " без TCP");
+            Check("аварийный: у всех есть UDP/L7", withoutUdp == 0, withoutUdp + " без UDP");
+
+            // ---- «0 из 0» не имеет права быть успехом.
+            //
+            // Это ровно та ошибка, из-за которой подбор фейка однажды
+            // остановился на первом варианте: пустой замер выглядел как
+            // «всё прошло». Проверяем чистой функцией, а не рассуждением.
+            Check("аварийный: 0 из 0 — не успех",
+                !AutoZapret.Zapret.EmergencyMode.CountsAsWorked(0, 0), "0/0");
+            Check("аварийный: 2 из 3 — не успех",
+                !AutoZapret.Zapret.EmergencyMode.CountsAsWorked(2, 3), "2/3");
+            Check("аварийный: 3 из 3 — успех",
+                AutoZapret.Zapret.EmergencyMode.CountsAsWorked(3, 3), "3/3");
+
+            // ---- три исхода обязаны звучать по-разному.
+            //
+            // «Ни одна не помогла» и «замер недействителен» требуют
+            // ПРОТИВОПОЛОЖНЫХ действий: в первом ищем другую стратегию, во
+            // втором чиним сеть и перебор ни при чём. Один общий текст
+            // отправлял бы человека искать причину не там.
+            string worked = AutoZapret.Zapret.EmergencyMode.VerdictFor(
+                AutoZapret.Zapret.EmergencyResult.Worked, "general", 3, 3);
+
+            string nothing = AutoZapret.Zapret.EmergencyMode.VerdictFor(
+                AutoZapret.Zapret.EmergencyResult.NothingWorked, "", 0, 3);
+
+            string invalid = AutoZapret.Zapret.EmergencyMode.VerdictFor(
+                AutoZapret.Zapret.EmergencyResult.InvalidMeasurement, "", 0, 3);
+
+            Check("аварийный: «сработала» названа",
+                worked.IndexOf("сработала", StringComparison.Ordinal) >= 0, worked);
+
+            Check("аварийный: «ни одна не помогла» названа",
+                nothing.IndexOf("ни одна", StringComparison.Ordinal) >= 0, nothing);
+
+            Check("аварийный: «замер недействителен» назван",
+                invalid.IndexOf("недействителен", StringComparison.Ordinal) >= 0, invalid);
+
+            Check("аварийный: три исхода различаются текстом",
+                worked != nothing && nothing != invalid && worked != invalid, "ok");
+
+            // Совет тоже обязан отличаться: иначе вердикты разные, а
+            // «что делать» одно, и различие бесполезно.
+            string adviceWorked = AutoZapret.Zapret.EmergencyMode.AdviceFor(
+                AutoZapret.Zapret.EmergencyResult.Worked);
+
+            string adviceInvalid = AutoZapret.Zapret.EmergencyMode.AdviceFor(
+                AutoZapret.Zapret.EmergencyResult.InvalidMeasurement);
+
+            Check("аварийный: советы различаются",
+                adviceWorked != adviceInvalid && adviceInvalid.Length > 0, "ok");
+
+            // ---- цели: контроль example.com первым.
+            //
+            // Без контроля прогон в сети без интернета честно переберёт шесть
+            // стратегий и объявит их виноватыми.
+            List<AutoZapret.Diag.ProbeTarget> targets = AutoZapret.Zapret.EmergencyMode.Targets();
+
+            Check("аварийный: три цели", targets.Count == 3, targets.Count + " шт.");
+            Check("аварийный: контроль первым",
+                targets.Count > 0 && targets[0].Url.IndexOf("example.com", StringComparison.Ordinal) >= 0,
+                targets.Count > 0 ? targets[0].Url : "нет целей");
         }
 
         private static void Section(string title)

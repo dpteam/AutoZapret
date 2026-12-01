@@ -121,6 +121,14 @@ namespace AutoZapret.Diag
         public string DohServer = "";
         public string DohEgress = "";
 
+        /// <summary>
+        /// Что тот же сервер увидел по UDP — для пары «UDP против DoH».
+        ///
+        /// Без этого числа вывод «перехват» держится на одном адресе DoH, и
+        /// человек не может проверить утверждение сам.
+        /// </summary>
+        public string DohUdp = "";
+
         /// <summary>Тот же сервер по DoH увидел другой адрес выхода — UDP перехвачен.</summary>
         public bool DohConfirms;
 
@@ -138,11 +146,31 @@ namespace AutoZapret.Diag
         {
             if (Rows.Count == 0) return "проверять нечем: нет резолверов";
 
+            // DoH того же сервера — САМОЕ сильное доказательство, и оно
+            // главнее совпадения подсетей.
+            //
+            // Один и тот же сервер (например 1.1.1.1) по UDP и по HTTPS обязан
+            // видеть один адрес выхода: это его собственная точка выхода, а не
+            // geo-DNS. Если адреса разные — UDP до него перехвачен, и никакие
+            // другие объяснения не подходят.
+            //
+            // Раньше вердикт при этом оставался «перехвата не видно», и строка
+            // договаривала «расхождение подтверждает перехват» — то есть
+            // говорила две противоположные вещи подряд. Снаружи это читается
+            // как «программа сама не знает».
+            if (DohConfirms)
+            {
+                string udp = DohUdp.Length > 0 ? DohUdp : "другой";
+
+                return "ПЕРЕХВАТ: один и тот же сервер видит себя по-разному — " +
+                       "UDP даёт " + udp + ", DoH даёт " + DohEgress +
+                       ". Это его собственная точка выхода, geo-DNS так не объясняет: " +
+                       "UDP/53 перехвачен, ответам по нему верить нельзя";
+            }
+
             string text = Verdict.Text();
 
-            if (DohConfirms)
-                text += ". DoH того же сервера (" + DohServer + ") показал " + DohEgress +
-                        " — расхождение с UDP подтверждает перехват";
+            if (Verdict.Note.Length > 0) text += ". " + Verdict.Note;
 
             return text;
         }
@@ -464,6 +492,7 @@ namespace AutoZapret.Diag
                     if (udpSubnet.Length > 0 && dohSubnet.Length > 0 && udpSubnet != dohSubnet)
                     {
                         result.DohConfirms = true;
+                        result.DohUdp = row.Egress;
 
                         Log.Warn("DNS", "egress: " + host + " по UDP " + udp + ", по DoH " + doh +
                                         " — UDP/53 перехвачен");

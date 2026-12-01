@@ -53,10 +53,11 @@ namespace AutoZapret.Lists
             {
                 Log.Info("LIST", "скачиваю ipset: " + IpsetUrl);
 
-                string text = Download(IpsetUrl);
+                string error;
+                string text = Download(IpsetUrl, out error);
                 if (text == null)
                 {
-                    result.Message = "не удалось скачать список";
+                    result.Message = "не удалось скачать список: " + error;
                     return result;
                 }
 
@@ -124,10 +125,11 @@ namespace AutoZapret.Lists
 
             try
             {
-                string text = Download(ExcludeDomainsUrl);
+                string error;
+                string text = Download(ExcludeDomainsUrl, out error);
                 if (text == null)
                 {
-                    result.Message = "не удалось скачать список";
+                    result.Message = "не удалось скачать список: " + error;
                     return result;
                 }
 
@@ -176,10 +178,11 @@ namespace AutoZapret.Lists
 
             try
             {
-                string text = Download(IpsetExcludeUrl);
+                string error;
+                string text = Download(IpsetExcludeUrl, out error);
                 if (text == null)
                 {
-                    result.Message = "не удалось скачать список";
+                    result.Message = "не удалось скачать список: " + error;
                     return result;
                 }
 
@@ -290,11 +293,14 @@ namespace AutoZapret.Lists
 
             update.LocalLines = CountLines(local);
 
-            string remote = Download(url);
+            string downloadError;
+            string remote = Download(url, out downloadError);
 
             if (remote == null)
             {
-                update.Note = "источник недоступен — работаем с вшитой копией";
+                // Причина называется прямо: «нет сети» и «адрес подменён»
+                // требуют разных действий, а выглядят одинаково.
+                update.Note = "источник недоступен (" + downloadError + ") — работаем с вшитой копией";
                 return;
             }
 
@@ -338,45 +344,33 @@ namespace AutoZapret.Lists
             return count;
         }
 
-        private static string Download(string url)
+        /// <summary>
+        /// Скачивание списка. Транспорт — PinnedHttp: прямое соединение, затем
+        /// адрес из DoH, затем зеркало jsDelivr.
+        ///
+        /// Причина в замере 01.12.2026: системный DNS отдавал чужой адрес для
+        /// служебных доменов (api.github.com → 31.58.216.201, чёрная дыра).
+        /// raw.githubusercontent.com на той линии резолвился верно, но полагаться
+        /// на это нельзя — перехватчик выбирает имена по своему усмотрению.
+        ///
+        /// error заполняется только при отказе и называет все испробованные
+        /// пути, чтобы «не удалось скачать» не выглядело как «нет сети».
+        /// </summary>
+        private static string Download(string url, out string error)
         {
-            try
+            error = null;
+
+            PinnedResult result = PinnedHttp.GetWithFallback(url, 30000, MaxIpsetBytes);
+
+            if (!result.Ok)
             {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
-                request.UserAgent = "AutoZapret/" + AppInfo.Version;
-                request.Timeout = 30000;
-                request.ReadWriteTimeout = 30000;
-                request.AllowAutoRedirect = true;
-                request.MaximumAutomaticRedirections = 5;
-
-                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-                {
-                    if (response.StatusCode != HttpStatusCode.OK)
-                    {
-                        Log.Warn("LIST", "HTTP " + (int)response.StatusCode + " от " + url);
-                        return null;
-                    }
-
-                    using (Stream stream = response.GetResponseStream())
-                    {
-                        if (stream == null) return null;
-                        using (StreamReader reader = new StreamReader(stream, Encoding.UTF8, true))
-                            return reader.ReadToEnd();
-                    }
-                }
-            }
-            catch (WebException ex)
-            {
-                Log.Warn("LIST", "сеть: " + ex.Message);
+                error = result.Error;
+                Log.Warn("LIST", "скачивание " + url + ": " + error);
                 return null;
             }
-            catch (Exception ex)
-            {
-                Log.Warn("LIST", "скачивание: " + ex.Message);
-                return null;
-            }
+
+            Log.Debug("LIST", url + " получен " + result.Via);
+            return result.Body;
         }
     }
 }

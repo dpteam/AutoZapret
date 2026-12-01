@@ -142,6 +142,27 @@ namespace AutoZapret.App
                 }
             }
 
+            // Аварийный режим: короткий список стратегий и первая рабочая.
+            //
+            // Стоит ПОСЛЕ --elevate осознанно: `--elevate --emergency` — это
+            // один шаг «дай права и прогони», и проверка прав не должна
+            // съедать флаг раньше, чем он сработает. Права проверяем здесь, а
+            // не внутри прогона: winws.exe имеет манифест requireAdministrator,
+            // поэтому старт без прав — это окно UAC на КАЖДУЮ стратегию (а если
+            // человек откажет — «движок не запустился» шесть раз подряд).
+            // Один понятный отказ дешевле.
+            if (HasFlag(args, "--emergency"))
+            {
+                if (!Elevation.IsElevated)
+                {
+                    Console.WriteLine("ОТКАЗ: нужны права администратора (winws.exe имеет манифест requireAdministrator).");
+                    Console.WriteLine("       Запустите из консоли администратора или добавьте --elevate.");
+                    return 4;
+                }
+
+                return AutoZapret.Zapret.EmergencyMode.RunCli(args);
+            }
+
             string platformProblem = AppInfo.PlatformProblem();
             if (platformProblem != null)
             {

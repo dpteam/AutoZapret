@@ -282,48 +282,37 @@ namespace AutoZapret.Lists
             return result;
         }
 
+        /// <summary>
+        /// Скачивание источника. Транспорт — PinnedHttp: сначала обычное
+        /// соединение, затем адрес из DoH, затем зеркало.
+        ///
+        /// Проверки содержимого (не HTML, минимум 200 символов) остаются
+        /// здесь же и в том же порядке: меняется только способ доставки байтов.
+        /// </summary>
         private static string Download(string url)
         {
             if (string.IsNullOrEmpty(url)) return null;
 
-            try
+            PinnedResult result = PinnedHttp.GetWithFallback(url, 20000, 8 * 1024 * 1024);
+
+            if (!result.Ok)
             {
-                System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
-
-                System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
-                request.UserAgent = "AutoZapret/" + AppInfo.Version;
-                request.Timeout = 20000;
-                request.ReadWriteTimeout = 20000;
-                request.AutomaticDecompression = System.Net.DecompressionMethods.GZip |
-                                                 System.Net.DecompressionMethods.Deflate;
-
-                using (System.Net.HttpWebResponse response = (System.Net.HttpWebResponse)request.GetResponse())
-                {
-                    if (response.StatusCode != System.Net.HttpStatusCode.OK) return null;
-
-                    using (System.IO.Stream stream = response.GetResponseStream())
-                    {
-                        if (stream == null) return null;
-                        using (System.IO.StreamReader reader = new System.IO.StreamReader(stream, Encoding.UTF8, true))
-                        {
-                            string text = reader.ReadToEnd();
-                            if (text.Length < 200) return null;
-
-                            string head = text.Length > 200 ? text.Substring(0, 200) : text;
-                            if (head.IndexOf("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                head.IndexOf("<html", StringComparison.OrdinalIgnoreCase) >= 0)
-                                return null;
-
-                            return text;
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Debug("HOSTS", "скачивание " + url + ": " + ex.Message);
+                Log.Debug("HOSTS", "скачивание " + url + ": " + result.Error);
                 return null;
             }
+
+            string text = result.Body;
+            if (text == null) return null;
+
+            // Короткий ответ — почти наверняка заглушка провайдера, а не hosts.
+            if (text.Length < 200) return null;
+
+            string head = text.Length > 200 ? text.Substring(0, 200) : text;
+            if (head.IndexOf("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                head.IndexOf("<html", StringComparison.OrdinalIgnoreCase) >= 0)
+                return null;
+
+            return text;
         }
 
         private static string ReadLocal(Source source)

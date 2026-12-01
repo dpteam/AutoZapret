@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
-using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using AutoZapret.App;
@@ -33,6 +32,13 @@ namespace AutoZapret.Update
 
         private static DateTime _lastCheck = DateTime.MinValue;
         private static UpdateCheck _lastResult;
+
+        /// <summary>
+        /// Последняя причина отказа загрузки. Живёт отдельным полем, потому что
+        /// GetJson отдаёт null и по «нет сети», и по «сервер ответил 404» —
+        /// а человеку нужны разные советы.
+        /// </summary>
+        private static string LastError;
 
         /// <summary>Канал обновлений: `stable` или `beta`. Ставится из настроек перед Check().</summary>
         public string Channel = "stable";
@@ -63,19 +69,44 @@ namespace AutoZapret.Update
 
             string tag = null;
 
-            // 1) GitHub API
-            tag = IsBeta ? TryApiList() : TryApi();
+            LastError = null;
 
-            // 2) Atom-лента как резерв (API отдаёт 403 при исчерпании лимита)
+            // 1) Atom-лента — ПЕРВОЙ, а не резервом.
+            //
+            // Замерено 01.12.2026 на линии, где api.github.com подменён:
+            //   releases.atom через github.com  -> 200 за 0.57 с (14 КБ)
+            //   api.github.com/releases/latest  -> таймаут 12 с, ответа нет
+            //
+            // Системный DNS отдаёт для api.github.com адрес 31.58.216.201
+            // (RIPE: vpslayer, NL) — чёрную дыру, которая не отвечает вовсе.
+            // Тот же адрес выдан и для web.archive.org, то есть это один
+            // перехватчик на разные домены, а не geo-DNS.
+            //
+            // Раньше API стоял первым, и на такой сети КАЖДАЯ проверка
+            // обновлений начиналась с 10 секунд ожидания в пустоту, а потом
+            // всё равно уходила в ленту. Теперь наоборот: лента живёт на
+            // github.com (140.82.121.x, резолвится верно), не имеет лимита
+            // запросов и отдаёт пре-релизы — а нам нужны именно они, пока
+            // версия 0.x.
+            tag = TryAtom();
+
+            // 2) GitHub API — резерв. Он точнее (отдаёт `tag_name` и флаг
+            // `prerelease` без разбора HTML), но зависит от лимита 60/час и
+            // от того, что домен не подменён.
             if (tag == null)
             {
-                Report("API недоступен, пробую ленту релизов…");
-                tag = TryAtom();
+                Report("лента релизов недоступна, пробую API…");
+                tag = IsBeta ? TryApiList() : TryApi();
             }
 
             if (tag == null)
             {
-                check.Message = "не удалось проверить (нет сети или репозиторий недоступен)";
+                // Текст ошибки обязан назвать, ЧТО пробовали. Иначе «нет сети»
+                // отправляет человека проверять кабель, хотя сеть есть, а
+                // адрес ему подменили, и мы уже пробовали и прибитый адрес,
+                // и зеркало.
+                check.Message = "не удалось проверить: " +
+                                (string.IsNullOrEmpty(LastError) ? "нет сети или репозиторий недоступен" : LastError);
                 _lastResult = check;
                 _lastCheck = DateTime.UtcNow;
                 return check;
@@ -161,43 +192,41 @@ namespace AutoZapret.Update
             }
         }
 
-        /// <summary>GET JSON/текст с учётом токена и Tls12. null при ошибке.</summary>
+        /// <summary>
+        /// GET JSON/текст. null при ошибке.
+        ///
+        /// Транспорт — PinnedHttp: сначала обычное соединение, затем адрес из
+        /// DoH, затем зеркало. Причина в замере 01.12.2026: системный DNS
+        /// отдавал для api.github.com чужой адрес 31.58.216.201, который не
+        /// отвечает вовсе, а через DoH то же имя разрешалось в настоящий
+        /// 140.82.121.5. Раньше это выглядело как «нет сети».
+        /// </summary>
         private static string GetJson(string url)
         {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            headers["Accept"] = "application/vnd.github+json";
 
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
-            request.UserAgent = "AutoZapret/" + AppInfo.Version;
-            request.Accept = "application/vnd.github+json";
-            request.Timeout = 10000;
-
+            // Токен поднимает лимит GitHub API с 60 запросов в час до 5000.
+            // Он нужен только разработчику; обычный пользователь идёт без него,
+            // и путь доставки от этого не меняется.
             string token = Environment.GetEnvironmentVariable("GH_TOKEN");
             if (string.IsNullOrEmpty(token)) token = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
-            if (!string.IsNullOrEmpty(token)) request.Headers.Add("Authorization", "Bearer " + token);
+            if (!string.IsNullOrEmpty(token)) headers["Authorization"] = "Bearer " + token;
 
-            try
+            PinnedResult result = PinnedHttp.GetWithFallback(url, 12000, 8 * 1024 * 1024, headers);
+
+            if (!result.Ok)
             {
-                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-                using (Stream stream = response.GetResponseStream())
-                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
-                {
-                    return reader.ReadToEnd();
-                }
-            }
-            catch (WebException ex)
-            {
-                HttpWebResponse response = ex.Response as HttpWebResponse;
-                if (response != null)
-                {
-                    Log.Debug("UPD", "GET " + url + " -> " + (int)response.StatusCode);
-                    response.Dispose();
-                }
-                else
-                {
-                    Log.Debug("UPD", "GET " + url + " -> " + ex.Status + ": " + ex.Message);
-                }
+                // Причины накапливаем, а не перезаписываем: сначала отвалилась
+                // лента, потом API — человеку нужно видеть обе, иначе «не
+                // удалось проверить» скрывает, что прибитый адрес и зеркало
+                // уже пробовали.
+                LastError = LastError == null ? result.Error : LastError + "; " + result.Error;
+                Log.Debug("UPD", "GET " + url + " -> " + result.Error);
                 return null;
             }
+
+            return result.Body;
         }
 
         private string TryAtom()
@@ -531,20 +560,22 @@ namespace AutoZapret.Update
 
         private static string DownloadFile(string url, string target)
         {
+            // Архив и контрольные суммы — байты, а не текст: пишем Raw,
+            // иначе перекодировка в UTF-8 испортит zip и SHA-256 не сойдётся
+            // (и виноватой будет «подмена архива»).
+            PinnedResult result = PinnedHttp.GetWithFallback(url, 30000, 64 * 1024 * 1024);
+
+            if (!result.Ok)
+                return "скачивание: " + result.Error;
+
             try
             {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-
-                using (WebClient client = new WebClient())
-                {
-                    client.Headers.Add("User-Agent", "AutoZapret/" + AppInfo.Version);
-                    client.DownloadFile(url, target);
-                }
+                File.WriteAllBytes(target, result.Raw);
                 return null;
             }
             catch (Exception ex)
             {
-                return "скачивание: " + ex.Message;
+                return "запись файла: " + ex.Message;
             }
         }
 

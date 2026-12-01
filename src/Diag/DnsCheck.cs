@@ -54,9 +54,41 @@ namespace AutoZapret.Diag
         public string DohText() { return DnsCheck.Join(Doh); }
     }
 
+    /// <summary>
+    /// Один адрес, выданный сразу нескольким доменам, хотя DoH его не знает.
+    ///
+    /// Это признак общего перехватчика, а не geo-DNS. Замерено 01.12.2026:
+    /// системный DNS отдавал `31.58.216.201` и для `api.github.com`, и для
+    /// `web.archive.org`, а публичные резолверы — настоящие `140.82.121.5` и
+    /// `207.241.237.3`. GitHub и Internet Archive — разные организации на
+    /// разном железе; один адрес у них невозможен.
+    ///
+    /// ПОЧЕМУ НЕ ПРОСТО «одинаковый адрес». У `www.youtube.com` и
+    /// `www.google.com` адрес тоже может совпасть — оба Google, и это
+    /// нормально. Поэтому признак строже: адрес должен отсутствовать в
+    /// ответах DoH ВО ВСЕХ доменах. Настоящий адрес хоть один резолвер да
+    /// назовёт; подставной не назовёт никто.
+    /// </summary>
+    public sealed class DnsCollapse
+    {
+        public IPAddress Ip;
+        public List<string> Hosts = new List<string>();
+
+        public string Text()
+        {
+            string ip = Ip == null ? "?" : Ip.ToString();
+
+            return ip + " выдан " + Hosts.Count + " разным доменам (" +
+                   string.Join(", ", Hosts.ToArray()) + "), но его нет ни в одном ответе DoH";
+        }
+    }
+
     public sealed class DnsCheckReport
     {
         public List<DnsCheckRow> Rows = new List<DnsCheckRow>();
+
+        /// <summary>Адреса, выданные нескольким доменам и неизвестные DoH.</summary>
+        public List<DnsCollapse> Collapsed = new List<DnsCollapse>();
 
         public string DohServer = "";
 
@@ -78,6 +110,15 @@ namespace AutoZapret.Diag
         public string Summary()
         {
             if (Rows.Count == 0) return "нечего проверять";
+
+            // Схлопывание проверяем ПЕРВЫМ: это самая однозначная находка.
+            // Даже если по каждому домену вердикт «differs» (geo-DNS), общий
+            // адрес для разных сайтов объяснить им нельзя.
+            if (Collapsed.Count > 0)
+            {
+                return "НАЙДЕН ОБЩИЙ ПЕРЕХВАТЧИК: " + Collapsed[0].Text() +
+                       ". Один адрес на разные сайты — это подмена, а не geo-DNS";
+            }
 
             if (!DohWorks)
                 return "DoH недоступен — проверить подмену нечем. Это само по себе находка: " +
@@ -133,6 +174,23 @@ namespace AutoZapret.Diag
                 "discord.com",
                 "www.google.com",
                 "github.com",
+
+                // `api.github.com` отдельно от `github.com`: 01.12.2026
+                // замерено, что подменяют именно его (системный DNS отдавал
+                // 31.58.216.201 — чёрную дыру), а сам `github.com` резолвился
+                // верно. Наш апдейтер раньше ходил в API и на такой сети
+                // ждал 10 секунд в пустоту.
+                "api.github.com",
+
+                // `web.archive.org` — ВТОРОЙ домен с той же заглушкой.
+                //
+                // Нужен именно второй: один адрес, выданный разным сайтам,
+                // geo-DNS объяснить не может, и это единственный признак
+                // перехвата, который не спутать с anycast. С одним доменом
+                // проверка честно говорит «адреса разные, может быть geo-DNS»
+                // — и настоящую подмену не называет.
+                "web.archive.org",
+
                 "www.twitch.tv",
                 "cloudflare.com"
             };
@@ -214,7 +272,68 @@ namespace AutoZapret.Diag
                 report.Rows.Add(row);
             }
 
+            report.Collapsed = FindCollapsed(report.Rows);
+
             return report;
+        }
+
+        /// <summary>
+        /// Найти адреса, выданные нескольким доменам и неизвестные DoH.
+        ///
+        /// public и чистая — как `Judge`: это решение о подмене, и проверять
+        /// его надо на подготовленных данных, а не на удачной сети.
+        ///
+        /// Правило: адрес считается подставным, если он есть в системных
+        /// ответах ДВУХ И БОЛЬШЕ доменов и НЕ встречается ни в одном ответе
+        /// DoH. Настоящий адрес хоть один резолвер да назовёт.
+        /// </summary>
+        public static List<DnsCollapse> FindCollapsed(List<DnsCheckRow> rows)
+        {
+            List<DnsCollapse> result = new List<DnsCollapse>();
+
+            if (rows == null || rows.Count == 0) return result;
+
+            // Все адреса, которые подтвердил DoH. Если адрес здесь есть —
+            // он настоящий, сколько бы доменов его ни получили.
+            HashSet<string> known = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (DnsCheckRow row in rows)
+                foreach (IPAddress ip in row.Doh)
+                    known.Add(ip.ToString());
+
+            // Группируем системные адреса по значению, помня, каким доменам
+            // они достались. Один домен может получить адрес дважды — это
+            // не повод считать его двумя.
+            Dictionary<string, DnsCollapse> byIp =
+                new Dictionary<string, DnsCollapse>(StringComparer.Ordinal);
+
+            foreach (DnsCheckRow row in rows)
+            {
+                HashSet<string> seenHere = new HashSet<string>(StringComparer.Ordinal);
+
+                foreach (IPAddress ip in row.System)
+                {
+                    string key = ip.ToString();
+
+                    if (known.Contains(key)) continue;      // DoH подтвердил — не подмена
+                    if (!seenHere.Add(key)) continue;       // повтор внутри домена
+
+                    DnsCollapse group;
+
+                    if (!byIp.TryGetValue(key, out group))
+                    {
+                        group = new DnsCollapse { Ip = ip };
+                        byIp[key] = group;
+                    }
+
+                    group.Hosts.Add(row.Host);
+                }
+            }
+
+            foreach (DnsCollapse group in byIp.Values)
+                if (group.Hosts.Count >= 2) result.Add(group);
+
+            return result;
         }
 
         /// <summary>Ответ системного DNS. Пустой список — не ответил.</summary>

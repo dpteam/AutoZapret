@@ -3,8 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Net;
-using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -131,6 +129,12 @@ namespace AutoZapret.Update
         private readonly string _engineDir;
         private readonly string _backupDir;
 
+        /// <summary>
+        /// Причина последнего отказа загрузки: «нет сети» и «адрес подменён»
+        /// требуют разных советов, а оба выглядят как null из Download.
+        /// </summary>
+        private static string LastError;
+
         public EngineUpdater()
         {
             _engineDir = Paths.EngineDir;
@@ -149,10 +153,13 @@ namespace AutoZapret.Update
 
             Report("проверяю версию в апстриме…");
 
+            LastError = null;
+
             string latest = Download(VersionUrl);
             if (latest == null)
             {
-                check.Message = "не удалось получить версию (нет сети?)";
+                check.Message = "не удалось получить версию: " +
+                                (string.IsNullOrEmpty(LastError) ? "нет сети?" : LastError);
                 Log.Warn("UPD", check.Message);
                 return check;
             }
@@ -196,16 +203,21 @@ namespace AutoZapret.Update
         {
             try
             {
-                using (HttpClient http = new HttpClient())
+                // Через PinnedHttp, а не HttpClient: на линии с подменой DNS
+                // имя может разрешиться в чужой адрес, и тогда «апстрим не
+                // узнали» — это не отсутствие сети, а перехват. PinnedHttp
+                // пробует прямой путь, затем адрес из DoH, затем зеркало.
+                PinnedResult result = PinnedHttp.GetWithFallback(UpstreamAtom, 10000, 2 * 1024 * 1024);
+
+                if (!result.Ok)
                 {
-                    http.Timeout = TimeSpan.FromSeconds(10);
-
-                    string atom = http.GetStringAsync(UpstreamAtom).GetAwaiter().GetResult();
-
-                    Match m = Regex.Match(atom, "/releases/tag/(v?[0-9][0-9A-Za-z.\\-]*)");
-
-                    return m.Success ? m.Groups[1].Value : "";
+                    Log.Debug("UPD", "апстрим zapret: " + result.Error);
+                    return "";
                 }
+
+                Match m = Regex.Match(result.Body, "/releases/tag/(v?[0-9][0-9A-Za-z.\\-]*)");
+
+                return m.Success ? m.Groups[1].Value : "";
             }
             catch (Exception ex)
             {
@@ -567,28 +579,19 @@ namespace AutoZapret.Update
 
         private static string Download(string url)
         {
-            try
-            {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            // Транспорт — PinnedHttp: имя разрешается через DoH, если системный
+            // DNS отдал чужой адрес. Формат ответа и его проверка не меняются:
+            // вызывающий по-прежнему получает текст или null.
+            PinnedResult result = PinnedHttp.GetWithFallback(url, 15000, 4 * 1024 * 1024);
 
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
-                request.UserAgent = "AutoZapret/" + AppInfo.Version;
-                request.Timeout = 15000;
-                request.ReadWriteTimeout = 15000;
-
-                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-                using (Stream stream = response.GetResponseStream())
-                {
-                    if (stream == null) return null;
-                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
-                        return reader.ReadToEnd();
-                }
-            }
-            catch (Exception ex)
+            if (!result.Ok)
             {
-                Log.Warn("UPD", "скачивание " + url + ": " + ex.Message);
+                LastError = result.Error;
+                Log.Warn("UPD", "скачивание " + url + ": " + result.Error);
                 return null;
             }
+
+            return result.Body;
         }
 
         private void Report(string message)

@@ -85,6 +85,14 @@ namespace AutoZapret.Android.Diag
                 case "net.speed":
                     return SpeedBridge.Handle(owner, action, msg);
 
+                // Аварийный режим: одна кнопка — техника fake, включение VPN,
+                // честная проверка и совет, если не помогло. Возврат прежних
+                // настроек — отдельным действием.
+                case "emergency.run":
+                case "emergency.restore":
+                case "emergency.state":
+                    return EmergencyBridge.Handle(owner, action, msg);
+
                 default:
                     return false;
             }

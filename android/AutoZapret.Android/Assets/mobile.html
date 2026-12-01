@@ -391,6 +391,38 @@
     </div>
   </div>
 
+  <!--
+    Аварийный режим — сразу после «Питание» и до прокрутки.
+
+    Это то, что человек ищет, когда обычный обход не работает: в поездке, на
+    чужой сети, без возможности разбираться в списке техник. Одна кнопка —
+    техника с наибольшим шансом, включение обхода и ЧЕСТНЫЙ ответ, помогло ли.
+  -->
+  <div class="card" id="emg-card">
+    <div class="label" style="margin-bottom:8px">Аварийный режим</div>
+    <div class="hint" style="margin-bottom:10px">
+      если обычный обход не работает — эта кнопка ставит технику с наибольшим
+      шансом (fake) и проверяет её
+    </div>
+
+    <button class="power" id="emg-run" style="min-height:48px"
+            aria-label="Включить аварийный режим: техника fake, включение обхода и проверка">
+      Включить аварийный режим
+    </button>
+
+    <!--
+      Кнопка возврата появляется только когда аварийный режим действительно
+      включали: постоянная серая кнопка «вернуть» рядом с рабочей читается как
+      «уже что-то сломано».
+    -->
+    <button class="vpn" id="emg-restore" style="min-height:48px;display:none"
+            aria-label="Вернуть настройки, которые были до аварийного режима">
+      Вернуть как было
+    </button>
+
+    <div class="verdict" id="emg-note" style="white-space:pre-line" aria-live="polite"></div>
+  </div>
+
   <div class="card">
     <div class="row">
       <div>
@@ -821,6 +853,9 @@
     else if (msg.type === "tgproxy.settings.result") renderTgSettings(msg);
     else if (msg.type === "relay.test.result") renderRelayTest(msg);
     else if (msg.type === "cfproxy.check.result") renderCfPoolCheck(msg);
+    else if (msg.type === "emergency.result") renderEmergency(msg);
+    else if (msg.type === "emergency.restore.result") renderEmergencyRestore(msg);
+    else if (msg.type === "emergency.state.result") renderEmergencyState(msg);
   };
 
   // Состояние Telegram-прокси и ссылка для Telegram.
@@ -2134,8 +2169,136 @@
     logClear.addEventListener("click", function () { send("logs.clear"); });
   }
 
+  // ---- Аварийный режим
+  //
+  // Одна кнопка: поставить технику с наибольшим шансом (`fake` с TTL 8 — по
+  // замерам на живой сети она единственная пробивает всё), включить обход и
+  // ПРОВЕРИТЬ его. Ответ приходит отдельным сообщением `emergency.result`.
+  //
+  // Правило то же, что у остальных долгих операций: кнопка блокируется, ответ
+  // возвращает её в любом случае, а таймер — последняя страховка, если ответа
+  // нет вовсе. Без таймера кнопка осталась бы серой навсегда, и это выглядит
+  // как «программа зависла».
+  //
+  // Бюджет 45 с: подъём VPN до 8 с, две проверки через обход до 8 с каждая,
+  // плюс прямые пробы для совета. Настоящий ответ приходит раньше.
+
+  var EMERGENCY_BUDGET = 45000;
+  var EMERGENCY_RESTORE_BUDGET = 15000;
+
+  var emgRun = document.getElementById("emg-run");
+  var emgRestore = document.getElementById("emg-restore");
+  var emgNote = document.getElementById("emg-note");
+
+  function emgText(value, cls) {
+    if (!emgNote) return;
+    emgNote.className = "verdict " + (cls || "");
+    emgNote.textContent = value || "";
+  }
+
+  // Подпись запоминаем в атрибуте при первом нажатии: таймер вернёт кнопку из
+  // сохранённого текста, а не из «…».
+  function emgBusy(btn, text) {
+    if (!btn) return;
+    if (!btn.getAttribute("data-label")) btn.setAttribute("data-label", btn.textContent);
+    btn.disabled = true;
+    btn.textContent = text;
+  }
+
+  function emgIdle(btn) {
+    if (!btn) return;
+    btn.disabled = false;
+    btn.textContent = btn.getAttribute("data-label") || btn.textContent;
+  }
+
+  // Кнопка возврата — только когда есть что возвращать: её наличие и есть
+  // признак «аварийный режим включали».
+  function emgShowRestore(available) {
+    if (emgRestore) emgRestore.style.display = available ? "" : "none";
+  }
+
+  function renderEmergency(msg) {
+    emgIdle(emgRun);
+
+    var lines = [];
+    lines.push(msg.verdict || (msg.ok ? "обход работает" : "аварийный режим не помог"));
+
+    (msg.checked || []).forEach(function (item) {
+      lines.push((item.ok ? "✓ " : "✗ ") + (item.host || "?") +
+                 (item.ok ? ", " + (item.ms || 0) + " мс"
+                          : ", " + (item.error || "нет ответа")));
+    });
+
+    if (msg.advice) lines.push(msg.advice);
+
+    emgText(lines.join("\n"), msg.ok ? "ok" : "bad");
+
+    // Кнопку возврата показываем только если снимок прежних настроек реально
+    // есть: при отказе на самом первом шаге его не создают, и кнопка
+    // «вернуть» тогда ничего бы не вернула.
+    emgShowRestore(!!msg.backup);
+  }
+
+  function renderEmergencyRestore(msg) {
+    emgIdle(emgRestore);
+
+    var lines = [];
+    lines.push(msg.ok
+      ? "настройки возвращены: " + (msg.technique || "")
+      : "вернуть не удалось");
+
+    if (msg.note) lines.push(msg.note);
+
+    emgText(lines.join("\n"), msg.ok ? "ok" : "bad");
+
+    // Снимок одноразовый: после успешного возврата возвращать больше нечего.
+    if (msg.ok) emgShowRestore(false);
+  }
+
+  function renderEmergencyState(msg) {
+    // Кнопку возврата показывает только факт сохранённого снимка, а не наше
+    // предположение: иначе она висела бы у всех и ничего не делала.
+    emgShowRestore(!!msg.available);
+  }
+
+  if (emgRun) {
+    emgRun.addEventListener("click", function () {
+      emgBusy(emgRun, "Включаю…");
+      emgText("ставлю технику fake, включаю обход и проверяю — до 30 секунд…", "warn");
+
+      send("emergency.run");
+
+      setTimeout(function () {
+        if (!emgRun.disabled) return;
+
+        emgIdle(emgRun);
+        emgText("аварийный режим не ответил за 45 с. Обход мог включиться — " +
+                "посмотрите состояние выше и журнал.", "bad");
+      }, EMERGENCY_BUDGET);
+    });
+  }
+
+  if (emgRestore) {
+    emgRestore.addEventListener("click", function () {
+      emgBusy(emgRestore, "Возвращаю…");
+
+      send("emergency.restore");
+
+      setTimeout(function () {
+        if (!emgRestore.disabled) return;
+
+        emgIdle(emgRestore);
+        emgText("возврат настроек не ответил — попробуйте ещё раз", "bad");
+      }, EMERGENCY_RESTORE_BUDGET);
+    });
+  }
+
   send("ready");
   send("apps.list");
+
+  // Что сейчас: нужен только ответ на вопрос «аварийный режим включали?» —
+  // от него зависит видимость кнопки «Вернуть как было».
+  send("emergency.state");
 })();
 </script>
 </body>
