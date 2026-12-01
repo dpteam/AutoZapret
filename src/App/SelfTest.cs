@@ -42,6 +42,20 @@ namespace AutoZapret.App
             string settingsPath = Paths.SettingsFile;
             string settingsBackup = AtomicFile.ReadAllTextOrNull(settingsPath);
 
+            // Свои стратегии лежат в `assets/strategies/strategies.custom.json`,
+            // то есть в КАТАЛОГЕ ПОСТАВКИ, и проверки этого файла его создают
+            // и меняют. На CI это незаметно (файла нет и никто не смотрит),
+            // а на машине разработчика после `--selftest` в `assets/` остаётся
+            // чужая стратегия «копия проверки», и следующий `publish` увезёт
+            // её в релиз вместе с программой.
+            //
+            // Поэтому запоминаем файл до прогона и возвращаем как было —
+            // ровно как со `settings.json`. Selftest не имеет права менять
+            // то, что поставляется.
+            string customPath = Paths.CustomStrategiesFile;
+            string customBackup = AtomicFile.ReadAllTextOrNull(customPath);
+            bool customExisted = customBackup != null;
+
             try
             {
                 Section("окружение");
@@ -320,6 +334,7 @@ namespace AutoZapret.App
             finally
             {
                 RestoreSettings(settingsPath, settingsBackup);
+                RestoreCustomStrategies(customPath, customBackup, customExisted);
             }
 
             Report.AppendLine();
@@ -9498,9 +9513,15 @@ namespace AutoZapret.App
             // опечатка в условии или новый return null уносит профили у
             // стратегий, которые к udplen отношения не имеют.
             //
-            // 136 — это сколько стратегий v1 разбиралось в исполнимые до этих
-            // веток (проверено `--own-compat` до и после). Нижняя граница, а не
-            // равенство: набор может вырасти, и это не повод краснеть.
+            // 135 — сколько стратегий КАТАЛОГА v1 разбирается в исполнимые
+            // (замерено `--own-compat`). Прежнее число 136 было получено
+            // вместе со своими стратегиями из `strategies.custom.json`, которые
+            // selftest сам же и добавляет: на машине разработчика их было 2,
+            // на чистом клоне 0 — отсюда «137 из 148» локально и «135 из 146»
+            // на CI при одном и том же каталоге. Теперь считаются только
+            // поставляемые стратегии, и число одно и то же везде.
+            //
+            // Нижняя граница, а не равенство: каталог может вырасти.
             if (!Directory.Exists(Paths.EngineListsDir))
             {
                 Skip("совместимость: каталог v1 не стал хуже", "engine\\lists не установлен");
@@ -9509,21 +9530,60 @@ namespace AutoZapret.App
             {
                 int catalogUsable = 0, catalogTotal = 0;
 
+                // Кто именно не исполним — по имени и причине.
+                //
+                // Без этого проверка говорит «135 из 146 (было 136)» и не даёт
+                // ни одной зацепки: непонятно ни что сломалось, ни из-за чего.
+                // А разница в одну стратегию между машиной разработчика и CI
+                // возникает от ЛЮБОГО файла в engine/ — набор там качается
+                // заново, и локальные остатки с прошлых скачиваний его
+                // маскируют. Поэтому причину печатаем всегда, а не только
+                // при провале: следующая такая поломка будет видна сразу.
+                List<string> catalogUnusable = new List<string>();
+
                 foreach (AutoZapret.Zapret.Strategy each in store.All)
                 {
                     if (string.Equals(each.Engine, "v2", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    // Только КАТАЛОГ, без своих стратегий.
+                    //
+                    // Свои лежат в `assets/strategies/strategies.custom.json`,
+                    // и selftest сам их туда добавляет (проверки обмена и
+                    // копирования). Поэтому на машине разработчика число было
+                    // на 2 больше, чем на чистом клоне, и проверка «136»
+                    // проходила локально и падала на CI — при одинаковом
+                    // каталоге. Считать надо то, что поставляется, а не то,
+                    // что накопилось в рабочем каталоге.
+                    if (each.Custom) continue;
 
                     catalogTotal++;
 
                     AutoZapret.Zapret.Own.CompatResult catalogCompat =
                         AutoZapret.Zapret.Own.WinwsCompat.Parse(each, placeholders);
 
-                    if (catalogCompat.Ok) catalogUsable++;
+                    if (catalogCompat.Ok)
+                    {
+                        catalogUsable++;
+                        continue;
+                    }
+
+                    string why = catalogCompat.Summary();
+
+                    if (catalogCompat.Dropped.Count > 0)
+                        why += " [" + catalogCompat.Dropped[0] + "]";
+
+                    catalogUnusable.Add(each.Id + ": " + why);
                 }
 
                 Check("совместимость: каталог v1 не стал хуже",
-                    catalogUsable >= 136,
-                    catalogUsable + " из " + catalogTotal + " (было 136)");
+                    catalogUsable >= 135,
+                    catalogUsable + " из " + catalogTotal + " (было 135)" +
+                    (catalogUnusable.Count == 0
+                        ? ""
+                        : "; не исполнимых " + catalogUnusable.Count + ": " +
+                          string.Join(" | ", catalogUnusable.GetRange(
+                              0, Math.Min(4, catalogUnusable.Count)).ToArray()) +
+                          (catalogUnusable.Count > 4 ? " и ещё " + (catalogUnusable.Count - 4) : "")));
             }
         }
 
@@ -12259,6 +12319,33 @@ namespace AutoZapret.App
             catch (Exception ex)
             {
                 Log.Warn("APP", "не удалось восстановить настройки: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Вернуть файл своих стратегий как было.
+        ///
+        /// Отдельно от настроек, хотя тело похожее: причина другая. Этот файл
+        /// лежит в `assets/strategies`, то есть в каталоге ПОСТАВКИ, и всё,
+        /// что в нём окажется, уедет в релиз вместе с программой. Проверки
+        /// обмена и копирования создают там стратегию «копия проверки», и
+        /// раньше она оставалась навсегда.
+        /// </summary>
+        private static void RestoreCustomStrategies(string path, string backup, bool existed)
+        {
+            try
+            {
+                if (existed)
+                {
+                    AtomicFile.WriteAllText(path, backup);
+                    return;
+                }
+
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("APP", "не удалось восстановить свои стратегии: " + ex.Message);
             }
         }
     }
