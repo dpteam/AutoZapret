@@ -325,6 +325,9 @@ namespace AutoZapret.App
 
                 Section("загрузка при подменённом DNS");
                 TestPinnedHttp();
+
+                Section("HTTP-прокси для программ");
+                TestHttpProxy();
             }
             catch (Exception ex)
             {
@@ -12300,6 +12303,419 @@ namespace AutoZapret.App
             Check("аварийный: контроль первым",
                 targets.Count > 0 && targets[0].Url.IndexOf("example.com", StringComparison.Ordinal) >= 0,
                 targets.Count > 0 ? targets[0].Url : "нет целей");
+        }
+
+        /// <summary>
+        /// HTTP-прокси для программ: сначала разбор запроса чистыми функциями,
+        /// затем живой прогон на loopback.
+        ///
+        /// Сеть здесь только 127.0.0.1 и только порт 0. Проверяем свой код, а
+        /// не провайдера: наружу ничего не открывается, и на машине без
+        /// интернета проверка остаётся осмысленной.
+        /// </summary>
+        private static void TestHttpProxy()
+        {
+            string host;
+            int port;
+
+            // ---- разбор строки запроса
+
+            bool ok = AutoZapret.Proxy.HttpProxyServer.ParseConnect(
+                "CONNECT example.com:443 HTTP/1.1", out host, out port);
+
+            Check("прокси: CONNECT разобран", ok && host == "example.com" && port == 443,
+                host + ":" + port.ToString(CultureInfo.InvariantCulture));
+
+            Check("прокси: CONNECT без порта отвергнут",
+                !AutoZapret.Proxy.HttpProxyServer.ParseConnect("CONNECT example.com HTTP/1.1", out host, out port),
+                "отказ");
+
+            Check("прокси: порт 0 отвергнут",
+                !AutoZapret.Proxy.HttpProxyServer.ParseConnect("CONNECT example.com:0 HTTP/1.1", out host, out port),
+                "отказ");
+
+            Check("прокси: порт 65536 отвергнут",
+                !AutoZapret.Proxy.HttpProxyServer.ParseConnect("CONNECT example.com:65536 HTTP/1.1", out host, out port),
+                "отказ");
+
+            Check("прокси: порт abc отвергнут",
+                !AutoZapret.Proxy.HttpProxyServer.ParseConnect("CONNECT example.com:abc HTTP/1.1", out host, out port),
+                "отказ");
+
+            Check("прокси: GET не считается CONNECT",
+                !AutoZapret.Proxy.HttpProxyServer.ParseConnect("GET http://example.com/ HTTP/1.1", out host, out port),
+                "отказ");
+
+            // Имя уходит в резолвер и в сокет, поэтому `..` и слэш — отказ,
+            // а не «попробуем как есть».
+            Check("прокси: мусор в имени отвергнут",
+                !AutoZapret.Proxy.HttpProxyServer.ParseConnect("CONNECT example.com:443/../x HTTP/1.1", out host, out port),
+                "отказ");
+
+            ok = AutoZapret.Proxy.HttpProxyServer.ParseConnect("CONNECT [::1]:443 HTTP/1.1", out host, out port);
+
+            Check("прокси: IPv6 в скобках принят", ok && host == "[::1]" && port == 443,
+                host + ":" + port.ToString(CultureInfo.InvariantCulture));
+
+            Check("прокси: имя проверяется",
+                AutoZapret.Proxy.HttpProxyServer.IsSafeHost("example.com") &&
+                !AutoZapret.Proxy.HttpProxyServer.IsSafeHost("a b") &&
+                !AutoZapret.Proxy.HttpProxyServer.IsSafeHost("..") &&
+                !AutoZapret.Proxy.HttpProxyServer.IsSafeHost(""), "ok");
+
+            // ---- позиции разреза
+
+            int[] cuts;
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.NormalizePositions(new int[] { 1 }, 1);
+            Check("прокси: разрез короче 3 байт не нужен", cuts.Length == 0, cuts.Length + " позиций");
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.NormalizePositions(new int[] { 1, 1, 2 }, 10);
+            Check("прокси: повторы позиций убраны",
+                cuts.Length == 2 && cuts[0] == 1 && cuts[1] == 2, JoinInts(cuts));
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.NormalizePositions(new int[] { 0, -1, 10 }, 10);
+            Check("прокси: позиции вне пакета отброшены", cuts.Length == 0, cuts.Length + " позиций");
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.NormalizePositions(null, 10);
+            Check("прокси: пустой список позиций", cuts.Length == 0, cuts.Length + " позиций");
+
+            // ---- безопасные позиции.
+            //
+            // Замерено: первый сегмент в 1-10 байт сеть выбрасывает, и сайты,
+            // которые открывались, перестают открываться (youtube, discord).
+            // Поэтому значение `1` из чужих стратегий в прокси не переносится,
+            // и это правило закреплено тестом, а не комментарием.
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.SafePositions(new int[] { 1 });
+            Check("прокси: позиция 1 заменена безопасной",
+                cuts.Length == 1 && cuts[0] == AutoZapret.Proxy.HttpProxyServer.DefaultCut, JoinInts(cuts));
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.SafePositions(new int[] { 1, 2, 5, 10 });
+            Check("прокси: все крошечные позиции отброшены",
+                cuts.Length == 1 && cuts[0] == AutoZapret.Proxy.HttpProxyServer.DefaultCut, JoinInts(cuts));
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.SafePositions(new int[] { 1, 20, 50 });
+            Check("прокси: безопасные позиции сохранены",
+                cuts.Length == 2 && cuts[0] == 20 && cuts[1] == 50, JoinInts(cuts));
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.SafePositions(null);
+            Check("прокси: без стратегии — безопасная позиция по умолчанию",
+                cuts.Length == 1 && cuts[0] == AutoZapret.Proxy.HttpProxyServer.DefaultCut, JoinInts(cuts));
+
+            cuts = AutoZapret.Proxy.HttpProxyServer.SafePositions(new int[] { 12 });
+            Check("прокси: граница безопасности включена",
+                cuts.Length == 1 && cuts[0] == 12, JoinInts(cuts));
+
+            Check("прокси: позиция по умолчанию не ниже границы",
+                AutoZapret.Proxy.HttpProxyServer.DefaultCut >= AutoZapret.Proxy.HttpProxyServer.MinSafeCut,
+                AutoZapret.Proxy.HttpProxyServer.DefaultCut + " >= " + AutoZapret.Proxy.HttpProxyServer.MinSafeCut);
+
+            // ---- живой прогон: CONNECT через прокси в локальное эхо
+            System.Net.Sockets.TcpListener echo = null;
+            System.Threading.Thread echoThread = null;
+            AutoZapret.Proxy.HttpProxyServer proxy = null;
+
+            try
+            {
+                try
+                {
+                    echo = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                    echo.Start();
+                }
+                catch (Exception ex)
+                {
+                    Skip("прокси: живой прогон на loopback", "сокеты недоступны: " + ex.Message);
+                    return;
+                }
+
+                int echoPort = ((System.Net.IPEndPoint)echo.LocalEndpoint).Port;
+                System.Net.Sockets.TcpListener accepted = echo;
+
+                echoThread = new System.Threading.Thread(delegate ()
+                {
+                    try
+                    {
+                        using (System.Net.Sockets.TcpClient serverSide = accepted.AcceptTcpClient())
+                        using (System.Net.Sockets.NetworkStream stream = serverSide.GetStream())
+                        {
+                            serverSide.NoDelay = true;
+
+                            byte[] buffer = new byte[4096];
+                            int n;
+
+                            while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                stream.Write(buffer, 0, n);
+                                stream.Flush();
+                            }
+                        }
+                    }
+                    catch { }
+                })
+                { IsBackground = true, Name = "selftest-http-echo" };
+
+                echoThread.Start();
+
+                AutoZapret.Proxy.HttpProxyConfig config = new AutoZapret.Proxy.HttpProxyConfig();
+                config.Bind = "127.0.0.1";
+                config.Port = 0;            // свободный: 12334 может быть занят
+                config.Desync = false;      // разрез проверяется отдельно, здесь — туннель
+                config.ResolveViaDoh = false;
+
+                proxy = new AutoZapret.Proxy.HttpProxyServer();
+
+                string started = proxy.Start(config);
+
+                Check("прокси: запуск на свободном порту",
+                    started == null && proxy.IsRunning && proxy.Port > 0,
+                    started ?? ("порт " + proxy.Port.ToString(CultureInfo.InvariantCulture)));
+
+                if (started != null) return;
+
+                int proxyPort = proxy.Port;
+
+                // Второй экземпляр на занятом порту обязан ОТКАЗАТЬ с текстом.
+                // Автоподбор порта спрятал бы двойной запуск: человек правил бы
+                // настройки в новом окне, а браузер говорил со старым.
+                AutoZapret.Proxy.HttpProxyServer second = new AutoZapret.Proxy.HttpProxyServer();
+                AutoZapret.Proxy.HttpProxyConfig busy = new AutoZapret.Proxy.HttpProxyConfig();
+                busy.Bind = "127.0.0.1";
+                busy.Port = proxyPort;
+
+                string busyError = second.Start(busy);
+
+                Check("прокси: занятый порт — внятный отказ",
+                    busyError != null && busyError.Length > 0, busyError ?? "запустился второй экземпляр");
+
+                second.Stop();
+
+                System.Net.Sockets.TcpClient client = new System.Net.Sockets.TcpClient();
+
+                try
+                {
+                    client.NoDelay = true;
+                    client.Connect(System.Net.IPAddress.Loopback, proxyPort);
+                    client.ReceiveTimeout = 5000;
+
+                    System.Net.Sockets.NetworkStream stream = client.GetStream();
+
+                    byte[] request = Encoding.ASCII.GetBytes(
+                        "CONNECT 127.0.0.1:" + echoPort.ToString(CultureInfo.InvariantCulture) + " HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1\r\n\r\n");
+
+                    stream.Write(request, 0, request.Length);
+                    stream.Flush();
+
+                    string answer = ReadProxyTestHead(stream);
+
+                    Check("прокси: CONNECT отвечает 200",
+                        answer != null && answer.StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+                        answer == null ? "нет ответа" : answer.Replace("\r\n", " ").Trim());
+
+                    byte[] payload = Encoding.ASCII.GetBytes("ping");
+                    stream.Write(payload, 0, payload.Length);
+                    stream.Flush();
+
+                    byte[] back = new byte[payload.Length];
+                    int got = 0;
+
+                    while (got < back.Length)
+                    {
+                        int n = stream.Read(back, got, back.Length - got);
+                        if (n <= 0) break;
+                        got += n;
+                    }
+
+                    Check("прокси: эхо вернулось через туннель",
+                        got == payload.Length && Encoding.ASCII.GetString(back) == "ping",
+                        got.ToString(CultureInfo.InvariantCulture) + " Б");
+                }
+                finally
+                {
+                    try { client.Close(); } catch { }
+                }
+
+                // ---- обычный HTTP: absolute-URI обязан стать origin-form
+                //
+                // Это второй путь прокси, и он не проверяется ничем, кроме
+                // этого блока: браузер присылает `GET http://host/path`, а
+                // сервер ждёт `GET /path`. Если переписать забыть, половина
+                // серверов ответит 400, и виноватым будет «прокси».
+                System.Net.Sockets.TcpListener httpFake = null;
+                System.Threading.Thread httpThread = null;
+                string[] seenLine = new string[1];
+
+                try
+                {
+                    httpFake = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                    httpFake.Start();
+
+                    int httpPort = ((System.Net.IPEndPoint)httpFake.LocalEndpoint).Port;
+                    System.Net.Sockets.TcpListener fakeAccept = httpFake;
+
+                    httpThread = new System.Threading.Thread(delegate ()
+                    {
+                        try
+                        {
+                            using (System.Net.Sockets.TcpClient serverSide = fakeAccept.AcceptTcpClient())
+                            using (System.Net.Sockets.NetworkStream stream = serverSide.GetStream())
+                            {
+                                serverSide.NoDelay = true;
+
+                                seenLine[0] = ReadProxyTestHead(stream);
+
+                                byte[] reply = Encoding.ASCII.GetBytes(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+
+                                stream.Write(reply, 0, reply.Length);
+                                stream.Flush();
+                            }
+                        }
+                        catch { }
+                    })
+                    { IsBackground = true, Name = "selftest-http-fake" };
+
+                    httpThread.Start();
+
+                    using (System.Net.Sockets.TcpClient httpClient = new System.Net.Sockets.TcpClient())
+                    {
+                        httpClient.NoDelay = true;
+                        httpClient.Connect(System.Net.IPAddress.Loopback, proxyPort);
+                        httpClient.ReceiveTimeout = 5000;
+
+                        System.Net.Sockets.NetworkStream stream = httpClient.GetStream();
+
+                        string portText = httpPort.ToString(CultureInfo.InvariantCulture);
+
+                        byte[] request = Encoding.ASCII.GetBytes(
+                            "GET http://127.0.0.1:" + portText + "/path?x=1 HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1:" + portText + "\r\n\r\n");
+
+                        stream.Write(request, 0, request.Length);
+                        stream.Flush();
+
+                        string answer = ReadProxyTestHead(stream);
+
+                        Check("прокси: обычный HTTP получает ответ",
+                            answer != null && answer.StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+                            answer == null ? "нет ответа" : "ok");
+                    }
+
+                    try { httpThread.Join(1000); } catch { }
+
+                    string line = seenLine[0] ?? "";
+                    string first = line.Length == 0 ? "" : line.Split('\n')[0].Trim();
+
+                    Check("прокси: absolute-URI переписан в origin-form",
+                        first == "GET /path?x=1 HTTP/1.1",
+                        first.Length == 0 ? "сервер ничего не получил" : first);
+                }
+                finally
+                {
+                    try { if (httpFake != null) httpFake.Stop(); } catch { }
+                    try { if (httpThread != null) httpThread.Join(500); } catch { }
+                }
+
+                AutoZapret.Proxy.HttpProxyStats stats = proxy.Stats;
+
+                Check("прокси: соединение посчитано",
+                    stats.Total >= 1 && stats.BytesUp > 0,
+                    "всего " + stats.Total.ToString(CultureInfo.InvariantCulture) +
+                    ", вверх " + stats.BytesUp.ToString(CultureInfo.InvariantCulture) + " Б");
+
+                proxy.Stop();
+
+                Check("прокси: после Stop не слушает",
+                    !proxy.IsRunning && proxy.Port == 0, "ok");
+
+                // Порт после Stop должен отпускаться по-настоящему: иначе
+                // повторный запуск упадёт на «уже занят», и человек решит,
+                // что прокси нельзя перезапустить без перезагрузки.
+                bool stillListening = false;
+
+                using (System.Net.Sockets.TcpClient probe = new System.Net.Sockets.TcpClient())
+                {
+                    try
+                    {
+                        IAsyncResult ar = probe.BeginConnect(System.Net.IPAddress.Loopback, proxyPort, null, null);
+
+                        if (ar.AsyncWaitHandle.WaitOne(700))
+                        {
+                            probe.EndConnect(ar);
+                            stillListening = true;
+                        }
+                    }
+                    catch { }
+                }
+
+                Check("прокси: порт отпущен после Stop", !stillListening,
+                    stillListening ? "порт всё ещё отвечает" : "ok");
+
+                AutoZapret.Proxy.HttpProxyConfig again = new AutoZapret.Proxy.HttpProxyConfig();
+                again.Bind = "127.0.0.1";
+                again.Port = proxyPort;
+                again.Desync = false;
+                again.ResolveViaDoh = false;
+
+                string restarted = proxy.Start(again);
+
+                Check("прокси: повторный запуск на том же порту",
+                    restarted == null && proxy.Port == proxyPort,
+                    restarted ?? ("порт " + proxy.Port.ToString(CultureInfo.InvariantCulture)));
+            }
+            catch (Exception ex)
+            {
+                Check("прокси: живой прогон на loopback", false, ex.Message);
+            }
+            finally
+            {
+                try { if (proxy != null) proxy.Stop(); } catch { }
+                try { if (echo != null) echo.Stop(); } catch { }
+                try { if (echoThread != null) echoThread.Join(500); } catch { }
+            }
+        }
+
+        /// <summary>Прочитать ответ прокси до пустой строки. null — не дочитали.</summary>
+        private static string ReadProxyTestHead(System.Net.Sockets.NetworkStream stream)
+        {
+            StringBuilder text = new StringBuilder();
+
+            try
+            {
+                while (text.Length < 8192)
+                {
+                    int one = stream.ReadByte();
+
+                    if (one < 0) break;
+
+                    text.Append((char)one);
+
+                    string value = text.ToString();
+
+                    if (value.EndsWith("\r\n\r\n", StringComparison.Ordinal) ||
+                        value.EndsWith("\n\n", StringComparison.Ordinal))
+                        return value;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static string JoinInts(int[] values)
+        {
+            if (values == null || values.Length == 0) return "пусто";
+
+            StringBuilder text = new StringBuilder();
+
+            foreach (int one in values)
+            {
+                if (text.Length > 0) text.Append(',');
+                text.Append(one.ToString(CultureInfo.InvariantCulture));
+            }
+
+            return text.ToString();
         }
 
         private static void Section(string title)

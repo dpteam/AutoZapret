@@ -140,6 +140,69 @@ namespace AutoZapret.Core
         /// </summary>
         public string ProxyRelay = "";
 
+        // ---- HTTP-прокси для программ
+        //
+        // Отдельно от Telegram-прокси: тот говорит по MTProto через WebSocket,
+        // а этот понимает `CONNECT`/`HTTPS_PROXY` — то есть то, что умеют
+        // curl, git, npm, pip и любая программа с настройкой прокси.
+        //
+        // Зачем он нужен, если есть WinDivert: перехват пакетов не меняет
+        // решения программы и не лечит подмену DNS. Прокси резолвит имена сам
+        // (через DoH) и забирает трафик в свой процесс — это второй,
+        // независимый путь.
+
+        /// <summary>Поднимать прокси при старте приложения и держать включённым.</summary>
+        public bool HttpProxyEnabled = false;
+
+        /// <summary>
+        /// Порт. 12334 — как в примере пользователя, чтобы
+        /// `setx HTTPS_PROXY "http://127.0.0.1:12334"` работал сразу.
+        /// Границы 1024..65535: ниже 1024 — привилегированные порты, и
+        /// прокси молча не запустится.
+        /// </summary>
+        public int HttpProxyPort = 12334;
+
+        /// <summary>
+        /// Адрес прослушивания. Только `127.0.0.1` (эта машина) или `0.0.0.0`
+        /// (вся локальная сеть). Второе — осознанный выбор с предупреждением:
+        /// прокси не требует пароля, и любой в сети сможет через него ходить.
+        /// </summary>
+        public string HttpProxyBind = "127.0.0.1";
+
+        /// <summary>
+        /// Резолвить имена через DoH, а не системным резолвером. Это и есть
+        /// лечение подмены DNS: системный ответ может быть заглушкой.
+        /// </summary>
+        public bool HttpProxyDoh = true;
+
+        /// <summary>
+        /// Прежние значения `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, если они были
+        /// чужими (корпоративный прокси, ручная настройка).
+        ///
+        /// Зачем хранить: кнопка «Прописать в систему» перезаписывает переменные
+        /// пользователя. Если перезаписать и потом «просто удалить», человек
+        /// потеряет рабочую настройку, которую ставил не он и не мы. Поэтому
+        /// перед записью читаем, запоминаем здесь и возвращаем при «Убрать».
+        ///
+        /// Пустая строка означает «прежнего значения не было» — тогда при
+        /// «Убрать» переменная именно удаляется, а не затирается пустотой.
+        /// </summary>
+        public string HttpProxyPrevHttps = "";
+        public string HttpProxyPrevHttp = "";
+        public string HttpProxyPrevNoProxy = "";
+
+        /// <summary>
+        /// Не снимать переменные окружения при выходе из приложения.
+        ///
+        /// По умолчанию ВЫКЛЮЧЕНО, и это защита, а не осторожность: прокси
+        /// живёт внутри нашего процесса. Программа закрылась — порт умер, а
+        /// `HTTPS_PROXY` остался. После этого интернет «умирает» у всех
+        /// программ сразу, и человек ищет причину в провайдере.
+        ///
+        /// Включают те, у кого прокси поднят службой и живёт дольше окна.
+        /// </summary>
+        public bool HttpProxyKeepOnExit = false;
+
         // ---- ui
         public string Theme = "dark";
         public bool SimpleMode = true;
@@ -306,6 +369,15 @@ namespace AutoZapret.Core
                 s.ProxyOwnDomains = NormalizeDomains(ReadStringArray(proxy, "ownDomains"));
                 s.ProxyWarmPool = Json.GetBool(proxy, "warmPool", s.ProxyWarmPool);
                 s.ProxyWarmPoolSize = Json.GetInt(proxy, "warmPoolSize", s.ProxyWarmPoolSize);
+
+                s.HttpProxyEnabled = Json.GetBool(proxy, "httpEnabled", s.HttpProxyEnabled);
+                s.HttpProxyPort = Json.GetInt(proxy, "httpPort", s.HttpProxyPort);
+                s.HttpProxyBind = Json.GetString(proxy, "httpBind", s.HttpProxyBind);
+                s.HttpProxyDoh = Json.GetBool(proxy, "httpDoh", s.HttpProxyDoh);
+                s.HttpProxyPrevHttps = Json.GetString(proxy, "httpPrevHttps", s.HttpProxyPrevHttps);
+                s.HttpProxyPrevHttp = Json.GetString(proxy, "httpPrevHttp", s.HttpProxyPrevHttp);
+                s.HttpProxyPrevNoProxy = Json.GetString(proxy, "httpPrevNoProxy", s.HttpProxyPrevNoProxy);
+                s.HttpProxyKeepOnExit = Json.GetBool(proxy, "httpKeepOnExit", s.HttpProxyKeepOnExit);
             }
 
             Dictionary<string, object> ui = Json.GetObject(map, "ui");
@@ -404,7 +476,15 @@ namespace AutoZapret.Core
                 "cfProxy", ProxyCfProxy,
                 "ownDomains", ProxyOwnDomains,
                 "warmPool", ProxyWarmPool,
-                "warmPoolSize", (long)ProxyWarmPoolSize);
+                "warmPoolSize", (long)ProxyWarmPoolSize,
+                "httpEnabled", HttpProxyEnabled,
+                "httpPort", (long)HttpProxyPort,
+                "httpBind", HttpProxyBind,
+                "httpDoh", HttpProxyDoh,
+                "httpPrevHttps", HttpProxyPrevHttps,
+                "httpPrevHttp", HttpProxyPrevHttp,
+                "httpPrevNoProxy", HttpProxyPrevNoProxy,
+                "httpKeepOnExit", HttpProxyKeepOnExit);
 
             root["ui"] = Map(
                 "theme", Theme,
@@ -475,6 +555,28 @@ namespace AutoZapret.Core
             // Save() его тихо переписывает.
             if (ProxyWarmPoolSize < 1) ProxyWarmPoolSize = 1;
             if (ProxyWarmPoolSize > 16) ProxyWarmPoolSize = 16;
+
+            // HTTP-прокси для программ.
+            //
+            // Порт ниже 1024 не «неудобен», а не запустится: bind на
+            // привилегированный порт от обычного пользователя даёт отказ, и
+            // человек ищет причину в стратегии. Значение вне границ приходит
+            // из старого файла или правки руками.
+            if (HttpProxyPort < 1024 || HttpProxyPort > 65535) HttpProxyPort = 12334;
+
+            // Адрес — только два допустимых значения. Через OneOf, а не
+            // проверкой на пустоту: `localhost`, `*` и `::` тоже приезжают из
+            // правки руками, и каждый из них означает что-то своё, а прокси
+            // умеет ровно два.
+            HttpProxyBind = OneOf(HttpProxyBind, "127.0.0.1", "0.0.0.0");
+
+            // Прежние значения переменных окружения. Обрезаем пробелы и
+            // переводы строк: их присылает UI, а из реестра значение приходит
+            // ровно тем, чем его записали. Пустая строка — «не было», и это
+            // отличается от «было пустым» только намерением, а не смыслом.
+            HttpProxyPrevHttps = (HttpProxyPrevHttps ?? "").Trim();
+            HttpProxyPrevHttp = (HttpProxyPrevHttp ?? "").Trim();
+            HttpProxyPrevNoProxy = (HttpProxyPrevNoProxy ?? "").Trim();
 
             if (string.IsNullOrEmpty(EngineVersion)) EngineVersion = "";
         }

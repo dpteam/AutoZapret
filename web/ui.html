@@ -1269,6 +1269,172 @@
         </div>
       </div>
 
+      <!-- HTTP-прокси для программ. Отдельно от Telegram-прокси: тот говорит
+           MTProto через WebSocket, а этот понимает HTTPS_PROXY/CONNECT — то,
+           что умеют curl, git, npm, pip и любая программа с настройкой прокси.
+           Нужен там, где перехват не помогает: программа ходит своим путём
+           или провайдер подменяет DNS. -->
+      <div class="card">
+        <div class="card-title">HTTP-прокси для программ</div>
+
+        <!-- Самое опасное состояние: переменные прописаны, а прокси не
+             работает. Тогда интернет умирает у всех программ сразу, и
+             причина не видна ниоткуда. Показываем плашкой, а не молчим. -->
+        <div class="notice warn" id="http-proxy-stale" style="display:none">
+          <span>!</span>
+          <div style="flex:1">
+            <div>
+              В системе прописан прокси <span class="mono" id="http-proxy-stale-addr">127.0.0.1:12334</span>, но он не запущен — программы останутся без интернета
+            </div>
+            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+              <button class="btn primary" id="btn-http-proxy-stale-on" style="min-height:48px"
+                      aria-label="Включить HTTP-прокси">Включить прокси</button>
+              <button class="btn" id="btn-http-proxy-stale-clear" style="min-height:48px"
+                      aria-label="Убрать прокси из переменных окружения">Убрать</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Прокси</div>
+            <div class="row-hint" id="http-proxy-status">выключен</div>
+          </div>
+          <div class="switch" id="http-proxy-toggle"
+               aria-label="Включить HTTP-прокси для программ"></div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Порт</div>
+            <div class="row-hint">12334 — чтобы готовая команда ниже работала без правок</div>
+          </div>
+          <input type="number" id="set-http-proxy-port" min="1024" max="65535" value="12334"
+                 aria-label="Порт HTTP-прокси">
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Кому доступен</div>
+            <div class="row-hint">Пароля у прокси нет, поэтому наружу — только осознанно</div>
+          </div>
+          <select id="set-http-proxy-bind" aria-label="Адрес прослушивания HTTP-прокси">
+            <option value="127.0.0.1">только этот компьютер</option>
+            <option value="0.0.0.0">вся локальная сеть</option>
+          </select>
+        </div>
+
+        <div class="notice warn" id="http-proxy-bind-warn" style="display:none">
+          <span>!</span>
+          <div>
+            Будет доступен всей локальной сети: любой в этой сети сможет ходить в интернет через ваш компьютер
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Резолвить имена через DoH</div>
+            <div class="row-hint">Прокси разрешает имена сам, поэтому подмена DNS провайдера перестаёт влиять</div>
+          </div>
+          <div class="switch" id="set-http-proxy-doh"
+               aria-label="Резолвить имена через DoH"></div>
+        </div>
+
+        <div class="row" style="align-items:flex-start">
+          <div style="flex:1">
+            <div class="row-label">Готовая команда</div>
+            <div class="row-hint">
+              Для программ, которые читают переменные окружения. Строку можно вставить в терминал руками — кнопка «Прописать в систему» ниже делает то же самое
+            </div>
+            <pre class="help-code" id="http-proxy-command">setx HTTPS_PROXY "http://127.0.0.1:12334"
+setx HTTP_PROXY "http://127.0.0.1:12334"</pre>
+          </div>
+          <button class="btn" id="btn-http-proxy-copy" style="min-height:48px"
+                  aria-label="Скопировать команду в буфер обмена">Копировать</button>
+        </div>
+
+        <!-- Честно о границах: обещать «прокси решит всё» нельзя. Замерено
+             на живой сети 04.12.2026 — блок по адресу разрезом не лечится
+             вообще, и человек, поверивший обратному, будет искать причину
+             в настройках прокси, которых там нет. -->
+        <div class="row" style="align-items:flex-start">
+          <div style="flex:1">
+            <div class="row-label">Что прокси лечит, а что нет</div>
+
+            <div class="row-hint diag-ok" style="margin-top:8px">
+              Помогает: программы, которые ходят своим путём и не слушают движок; подмена DNS — прокси резолвит имена сам через DoH; программы, которые уважают HTTPS_PROXY
+            </div>
+
+            <div class="row-hint diag-bad" style="margin-top:8px">
+              Не помогает: если провайдер выбрасывает данные по адресу — TCP соединяется, а в ответ ни байта. Здесь нужен другой выход (релей, VPN), а не разрез. Проверено: us.aws.cdn.hf.co в такой сети не открывается ни напрямую, ни через прокси
+            </div>
+
+            <div class="row-hint diag-warn" style="margin-top:8px">
+              Не умеет: поддельные пакеты (fake) — для них нужны raw-сокеты и права администратора. Только разрез, перестановка и срочный байт
+            </div>
+
+            <div class="row-hint" style="margin-top:8px">
+              TLS не расшифровывается: это туннель, а не man-in-the-middle. Свой сертификат не ставится, проверка подлинности сайтов остаётся как была
+            </div>
+          </div>
+        </div>
+
+        <div class="row" style="align-items:flex-start">
+          <div style="flex:1">
+            <div class="row-label">Прописать в систему</div>
+            <div class="row-hint">
+              Запишет HTTPS_PROXY, HTTP_PROXY и NO_PROXY в переменные пользователя. Права администратора не нужны
+            </div>
+            <div class="row-hint" id="http-proxy-env-state">не прописано</div>
+            <div class="row-hint" id="http-proxy-env-prev" style="display:none"></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn primary" id="btn-http-proxy-env-set" style="min-height:48px"
+                    aria-label="Прописать прокси в переменные окружения">Прописать в систему</button>
+            <button class="btn" id="btn-http-proxy-env-clear" style="min-height:48px"
+                    aria-label="Убрать прокси из переменных окружения">Убрать</button>
+          </div>
+        </div>
+
+        <div class="row-hint">
+          Влияет на программы, запущенные после этого. Уже открытые терминалы и браузеры нужно перезапустить: они держат прежнее окружение
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Не снимать при выходе</div>
+            <div class="row-hint">
+              Только для случая, когда прокси поднят службой и живёт дольше окна. По умолчанию переменные снимаются: прокси живёт в этом процессе, и мёртвый адрес в HTTPS_PROXY оставит программы без интернета
+            </div>
+          </div>
+          <div class="switch" id="set-http-proxy-keep"
+               aria-label="Не снимать переменные окружения при выходе"></div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Проверка</div>
+            <div class="row-hint" id="http-proxy-probe-state">проверка не выполнялась</div>
+          </div>
+          <button class="btn" id="btn-http-proxy-probe" style="min-height:48px"
+                  aria-label="Проверить, отвечает ли HTTP-прокси">Проверить</button>
+        </div>
+
+        <div class="row">
+          <span class="row-label">Соединений всего</span>
+          <span class="tag mono" id="http-proxy-total">0</span>
+        </div>
+        <div class="row">
+          <span class="row-label">Активных</span>
+          <span class="tag mono" id="http-proxy-active">0</span>
+        </div>
+        <div class="row">
+          <span class="row-label">Отдано / принято</span>
+          <span class="tag mono" id="http-proxy-bytes">0 / 0</span>
+        </div>
+        <div class="row-hint" id="http-proxy-error" style="display:none"></div>
+      </div>
+
       <div class="card">
         <div class="card-title">Интерфейс</div>
 

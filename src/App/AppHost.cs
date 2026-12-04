@@ -28,6 +28,19 @@ namespace AutoZapret.App
         private readonly TgProxyServer _proxy;
         private readonly Core.LocalDns _localDns = new Core.LocalDns();
 
+        // HTTP-прокси для программ (HTTPS_PROXY/CONNECT). Отдельный от
+        // Telegram-прокси: тот говорит MTProto, этот — обычный HTTP.
+        private readonly HttpProxyServer _httpProxy = new HttpProxyServer();
+        private readonly object _httpProxyGate = new object();
+        private HttpProxyConfig _httpProxyConfig;
+        private string _httpProxyError = "";
+
+        // Прописаны ли переменные окружения на наш порт, а прокси не работает.
+        // Показывается плашкой при старте: молча снимать чужую/свою настройку
+        // нельзя, а оставить мёртвый прокси в HTTPS_PROXY — значит убить
+        // интернет всем программам.
+        private bool _httpProxyEnvStale;
+
         // сколько раз подряд сторож увидел, что резолвер не отвечает:
         // одна неудача — случайность, две — пора возвращать DNS
         private int _dnsBadChecks;
@@ -77,6 +90,7 @@ namespace AutoZapret.App
             WireTray();
             WireEngine();
             WireProxy();
+            WireHttpProxy();
             WireAutoPilot();
             WirePresets();
             RegisterBridgeHandlers();
@@ -198,6 +212,32 @@ namespace AutoZapret.App
 
                 PushState();
                 SendAutoState();
+
+                // Движок включился/выключился — меняется смысл своего разреза
+                // внутри HTTP-прокси: при работающем движке второй разрез
+                // ломает рукопожатие, и наоборот.
+                SyncHttpProxyWithEngine();
+            };
+        }
+
+        private void WireHttpProxy()
+        {
+            // Прокси умер сам (порт забрали, сокет закрыли извне). Молчать
+            // нельзя: переменные окружения могут указывать на мёртвый порт,
+            // и тогда «интернет пропал у всех программ» без единой строчки.
+            _httpProxy.Failed += error =>
+            {
+                string text = string.IsNullOrEmpty(error) ? "прокси остановился" : error;
+
+                lock (_httpProxyGate) _httpProxyError = text;
+
+                Log.Error("HPROXY", text);
+                _httpProxyEnvStale = HttpProxyEnvIsOurs();
+
+                try { _tray.Notify(AppInfo.Name, "HTTP-прокси: " + text, ToolTipIcon.Error); }
+                catch { }
+
+                SendHttpProxyState();
             };
         }
 
@@ -276,6 +316,7 @@ namespace AutoZapret.App
                 TryStartSystemDns();
                 StartDnsWatchdog();
                 TryAutoStartProtection();
+                TryAutoStartHttpProxy();
                 CheckUpdatesOnStart();
             });
 
@@ -2017,6 +2058,185 @@ namespace AutoZapret.App
             });
             bridge.Register("proxy.test", msg => RunInBackground("proxy-test", RunProxyTestUi));
 
+            // ---- HTTP-прокси для программ (HTTPS_PROXY / CONNECT)
+            //
+            // Каждое действие обязано ответить: кнопка, оставшаяся в «…»,
+            // снаружи неотличима от «программа зависла».
+            bridge.Register("httpproxy.state", msg => SendHttpProxyState());
+
+            bridge.Register("httpproxy.toggle", msg =>
+            {
+                bool enabled = Json.GetBool(msg, "enabled", !_settings.HttpProxyEnabled);
+
+                RunInBackground("httpproxy-toggle", () =>
+                {
+                    if (enabled)
+                    {
+                        string error = StartHttpProxy();
+
+                        if (error != null)
+                        {
+                            // Порт занят — самая частая причина. Говорим это
+                            // словами и с номером порта: «не удалось» без
+                            // порта отправляет искать причину в стратегии.
+                            _form.Bridge.Send(WebBridge.Msg("httpproxy.result",
+                                "ok", false,
+                                "error", error,
+                                "message", "Прокси не запустился: " + error));
+                            SendHttpProxyState();
+                            return;
+                        }
+
+                        _settings.HttpProxyEnabled = true;
+                        _settings.Save();
+                        _httpProxyEnvStale = false;
+
+                        _tray.Notify(AppInfo.Name,
+                            "HTTP-прокси слушает 127.0.0.1:" + _settings.HttpProxyPort, ToolTipIcon.Info);
+                    }
+                    else
+                    {
+                        // Порядок важен: сначала снимаем переменные окружения,
+                        // потом гасим прокси. Наоборот — окно, в котором
+                        // программы идут на уже мёртвый порт.
+                        bool envCleared = HttpProxyEnvIsOurs();
+                        string envError = null;
+
+                        if (envCleared) envError = ClearHttpProxyEnv("прокси выключен", false);
+
+                        StopHttpProxy();
+
+                        _settings.HttpProxyEnabled = false;
+                        _settings.Save();
+
+                        if (envError != null)
+                        {
+                            // Снять не удалось — это опасно, и молчать нельзя:
+                            // в системе остался адрес мёртвого порта.
+                            _form.Bridge.Send(WebBridge.Msg("httpproxy.result",
+                                "ok", false,
+                                "error", envError,
+                                "message", "Прокси выключен, но переменные окружения снять не удалось: " +
+                                           envError + " — программы не выйдут в интернет, пока их не убрать"));
+                        }
+                        else if (envCleared)
+                        {
+                            _tray.Notify(AppInfo.Name,
+                                "Переменные HTTPS_PROXY/HTTP_PROXY сняты — прокси выключен",
+                                ToolTipIcon.Info);
+                        }
+                    }
+
+                    SendHttpProxyState();
+                });
+            });
+
+            // Порт и адрес меняются только перезапуском: слушающий сокет
+            // привязан к порту на момент старта.
+            bridge.Register("httpproxy.set", msg =>
+            {
+                int port = (int)Json.GetInt(msg, "port", _settings.HttpProxyPort);
+                string bind = Json.GetString(msg, "bind", _settings.HttpProxyBind);
+                bool doh = Json.GetBool(msg, "doh", _settings.HttpProxyDoh);
+
+                RunInBackground("httpproxy-set", () =>
+                {
+                    int oldPort = _settings.HttpProxyPort;
+                    bool portChanged = port != oldPort;
+
+                    // Были ли переменные прописаны на СТАРЫЙ порт — проверяем
+                    // ДО сохранения новых настроек: после смены порта старый
+                    // адрес перестаёт считаться «нашим», и без этого он бы
+                    // записался в «прежнее значение» и вернулся по кнопке
+                    // «Убрать» уже мёртвым.
+                    bool envWasOurs =
+                        HttpProxyValueIsOursFor(ReadUserEnv(HttpProxyEnvHttps), oldPort) ||
+                        HttpProxyValueIsOursFor(ReadUserEnv(HttpProxyEnvHttp), oldPort);
+
+                    _settings.HttpProxyPort = port;
+                    _settings.HttpProxyBind = bind;
+                    _settings.HttpProxyDoh = doh;
+                    _settings.Save();
+
+                    if (!_settings.HttpProxyEnabled || !_httpProxy.IsRunning)
+                    {
+                        SendHttpProxyState();
+                        return;
+                    }
+
+                    string error = StartHttpProxy();
+
+                    if (error != null)
+                    {
+                        _form.Bridge.Send(WebBridge.Msg("httpproxy.result",
+                            "ok", false,
+                            "error", error,
+                            "message", "Настройки сохранены, но прокси не перезапустился: " + error));
+                        SendHttpProxyState();
+                        return;
+                    }
+
+                    // Переменные окружения указывают на старый порт — после
+                    // смены порта они ведут в никуда. Переписываем на новый.
+                    if (envWasOurs) ApplyHttpProxyEnv(true, oldPort);
+
+                    _httpProxyEnvStale = false;
+
+                    _form.Bridge.Send(WebBridge.Msg("httpproxy.result",
+                        "ok", true,
+                        "message", portChanged
+                            ? "Прокси перезапущен на порту " + _settings.HttpProxyPort
+                            : "Настройки прокси применены"));
+
+                    SendHttpProxyState();
+                });
+            });
+
+            bridge.Register("httpproxy.probe", msg => RunInBackground("httpproxy-probe", RunHttpProxyProbeUi));
+
+            // ---- переменные окружения: прописать / убрать
+            bridge.Register("httpproxy.envState", msg => SendHttpProxyEnvState());
+
+            bridge.Register("httpproxy.env", msg =>
+            {
+                // Поле называется mode, а не action: имя действия мост
+                // получает в том же поле `action`, и одноимённый ключ в
+                // payload затирается транспортом. С `action:"clear"` кнопка
+                // «Убрать» отправляла бы «прописать» — то есть делала бы
+                // ровно обратное написанному на ней.
+                string mode = Json.GetString(msg, "mode", "set");
+                bool set = !string.Equals(mode, "clear", StringComparison.OrdinalIgnoreCase);
+
+                RunInBackground("httpproxy-env", () =>
+                {
+                    if (set && !_httpProxy.IsRunning)
+                    {
+                        _form.Bridge.Send(WebBridge.Msg("httpproxy.env",
+                            "ok", false,
+                            "error", "прокси не запущен — прописывать адрес неработающего прокси нельзя",
+                            "message", "Сначала включите прокси: адрес мёртвого порта убьёт интернет программам"));
+                        SendHttpProxyEnvState();
+                        return;
+                    }
+
+                    string error = set ? ApplyHttpProxyEnv(false, 0) : ClearHttpProxyEnv("по кнопке", false);
+
+                    if (error != null)
+                    {
+                        _form.Bridge.Send(WebBridge.Msg("httpproxy.env",
+                            "ok", false,
+                            "error", error,
+                            "message", "Не получилось: " + error));
+                        SendHttpProxyEnvState();
+                        return;
+                    }
+
+                    _httpProxyEnvStale = false;
+                    SendHttpProxyEnvState();
+                    SendHttpProxyState();
+                });
+            });
+
             // Проверка внешнего релея отдельно от прокси. Человек вводит домен
             // воркера и сразу видит, рабочий он или нет: иначе первая проверка
             // — это «Telegram пишет соединение…», а причина спрятана внутри.
@@ -2463,6 +2683,875 @@ namespace AutoZapret.App
             _form.Bridge.Send(WebBridge.Msg("relay.test",
                 "ok", false,
                 "detail", error));
+        }
+
+        // ------------------------------------------------------------ HTTP-прокси
+        //
+        // Прокси для программ: `HTTPS_PROXY` + `CONNECT`. Отдельно от
+        // Telegram-прокси, потому что задачи разные: тот спасает Telegram,
+        // этот — программы, которые ходят своим путём, и подмену DNS.
+        //
+        // Здесь же живёт запись переменных окружения в HKCU\Environment.
+        // Почему не `setx`: это отдельный процесс с лимитом 1024 символа,
+        // который возвращает 0 даже когда печатает «ОШИБКА: недопустимый
+        // параметр». `Environment.SetEnvironmentVariable(..., User)` пишет
+        // напрямую в реестр и рассылает WM_SETTINGCHANGE, прав администратора
+        // не требует.
+
+        private const string HttpProxyEnvHttps = "HTTPS_PROXY";
+        private const string HttpProxyEnvHttp = "HTTP_PROXY";
+        private const string HttpProxyEnvNoProxy = "NO_PROXY";
+
+        /// <summary>
+        /// Что дописываем в NO_PROXY.
+        ///
+        /// Без этого наш прокси уходит сам в себя: он ходит на 127.0.0.1
+        /// (локальный SOCKS5, собственный DoH), а запрос к 127.0.0.1 попадёт
+        /// в прокси, который пойдёт на 127.0.0.1 — петля.
+        /// </summary>
+        private const string HttpProxyNoProxyValue = "localhost,127.0.0.1,::1";
+
+        private readonly object _httpProxyStartGate = new object();
+
+        /// <summary>Адрес, который видит программа на этой же машине.</summary>
+        private string HttpProxyUrl()
+        {
+            return "http://127.0.0.1:" +
+                   HttpProxyEffectivePort().ToString(CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Порт, на который реально смотрит прокси: слушающий, если он
+        /// поднят, иначе из настроек.
+        ///
+        /// Почему не всегда из настроек: `Start` умеет взять свободный порт
+        /// (0 в конфигурации), и тогда записанный в систему адрес с портом из
+        /// настроек вёл бы в никуда. Один источник правды — этот метод,
+        /// и «наш ли это адрес» тоже считается по нему.
+        /// </summary>
+        private int HttpProxyEffectivePort()
+        {
+            int live = _httpProxy.Port;
+            return live > 0 ? live : _settings.HttpProxyPort;
+        }
+
+        /// <summary>Работает ли обход — любым движком, включая свой.</summary>
+        private bool EngineBypassRunning()
+        {
+            if (OwnEngineRunning()) return true;
+
+            return _zapret.State == ProtectionState.Running ||
+                   _zapret.State == ProtectionState.Starting ||
+                   _zapret.State == ProtectionState.Stopping;
+        }
+
+        /// <summary>
+        /// Настройки для запуска прокси.
+        ///
+        /// `Desync = !engineRunning` — это не оптимизация, а условие работы.
+        /// Если движок работает, он УЖЕ применил desync к нашим исходящим
+        /// соединениям (WinDivert перехватывает весь трафик машины). Второй
+        /// разрез поверх первого рвёт рукопожатие вместо того, чтобы помочь:
+        /// получатель видит два неполных ClientHello и закрывает соединение.
+        /// Поэтому свой разрез включается только тогда, когда режет никто.
+        /// </summary>
+        private HttpProxyConfig BuildHttpProxyConfig()
+        {
+            HttpProxyConfig config = new HttpProxyConfig();
+
+            config.Bind = _settings.HttpProxyBind == "0.0.0.0" ? "0.0.0.0" : "127.0.0.1";
+            config.Port = _settings.HttpProxyPort;
+            config.ResolveViaDoh = _settings.HttpProxyDoh;
+            config.Desync = !EngineBypassRunning();
+
+            // Позиции разреза — из текущей стратегии, если она их задаёт.
+            // Смысл: человек уже выбрал стратегию под своего провайдера, и
+            // резать в другом месте значит спорить с собственным выбором.
+            config.Positions = HttpProxyPositions();
+
+            // Upstream SOCKS5 нужен там, где обход работает как локальный
+            // прокси (Android). На Windows обход — перехват, и прокси ходит
+            // наружу напрямую.
+            config.UpstreamSocks = "";
+
+            return config;
+        }
+
+        /// <summary>
+        /// Позиции разреза из выбранной стратегии.
+        ///
+        /// ВАЖНО: значение пропускается через `SafePositions`. Самое частое
+        /// значение в наборах — `1`, и переносить его в прокси нельзя: замерено,
+        /// что первый сегмент в 1–10 байт сеть выбрасывает, и youtube с discord
+        /// перестают открываться (подробности — в комментарии `MinSafeCut`).
+        /// winws с `1` работает, потому что добавляет TTL-трюки и фейки.
+        /// </summary>
+        private int[] HttpProxyPositions()
+        {
+            try
+            {
+                Strategy strategy = _zapret.Strategies.Find(_settings.StrategyId);
+
+                if (strategy != null)
+                {
+                    foreach (StrategyProfile profile in strategy.Profiles)
+                    {
+                        foreach (string arg in profile.Args)
+                        {
+                            if (!arg.StartsWith("--dpi-desync-split-pos=", StringComparison.Ordinal)) continue;
+
+                            string value = arg.Substring("--dpi-desync-split-pos=".Length);
+
+                            List<int> found = new List<int>();
+
+                            foreach (string part in value.Split(','))
+                            {
+                                int pos;
+
+                                if (!int.TryParse(part.Trim(), NumberStyles.Integer,
+                                                  CultureInfo.InvariantCulture, out pos))
+                                    continue;
+
+                                // `midsld`, `sniext` и `host` — законные значения
+                                // winws, но не числа: для своего разреза они
+                                // неприменимы, остаётся значение по умолчанию.
+                                if (pos <= 0 || pos > 65535) continue;
+                                if (found.Contains(pos)) continue;
+
+                                found.Add(pos);
+                            }
+
+                            if (found.Count > 0) return HttpProxyServer.SafePositions(found.ToArray());
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("HPROXY", "позиции разреза из стратегии: " + ex.Message);
+            }
+
+            return HttpProxyServer.SafePositions(null);
+        }
+
+        private static bool SameHttpProxyConfig(HttpProxyConfig a, HttpProxyConfig b)
+        {
+            if (a == null || b == null) return false;
+
+            if (a.Bind != b.Bind) return false;
+            if (a.Port != b.Port) return false;
+            if (a.Desync != b.Desync) return false;
+            if (a.Disorder != b.Disorder) return false;
+            if (a.Oob != b.Oob) return false;
+            if (a.ResolveViaDoh != b.ResolveViaDoh) return false;
+            if ((a.UpstreamSocks ?? "") != (b.UpstreamSocks ?? "")) return false;
+
+            int[] left = a.Positions ?? new int[0];
+            int[] right = b.Positions ?? new int[0];
+
+            if (left.Length != right.Length) return false;
+
+            for (int i = 0; i < left.Length; i++)
+                if (left[i] != right[i]) return false;
+
+            return true;
+        }
+
+        /// <summary>
+        /// Поднять прокси. null — запущен (или уже работал с теми же
+        /// настройками), иначе причина словами.
+        /// </summary>
+        private string StartHttpProxy()
+        {
+            lock (_httpProxyStartGate)
+            {
+                HttpProxyConfig config = BuildHttpProxyConfig();
+
+                // Уже работает ровно с этими настройками — не трогаем.
+                // Перезапуск «на всякий случай» рвёт соединения программ,
+                // а выигрыша не даёт.
+                if (_httpProxy.IsRunning && SameHttpProxyConfig(_httpProxyConfig, config))
+                    return null;
+
+                if (_httpProxy.IsRunning) _httpProxy.Stop();
+
+                string error = _httpProxy.Start(config);
+
+                if (error != null)
+                {
+                    Log.Error("HPROXY", "не запустился на " + config.Bind + ":" +
+                                        config.Port.ToString(CultureInfo.InvariantCulture) + ": " + error);
+
+                    lock (_httpProxyGate) _httpProxyError = error;
+                    return error;
+                }
+
+                lock (_httpProxyGate)
+                {
+                    _httpProxyConfig = config;
+                    _httpProxyError = "";
+                }
+
+                Log.Info("HPROXY", HttpProxyServer.Describe(config));
+
+                return null;
+            }
+        }
+
+        private void StopHttpProxy()
+        {
+            lock (_httpProxyStartGate)
+            {
+                try { _httpProxy.Stop(); }
+                catch (Exception ex) { Log.Warn("HPROXY", "остановка: " + ex.Message); }
+
+                lock (_httpProxyGate) _httpProxyConfig = null;
+            }
+        }
+
+        /// <summary>
+        /// Движок включился или выключился — меняется смысл своего разреза.
+        ///
+        /// Без этой синхронизации получается худший вариант: обход включили,
+        /// а прокси продолжает резать поверх него — и «прокси сломался» ровно
+        /// в тот момент, когда человек включил обход.
+        ///
+        /// Во время перебора и диагностики НЕ перезапускаем: они сами
+        /// запускают и гасят движок десятки раз, и каждый такой переход рвал
+        /// бы живые соединения программ.
+        ///
+        /// Перезапуск отложен на несколько секунд, и это не «на всякий
+        /// случай». Перезапуск движка даёт ПАЧКУ состояний
+        /// (Running → Stopping → Stopped → Starting → Running), и без склейки
+        /// прокси перезапустился бы дважды, каждый раз обрывая соединения
+        /// программ. Та же грабля, что с NetworkChange: событие приходит
+        /// очередью, а решение нужно одно.
+        /// </summary>
+        private void SyncHttpProxyWithEngine()
+        {
+            if (!_settings.HttpProxyEnabled) return;
+            if (!_httpProxy.IsRunning) return;
+            if (FakeTuneRunning() || DiagRunning()) return;
+
+            HttpProxyConfig current;
+            lock (_httpProxyGate) current = _httpProxyConfig;
+
+            if (current == null) return;
+
+            bool desync = !EngineBypassRunning();
+            if (current.Desync == desync) return;
+
+            // Поколение: каждое новое событие отменяет предыдущее ожидание.
+            int generation = Interlocked.Increment(ref _httpProxySyncGen);
+
+            RunInBackground("httpproxy-sync", () =>
+            {
+                Thread.Sleep(2500);
+
+                if (generation != Volatile.Read(ref _httpProxySyncGen)) return;
+
+                // Пересчитываем после паузы: за это время состояние могло
+                // снова измениться, и решение по устаревшему значению было бы
+                // неверным.
+                if (!_settings.HttpProxyEnabled || !_httpProxy.IsRunning) return;
+
+                HttpProxyConfig now;
+                lock (_httpProxyGate) now = _httpProxyConfig;
+
+                if (now == null) return;
+
+                bool want = !EngineBypassRunning();
+                if (now.Desync == want) return;
+
+                string error = StartHttpProxy();
+
+                if (error != null)
+                {
+                    Log.Warn("HPROXY", "перезапуск после смены состояния движка: " + error);
+                }
+                else
+                {
+                    Log.Info("HPROXY", want
+                        ? "движок выключен — включил свой разрез"
+                        : "движок работает — свой разрез выключен, режет движок");
+                }
+
+                SendHttpProxyState();
+            });
+        }
+
+        private int _httpProxySyncGen;
+
+        private bool FakeTuneRunning()
+        {
+            lock (_tuneGate) return _tuneCancel != null;
+        }
+
+        private bool DiagRunning()
+        {
+            lock (_diagGate) return _diagRunningName != null;
+        }
+
+        /// <summary>
+        /// Автозапуск при старте приложения и проверка «прописано, а не
+        /// работает». Обе вещи в одном фоне: подъём сокета занимает
+        /// миллисекунды, но проверка переменных читает реестр, и делать это
+        /// на потоке окна незачем.
+        /// </summary>
+        private void TryAutoStartHttpProxy()
+        {
+            RunInBackground("httpproxy-auto", () =>
+            {
+                if (_settings.HttpProxyEnabled)
+                {
+                    string error = StartHttpProxy();
+
+                    if (error != null)
+                    {
+                        // Галочку не снимаем: человек её включил, и следующий
+                        // запуск должен попробовать снова. Но причину говорим.
+                        _tray.Notify(AppInfo.Name,
+                            "HTTP-прокси не запустился: " + error, ToolTipIcon.Warning);
+                    }
+                    else
+                    {
+                        Log.Info("HPROXY", "поднят при старте приложения");
+                    }
+                }
+
+                CheckHttpProxyEnvOnStart();
+            });
+        }
+
+        /// <summary>
+        /// Старт: если в системе прописан наш прокси, а он не работает —
+        /// программы остались без интернета. Это НЕ снимаем молча: человек
+        /// должен увидеть причину, иначе он ищет её в провайдере.
+        /// </summary>
+        private void CheckHttpProxyEnvOnStart()
+        {
+            bool ours = HttpProxyEnvIsOurs();
+
+            _httpProxyEnvStale = ours && !_httpProxy.IsRunning;
+
+            if (ours)
+            {
+                Log.Info("HPROXY", "в системе прописан прокси 127.0.0.1:" +
+                                   _settings.HttpProxyPort.ToString(CultureInfo.InvariantCulture) +
+                                   (_httpProxy.IsRunning ? " — он запущен" : " — но он НЕ запущен"));
+            }
+
+            if (_httpProxyEnvStale)
+            {
+                Log.Warn("HPROXY", "HTTPS_PROXY/HTTP_PROXY указывают на неработающий прокси: " +
+                                   "программы не выйдут в интернет, пока его не включат или не уберут");
+            }
+
+            SendHttpProxyState();
+        }
+
+        private void SendHttpProxyState()
+        {
+            HttpProxyStats stats = _httpProxy.Stats;
+
+            bool running = _httpProxy.IsRunning;
+            int port = running ? _httpProxy.Port : _settings.HttpProxyPort;
+
+            HttpProxyConfig config;
+            string error;
+
+            lock (_httpProxyGate)
+            {
+                config = _httpProxyConfig;
+                error = _httpProxyError ?? "";
+            }
+
+            string url = HttpProxyUrl();
+
+            // Готовая команда: копируют и вставляют в терминал. Обе переменные
+            // сразу — половина программ читает HTTPS_PROXY, половина HTTP_PROXY,
+            // и «прописал одну, а не работает» — обычное дело.
+            string hint = "setx HTTPS_PROXY \"" + url + "\"" + Environment.NewLine +
+                          "setx HTTP_PROXY \"" + url + "\"";
+
+            _form.Bridge.Send(WebBridge.Msg("httpproxy",
+                "enabled", _settings.HttpProxyEnabled,
+                "running", running,
+                "port", (long)port,
+                "bind", _settings.HttpProxyBind,
+                "desync", config != null && config.Desync,
+                "doh", _settings.HttpProxyDoh,
+                "url", url,
+                "hint", hint,
+                "total", stats.Total,
+                "active", stats.Active,
+                "rejected", stats.Rejected,
+                "bytesUp", stats.BytesUp,
+                "bytesDown", stats.BytesDown,
+                "bytesUpText", NetStats.Format(stats.BytesUp),
+                "bytesDownText", NetStats.Format(stats.BytesDown),
+                "lastError", stats.LastError ?? "",
+                "error", error,
+                "stale", _httpProxyEnvStale,
+                "envSet", HttpProxyEnvIsOurs(),
+                "envHttps", ReadUserEnv(HttpProxyEnvHttps),
+                "envHttp", ReadUserEnv(HttpProxyEnvHttp),
+                "envNoProxy", ReadUserEnv(HttpProxyEnvNoProxy),
+                "prevHttps", _settings.HttpProxyPrevHttps ?? "",
+                "prevHttp", _settings.HttpProxyPrevHttp ?? "",
+                "prevNoProxy", _settings.HttpProxyPrevNoProxy ?? "",
+                "keepOnExit", _settings.HttpProxyKeepOnExit));
+        }
+
+        private void SendHttpProxyEnvState()
+        {
+            bool ours = HttpProxyEnvIsOurs();
+
+            _form.Bridge.Send(WebBridge.Msg("httpproxy.envState",
+                // Два набора имён на одно и то же: `set/ours/https/...` —
+                // контракт действия, `envSet/envHttps/...` — то же, что в
+                // `httpproxy`, чтобы страница рисовала оба сообщения одной
+                // функцией и они не разошлись.
+                "set", ours,
+                "ours", ours,
+                "https", ReadUserEnv(HttpProxyEnvHttps),
+                "http", ReadUserEnv(HttpProxyEnvHttp),
+                "noProxy", ReadUserEnv(HttpProxyEnvNoProxy),
+                "envSet", ours,
+                "envHttps", ReadUserEnv(HttpProxyEnvHttps),
+                "envHttp", ReadUserEnv(HttpProxyEnvHttp),
+                "envNoProxy", ReadUserEnv(HttpProxyEnvNoProxy),
+                "prevHttps", _settings.HttpProxyPrevHttps ?? "",
+                "prevHttp", _settings.HttpProxyPrevHttp ?? "",
+                "prevNoProxy", _settings.HttpProxyPrevNoProxy ?? "",
+                "proxyRunning", _httpProxy.IsRunning,
+                "stale", _httpProxyEnvStale));
+        }
+
+        // ---- переменные окружения пользователя
+
+        private static string ReadUserEnv(string name)
+        {
+            try
+            {
+                string value = Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User);
+                return (value ?? "").Trim();
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("HPROXY", "чтение " + name + ": " + ex.Message);
+                return "";
+            }
+        }
+
+        private static void WriteUserEnv(string name, string value)
+        {
+            Environment.SetEnvironmentVariable(name, value, EnvironmentVariableTarget.User);
+        }
+
+        private static void DeleteUserEnv(string name)
+        {
+            // null удаляет значение из реестра, а не записывает пустую строку.
+            Environment.SetEnvironmentVariable(name, null, EnvironmentVariableTarget.User);
+        }
+
+        /// <summary>Значение — это адрес нашего прокси (прописан нами).</summary>
+        private bool HttpProxyValueIsOurs(string value)
+        {
+            // Порт — эффективный (слушающий), а не только из настроек: иначе
+            // при прокси, поднятом на свободном порту, собственный адрес не
+            // считался бы своим и «Убрать» отказалось бы его трогать.
+            return HttpProxyValueIsOursFor(value, HttpProxyEffectivePort());
+        }
+
+        /// <summary>
+        /// То же, но для конкретного порта. Нужно после смены порта: старый
+        /// адрес ещё «наш», хотя уже не совпадает с текущим портом.
+        /// </summary>
+        private static bool HttpProxyValueIsOursFor(string value, int port)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+
+            string normalized = value.Trim().TrimEnd('/').ToLowerInvariant();
+            string ours = "http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
+
+            return string.Equals(normalized, ours, StringComparison.Ordinal);
+        }
+
+        private static bool NoProxyHasOurs(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+
+            bool local = false;
+            bool loop = false;
+
+            foreach (string part in value.Split(','))
+            {
+                string item = part.Trim().ToLowerInvariant();
+
+                if (item == "localhost") local = true;
+                if (item == "127.0.0.1") loop = true;
+            }
+
+            return local && loop;
+        }
+
+        /// <summary>Прописан ли наш прокси в переменных пользователя.</summary>
+        private bool HttpProxyEnvIsOurs()
+        {
+            return HttpProxyValueIsOurs(ReadUserEnv(HttpProxyEnvHttps)) ||
+                   HttpProxyValueIsOurs(ReadUserEnv(HttpProxyEnvHttp));
+        }
+
+        private static bool HasIgnoreCase(List<string> items, string value)
+        {
+            foreach (string item in items)
+                if (string.Equals(item, value, StringComparison.OrdinalIgnoreCase)) return true;
+
+            return false;
+        }
+
+        /// <summary>
+        /// NO_PROXY дополняем, а не заменяем: у человека могут быть свои
+        /// исключения (внутренние сайты), и стереть их — значит сломать ему
+        /// доступ к intranet.
+        /// </summary>
+        private static string MergeNoProxy(string current)
+        {
+            List<string> items = new List<string>();
+
+            foreach (string part in (current ?? "").Split(','))
+            {
+                string item = part.Trim();
+                if (item.Length == 0) continue;
+                if (HasIgnoreCase(items, item)) continue;
+
+                items.Add(item);
+            }
+
+            foreach (string needed in HttpProxyNoProxyValue.Split(','))
+            {
+                string item = needed.Trim();
+                if (item.Length == 0) continue;
+                if (HasIgnoreCase(items, item)) continue;
+
+                items.Add(item);
+            }
+
+            return string.Join(",", items.ToArray());
+        }
+
+        /// <summary>
+        /// Прописать переменные. null — записано, иначе причина словами.
+        ///
+        /// Чужое значение сохраняется в настройках и вернётся по кнопке
+        /// «Убрать»: у человека может быть корпоративный прокси, и молча
+        /// стереть его — значит оставить его без работы.
+        ///
+        /// previousPort — порт, на который переменные были прописаны раньше.
+        /// Нужен при смене порта: значение со старым портом тоже наше, и
+        /// записывать его в «прежнее» нельзя — иначе «Убрать» вернёт мёртвый
+        /// адрес.
+        /// </summary>
+        private string ApplyHttpProxyEnv(bool silent, int previousPort)
+        {
+            try
+            {
+                if (!_httpProxy.IsRunning) return "прокси не запущен";
+
+                string url = HttpProxyUrl();
+
+                Func<string, bool> ours = delegate (string value)
+                {
+                    if (HttpProxyValueIsOursFor(value, HttpProxyEffectivePort())) return true;
+                    if (previousPort > 0 && HttpProxyValueIsOursFor(value, previousPort)) return true;
+                    return false;
+                };
+
+                string currentHttps = ReadUserEnv(HttpProxyEnvHttps);
+                string currentHttp = ReadUserEnv(HttpProxyEnvHttp);
+                string currentNoProxy = ReadUserEnv(HttpProxyEnvNoProxy);
+
+                if (currentHttps.Length > 0 && !ours(currentHttps))
+                    _settings.HttpProxyPrevHttps = currentHttps;
+
+                if (currentHttp.Length > 0 && !ours(currentHttp))
+                    _settings.HttpProxyPrevHttp = currentHttp;
+
+                if (currentNoProxy.Length > 0 && !NoProxyHasOurs(currentNoProxy))
+                    _settings.HttpProxyPrevNoProxy = currentNoProxy;
+
+                string noProxy = MergeNoProxy(currentNoProxy);
+
+                WriteUserEnv(HttpProxyEnvHttps, url);
+                WriteUserEnv(HttpProxyEnvHttp, url);
+                WriteUserEnv(HttpProxyEnvNoProxy, noProxy);
+
+                _settings.Save();
+
+                Log.Info("HPROXY", "прописано в систему: HTTPS_PROXY=" + url +
+                                   ", NO_PROXY=" + noProxy +
+                                   (_settings.HttpProxyPrevHttps.Length > 0
+                                       ? " · прежнее значение сохранено" : ""));
+
+                if (!silent)
+                {
+                    _tray.Notify(AppInfo.Name,
+                        "Прописано для новых программ. Уже открытые нужно перезапустить",
+                        ToolTipIcon.Info);
+                }
+
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("HPROXY", "не удалось прописать переменные: " + ex.Message);
+                return DescribeEnvError(ex);
+            }
+        }
+
+        /// <summary>
+        /// Снять переменные: вернуть прежние значения или удалить.
+        ///
+        /// Значение, которое мы не писали (человек поставил своё после нас),
+        /// не трогаем: стереть чужую настройку хуже, чем оставить лишнюю.
+        /// </summary>
+        private string ClearHttpProxyEnv(string reason, bool keepPrev)
+        {
+            try
+            {
+                List<string> restored = new List<string>();
+                List<string> removed = new List<string>();
+                List<string> kept = new List<string>();
+
+                ClearOneEnv(HttpProxyEnvHttps, _settings.HttpProxyPrevHttps,
+                    HttpProxyValueIsOurs, restored, removed, kept);
+
+                ClearOneEnv(HttpProxyEnvHttp, _settings.HttpProxyPrevHttp,
+                    HttpProxyValueIsOurs, restored, removed, kept);
+
+                ClearOneEnv(HttpProxyEnvNoProxy, _settings.HttpProxyPrevNoProxy,
+                    NoProxyHasOurs, restored, removed, kept);
+
+                if (!keepPrev)
+                {
+                    _settings.HttpProxyPrevHttps = "";
+                    _settings.HttpProxyPrevHttp = "";
+                    _settings.HttpProxyPrevNoProxy = "";
+                }
+
+                _settings.Save();
+
+                List<string> parts = new List<string>();
+
+                if (restored.Count > 0) parts.Add("вернул прежнее: " + string.Join(", ", restored.ToArray()));
+                if (removed.Count > 0) parts.Add("снял: " + string.Join(", ", removed.ToArray()));
+                if (kept.Count > 0) parts.Add("изменено вручную, не тронул: " + string.Join(", ", kept.ToArray()));
+
+                Log.Info("HPROXY", "переменные окружения (" + reason + "): " +
+                                   (parts.Count > 0 ? string.Join(" · ", parts.ToArray()) : "прописаны не были"));
+
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("HPROXY", "не удалось снять переменные: " + ex.Message);
+                return DescribeEnvError(ex);
+            }
+        }
+
+        private static void ClearOneEnv(string name, string previous, Func<string, bool> isOurs,
+            List<string> restored, List<string> removed, List<string> kept)
+        {
+            string current = ReadUserEnv(name);
+
+            if (current.Length == 0) return;
+
+            if (!isOurs(current))
+            {
+                kept.Add(name);
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(previous))
+            {
+                WriteUserEnv(name, previous);
+                restored.Add(name);
+            }
+            else
+            {
+                DeleteUserEnv(name);
+                removed.Add(name);
+            }
+        }
+
+        /// <summary>Причина отказа словами, а не именем класса исключения.</summary>
+        private static string DescribeEnvError(Exception ex)
+        {
+            Exception inner = ex;
+            while (inner.InnerException != null) inner = inner.InnerException;
+
+            if (inner is UnauthorizedAccessException || inner is System.Security.SecurityException)
+                return "нет доступа к переменным пользователя (HKCU\\Environment)";
+
+            string message = inner.Message ?? "";
+            if (message.Length > 80) message = message.Substring(0, 80);
+
+            return message.Length > 0 ? message : "не удалось записать переменные окружения";
+        }
+
+        /// <summary>
+        /// Выход из приложения.
+        ///
+        /// Порядок: сначала переменные окружения, потом сокет. Прокси живёт в
+        /// этом процессе, и «прописано, а процесса нет» — это мёртвый
+        /// HTTPS_PROXY, то есть интернет, которого нет ни у одной программы.
+        ///
+        /// Исключение одно и явное: галочка «не снимать при выходе» — она
+        /// нужна, когда прокси поднят службой и живёт дольше окна.
+        /// </summary>
+        private void ShutdownHttpProxyOnExit()
+        {
+            bool ours = HttpProxyEnvIsOurs();
+
+            if (ours && _settings.HttpProxyKeepOnExit)
+            {
+                Log.Info("HPROXY", "переменные окружения оставлены: включено «не снимать при выходе»");
+            }
+            else if (ours)
+            {
+                ClearHttpProxyEnv("выход из приложения", false);
+            }
+
+            StopHttpProxy();
+        }
+
+        /// <summary>Проверка «прокси отвечает»: CONNECT до example.com:443.</summary>
+        private void RunHttpProxyProbeUi()
+        {
+            int port = _httpProxy.Port;
+            DateTime started = DateTime.UtcNow;
+
+            if (port <= 0)
+            {
+                _form.Bridge.Send(WebBridge.Msg("httpproxy.probe",
+                    "ok", false,
+                    "ms", 0L,
+                    "error", "прокси не запущен — проверять нечего",
+                    "message", "Прокси не запущен: сначала включите его"));
+                return;
+            }
+
+            string error = null;
+
+            try
+            {
+                using (System.Net.Sockets.TcpClient client = new System.Net.Sockets.TcpClient())
+                {
+                    System.Threading.Tasks.Task connect = client.ConnectAsync("127.0.0.1", port);
+
+                    if (!connect.Wait(4000))
+                    {
+                        error = "прокси не принял соединение за 4 секунды";
+                    }
+                    else
+                    {
+                        client.ReceiveTimeout = 5000;
+
+                        using (System.Net.Sockets.NetworkStream stream = client.GetStream())
+                        {
+                            byte[] request = Encoding.ASCII.GetBytes(
+                                "CONNECT example.com:443 HTTP/1.1\r\n" +
+                                "Host: example.com:443\r\n" +
+                                "Proxy-Connection: keep-alive\r\n\r\n");
+
+                            stream.Write(request, 0, request.Length);
+
+                            byte[] buffer = new byte[512];
+                            int read = stream.Read(buffer, 0, buffer.Length);
+
+                            if (read <= 0)
+                            {
+                                error = "прокси закрыл соединение, не ответив";
+                            }
+                            else
+                            {
+                                string line = Encoding.ASCII.GetString(buffer, 0, read);
+
+                                // Ждём именно 200: 407/403/502 — это ответ, но
+                                // не туннель, и «прокси работает» будет неправдой.
+                                if (line.IndexOf(" 200", StringComparison.Ordinal) < 0)
+                                {
+                                    int end = line.IndexOf("\r\n", StringComparison.Ordinal);
+                                    string status = end > 0 ? line.Substring(0, end) : line;
+
+                                    error = "прокси ответил: " + status;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = DescribeHttpProxyError(ex);
+            }
+
+            long ms = (long)(DateTime.UtcNow - started).TotalMilliseconds;
+
+            if (error == null)
+            {
+                Log.Info("HPROXY", "проверка пройдена: CONNECT example.com:443 через 127.0.0.1:" +
+                                   port.ToString(CultureInfo.InvariantCulture) + " — 200 за " + ms + " мс");
+
+                _form.Bridge.Send(WebBridge.Msg("httpproxy.probe",
+                    "ok", true,
+                    "ms", ms,
+                    "error", "",
+                    "message", "Прокси отвечает: CONNECT example.com:443 — 200 за " + ms + " мс"));
+                return;
+            }
+
+            Log.Warn("HPROXY", "проверка не прошла: " + error);
+
+            _form.Bridge.Send(WebBridge.Msg("httpproxy.probe",
+                "ok", false,
+                "ms", ms,
+                "error", error,
+                "message", "Проверка не прошла: " + error));
+        }
+
+        private static string DescribeHttpProxyError(Exception ex)
+        {
+            Exception inner = ex;
+            while (inner is AggregateException && inner.InnerException != null)
+                inner = inner.InnerException;
+
+            System.Net.Sockets.SocketException socket = inner as System.Net.Sockets.SocketException;
+
+            if (socket != null)
+            {
+                switch (socket.SocketErrorCode)
+                {
+                    case System.Net.Sockets.SocketError.ConnectionRefused:
+                        return "на порту никто не слушает — прокси не запущен";
+                    case System.Net.Sockets.SocketError.TimedOut:
+                        return "таймаут: прокси не ответил";
+                    case System.Net.Sockets.SocketError.NetworkUnreachable:
+                    case System.Net.Sockets.SocketError.HostUnreachable:
+                        return "сеть недоступна";
+                    default:
+                        return "нет соединения с прокси";
+                }
+            }
+
+            if (inner is System.IO.IOException)
+                return "соединение закрылось: " + inner.Message;
+
+            string message = inner.Message ?? "";
+            if (message.Length > 80) message = message.Substring(0, 80);
+
+            return message.Length > 0 ? message : "неизвестная ошибка";
         }
 
         // ---------------------------------------------------------------- fakes
@@ -3021,6 +4110,10 @@ namespace AutoZapret.App
                     }
 
                     SendDiagState();
+
+                    // Диагностика могла гонять движок; разрез у HTTP-прокси
+                    // мог остаться от промежуточного состояния.
+                    SyncHttpProxyWithEngine();
                 }
             });
         }
@@ -3221,6 +4314,10 @@ namespace AutoZapret.App
             }
 
             try { cancel.Dispose(); } catch { }
+
+            // Перебор гонял движок десятки раз; после него состояние разреза
+            // у HTTP-прокси могло остаться «от промежуточного» перехода.
+            SyncHttpProxyWithEngine();
         }
 
         /// <summary>
@@ -5974,6 +7071,7 @@ namespace AutoZapret.App
             _settings.Theme = Json.GetString(msg, "theme", _settings.Theme);
             _settings.ProxyRelay = (Json.GetString(msg, "proxyRelay", _settings.ProxyRelay) ?? "").Trim();
             _settings.ProxyCfProxy = Json.GetBool(msg, "cfProxy", _settings.ProxyCfProxy);
+            _settings.HttpProxyKeepOnExit = Json.GetBool(msg, "httpKeepOnExit", _settings.HttpProxyKeepOnExit);
             _settings.SimpleMode = Json.GetBool(msg, "simpleMode", _settings.SimpleMode);
             _settings.MinimizeToTray = Json.GetBool(msg, "minimizeToTray", _settings.MinimizeToTray);
             _settings.StartMinimized = Json.GetBool(msg, "startMinimized", _settings.StartMinimized);
@@ -6041,6 +7139,13 @@ namespace AutoZapret.App
 
             // сначала гасим winws, потом всё остальное
             try { _autoPilot.Dispose(); } catch (Exception ex) { Log.Exception("APP", "остановка автопилота", ex); }
+
+            // HTTP-прокси гасим ДО движка: сокет и переменные окружения не
+            // должны пережить процесс. Мёртвый 127.0.0.1 в HTTPS_PROXY —
+            // это «интернет пропал у всех программ».
+            try { ShutdownHttpProxyOnExit(); } catch (Exception ex) { Log.Exception("APP", "остановка HTTP-прокси", ex); }
+            try { _httpProxy.Dispose(); } catch { }
+
             try { _zapret.Dispose(); } catch (Exception ex) { Log.Exception("APP", "остановка движка", ex); }
             try { _proxy.Dispose(); } catch (Exception ex) { Log.Exception("APP", "остановка прокси", ex); }
 
@@ -6098,6 +7203,11 @@ namespace AutoZapret.App
             // завершится, а WinDivert останется захваченным до перезагрузки —
             // и следующий запуск скажет «драйвер занят».
             try { StopOwnEngineNow(); } catch { }
+
+            // Тот же порядок, что и в RequestExit: переменные и сокет — до
+            // движка. Здесь это последний рубеж (аварийное закрытие).
+            try { ShutdownHttpProxyOnExit(); } catch { }
+            try { _httpProxy.Dispose(); } catch { }
 
             try { _localDns.Dispose(); } catch { }
             try { _zapret.Dispose(); } catch { }

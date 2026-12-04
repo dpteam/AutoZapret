@@ -363,6 +363,12 @@
         if (name === "proxy") {
             send("proxy.state");
         }
+        if (name === "settings") {
+            // Карточка HTTP-прокси живёт в настройках: порт, адрес и
+            // переменные окружения. Без запроса она открывается с «—».
+            send("httpproxy.state");
+            send("httpproxy.envState");
+        }
         if (name === "logs") {
             // логи запрашиваем при входе: экран не должен открываться пустым
             // и ждать, пока человек догадается нажать «Обновить»
@@ -4250,6 +4256,277 @@
         }
     }
 
+    // -------------------------------------------------- HTTP-прокси для программ
+    //
+    // Отдельная карточка: этот прокси понимает HTTPS_PROXY и CONNECT, то есть
+    // его понимают curl, git, npm, pip и любая программа с настройкой прокси.
+    // Telegram-прокси выше говорит MTProto и программам не виден вовсе.
+
+    // Последнее состояние от ядра. Нужно обработчикам, которым нужны текущие
+    // значения полей, а не только то, что нарисовано на экране.
+    var httpProxyLast = {};
+
+    function httpProxyPortValue() {
+        var el = document.getElementById("set-http-proxy-port");
+        var v = el ? parseInt(el.value, 10) : NaN;
+
+        if (isNaN(v) || v < 1024 || v > 65535) return httpProxyLast.port || 12334;
+        return v;
+    }
+
+    function httpProxyBindValue() {
+        var el = document.getElementById("set-http-proxy-bind");
+        return el ? el.value : (httpProxyLast.bind || "127.0.0.1");
+    }
+
+    function httpProxyDohValue() {
+        var el = document.getElementById("set-http-proxy-doh");
+        return el ? el.classList.contains("on") : httpProxyLast.doh !== false;
+    }
+
+    function applyHttpProxyBindWarning() {
+        var box = document.getElementById("http-proxy-bind-warn");
+        if (!box) return;
+        box.style.display = httpProxyBindValue() === "0.0.0.0" ? "" : "none";
+    }
+
+    function initHttpProxy() {
+        var toggle = document.getElementById("http-proxy-toggle");
+        if (toggle) toggle.addEventListener("click", function () {
+            var next = !toggle.classList.contains("on");
+
+            // Подсветку меняем сразу (человек должен видеть отклик), но
+            // состояние придёт из ядра: порт может быть занят, и тогда
+            // «включено» окажется ложью — renderHttpProxy вернёт как есть.
+            toggle.classList.toggle("on", next);
+            send("httpproxy.toggle", { enabled: next });
+        });
+
+        var port = document.getElementById("set-http-proxy-port");
+        if (port) port.addEventListener("change", function () {
+            var v = parseInt(port.value, 10);
+
+            if (isNaN(v) || v < 1024 || v > 65535) {
+                port.value = httpProxyLast.port || 12334;
+                showToast(t("Порт — от 1024 до 65535"));
+                return;
+            }
+
+            send("httpproxy.set", { port: v, bind: httpProxyBindValue(), doh: httpProxyDohValue() });
+        });
+
+        var bind = document.getElementById("set-http-proxy-bind");
+        if (bind) bind.addEventListener("change", function () {
+            // 0.0.0.0 — это доступ из локальной сети, а пароля у прокси нет.
+            // Спрашиваем о последствии, а не «вы уверены?».
+            if (bind.value === "0.0.0.0" && !window.confirm(
+                "Открыть прокси для всей локальной сети?\n\n" +
+                "Любой в этой сети сможет ходить в интернет через ваш компьютер.\n" +
+                "Пароля у прокси нет.")) {
+                bind.value = httpProxyLast.bind || "127.0.0.1";
+                applyHttpProxyBindWarning();
+                return;
+            }
+
+            applyHttpProxyBindWarning();
+            send("httpproxy.set", {
+                port: httpProxyPortValue(),
+                bind: bind.value,
+                doh: httpProxyDohValue()
+            });
+        });
+
+        var doh = document.getElementById("set-http-proxy-doh");
+        if (doh) doh.addEventListener("click", function () {
+            var next = !doh.classList.contains("on");
+            doh.classList.toggle("on", next);
+
+            send("httpproxy.set", {
+                port: httpProxyPortValue(),
+                bind: httpProxyBindValue(),
+                doh: next
+            });
+        });
+
+        var copy = document.getElementById("btn-http-proxy-copy");
+        if (copy) copy.addEventListener("click", function () {
+            // Копирует хост: в WebView2 на data-URL navigator.clipboard
+            // может быть запрещён, а WinForms Clipboard работает всегда.
+            // Тот же путь, что у кнопки копирования ссылки Telegram.
+            var cmd = document.getElementById("http-proxy-command");
+            send("clipboard.set", { text: cmd ? cmd.textContent : "" });
+
+            copy.textContent = "Скопировано";
+            window.setTimeout(function () { copy.textContent = t("Копировать"); }, 1500);
+        });
+
+        var envSet = document.getElementById("btn-http-proxy-env-set");
+        if (envSet) envSet.addEventListener("click", function () {
+            busyBtn("btn-http-proxy-env-set", "Прописываю…", 15000);
+            busyBtn("btn-http-proxy-env-clear", "…", 15000);
+
+            // Поле называется mode, а НЕ action: send() сам ставит
+            // message.action = <имя действия>, и поле action в payload
+            // молча затирается. С ним «Убрать» отправляло бы то же, что
+            // «Прописать», — кнопка делала бы обратное написанному.
+            send("httpproxy.env", { mode: "set" });
+        });
+
+        var envClear = document.getElementById("btn-http-proxy-env-clear");
+        if (envClear) envClear.addEventListener("click", function () {
+            busyBtn("btn-http-proxy-env-clear", "Убираю…", 15000);
+            busyBtn("btn-http-proxy-env-set", "…", 15000);
+            send("httpproxy.env", { mode: "clear" });
+        });
+
+        var probe = document.getElementById("btn-http-proxy-probe");
+        if (probe) probe.addEventListener("click", function () {
+            busyBtn("btn-http-proxy-probe", "Проверяю…", 12000);
+
+            var hint = document.getElementById("http-proxy-probe-state");
+            if (hint) { hint.textContent = "проверяю туннель…"; hint.className = "row-hint"; }
+
+            send("httpproxy.probe");
+        });
+
+        // Плашка «прописано, а прокси не работает»: два выхода, оба явные.
+        var staleOn = document.getElementById("btn-http-proxy-stale-on");
+        if (staleOn) staleOn.addEventListener("click", function () {
+            send("httpproxy.toggle", { enabled: true });
+        });
+
+        var staleClear = document.getElementById("btn-http-proxy-stale-clear");
+        if (staleClear) staleClear.addEventListener("click", function () {
+            busyBtn("btn-http-proxy-stale-clear", "Убираю…", 15000);
+            send("httpproxy.env", { mode: "clear" });
+        });
+
+        bindSwitch("set-http-proxy-keep", "httpKeepOnExit");
+    }
+
+    function renderHttpProxy(msg) {
+        httpProxyLast = msg;
+
+        var running = !!msg.running;
+
+        setSwitch("http-proxy-toggle", running);
+
+        var line = document.getElementById("http-proxy-status");
+        if (line) {
+            if (msg.error) {
+                line.textContent = msg.error;
+                line.className = "row-hint diag-bad";
+            } else if (running) {
+                line.textContent = "работает на " + (msg.bind || "127.0.0.1") + ":" + msg.port +
+                    (msg.desync ? ", свой разрез" : ", режет движок");
+                line.className = "row-hint diag-ok";
+            } else {
+                line.textContent = "выключен";
+                line.className = "row-hint";
+            }
+        }
+
+        // Поле порта не перебиваем, пока в нём печатают: иначе цифра
+        // «допрыгивает» до сохранённой посреди набора.
+        var port = document.getElementById("set-http-proxy-port");
+        if (port && document.activeElement !== port) port.value = msg.port || 12334;
+
+        var bind = document.getElementById("set-http-proxy-bind");
+        if (bind && msg.bind && hasOption(bind, msg.bind)) bind.value = msg.bind;
+
+        setSwitch("set-http-proxy-doh", msg.doh !== false);
+        setSwitch("set-http-proxy-keep", !!msg.keepOnExit);
+
+        applyHttpProxyBindWarning();
+
+        var cmd = document.getElementById("http-proxy-command");
+        if (cmd && msg.hint) cmd.textContent = msg.hint;
+
+        text("http-proxy-total", msg.total || 0);
+        text("http-proxy-active", msg.active || 0);
+        text("http-proxy-bytes",
+            (msg.bytesDownText || "0") + " ↓ / " + (msg.bytesUpText || "0") + " ↑");
+
+        var err = document.getElementById("http-proxy-error");
+        if (err) {
+            var errLine = msg.error || msg.lastError || "";
+            err.textContent = errLine;
+            err.className = "row-hint diag-bad";
+            err.style.display = errLine ? "" : "none";
+        }
+
+        var stale = document.getElementById("http-proxy-stale");
+        if (stale) {
+            stale.style.display = msg.stale ? "" : "none";
+
+            var addr = document.getElementById("http-proxy-stale-addr");
+            if (addr) addr.textContent = "127.0.0.1:" + (msg.port || 12334);
+        }
+
+        renderHttpProxyEnv(msg);
+    }
+
+    /// Состояние переменных окружения. Одна и та же отрисовка для
+    /// `httpproxy` и `httpproxy.envState`: поля в сообщениях совпадают,
+    /// и две копии разошлись бы в поведении.
+    function renderHttpProxyEnv(msg) {
+        idleBtn("btn-http-proxy-env-set");
+        idleBtn("btn-http-proxy-env-clear");
+        idleBtn("btn-http-proxy-stale-clear");
+
+        var set = !!msg.envSet;
+
+        var line = document.getElementById("http-proxy-env-state");
+        if (line) {
+            if (set) {
+                line.textContent = "прописано в систему: HTTPS_PROXY, HTTP_PROXY, NO_PROXY";
+                line.className = "row-hint diag-ok";
+            } else {
+                line.textContent = "не прописано";
+                line.className = "row-hint";
+            }
+        }
+
+        // Прежнее значение — не мелочь: человек должен видеть, что его
+        // корпоративный прокси не потерян, а сохранён и вернётся.
+        var prev = document.getElementById("http-proxy-env-prev");
+        if (prev) {
+            var parts = [];
+
+            if (msg.prevHttps) parts.push("HTTPS_PROXY=" + msg.prevHttps);
+            if (msg.prevHttp) parts.push("HTTP_PROXY=" + msg.prevHttp);
+            if (msg.prevNoProxy) parts.push("NO_PROXY=" + msg.prevNoProxy);
+
+            if (parts.length > 0) {
+                prev.textContent = "прежнее значение сохранено: " + parts.join(" · ") +
+                                   " — вернётся по кнопке «Убрать»";
+                prev.className = "row-hint diag-warn";
+                prev.style.display = "";
+            } else {
+                prev.textContent = "";
+                prev.style.display = "none";
+            }
+        }
+
+        // Прописать можно только работающий прокси: адрес мёртвого порта
+        // оставит программы без интернета, и виноват будет обход.
+        var setBtn = document.getElementById("btn-http-proxy-env-set");
+        if (setBtn) setBtn.disabled = !(msg.proxyRunning || msg.running);
+
+        var clearBtn = document.getElementById("btn-http-proxy-env-clear");
+        if (clearBtn) clearBtn.disabled = !set;
+    }
+
+    function renderHttpProxyProbe(msg) {
+        idleBtn("btn-http-proxy-probe");
+
+        var hint = document.getElementById("http-proxy-probe-state");
+        if (!hint) return;
+
+        hint.textContent = msg.message || (msg.ok ? "прокси отвечает" : (msg.error || "не отвечает"));
+        hint.className = "row-hint " + (msg.ok ? "diag-ok" : "diag-bad");
+    }
+
     function renderProxyTest(msg) {
         var btn = document.getElementById("btn-proxy-test");
         if (btn) { btn.disabled = false; btn.textContent = "Проверить"; }
@@ -4792,6 +5069,32 @@
                 renderProxy(msg);
                 break;
 
+            case "httpproxy":
+                renderHttpProxy(msg);
+                break;
+
+            case "httpproxy.envState":
+                renderHttpProxyEnv(msg);
+                break;
+
+            case "httpproxy.env":
+                idleBtn("btn-http-proxy-env-set");
+                idleBtn("btn-http-proxy-env-clear");
+                idleBtn("btn-http-proxy-stale-clear");
+
+                if (msg.message) showToast(msg.message);
+                break;
+
+            case "httpproxy.probe":
+                renderHttpProxyProbe(msg);
+                break;
+
+            case "httpproxy.result":
+                // Ответ на включение/смену настроек: состояние придёт
+                // отдельным сообщением, здесь — только причина, если не вышло.
+                if (msg.message) showToast(msg.message);
+                break;
+
             case "proxy.test":
                 renderProxyTest(msg);
                 break;
@@ -4893,6 +5196,7 @@
         initHosts();
         initFixPacks();
         initProxy();
+        initHttpProxy();
         initRelayHelp();
         initUpdates();
         initButtons();
@@ -4980,6 +5284,12 @@
         // справка по релею: открывается без моста, чтобы проверять вёрстку
         openRelayHelp: openRelayHelp,
         closeRelayHelp: closeRelayHelp,
+        // HTTP-прокси для программ: проверяется, что опасное состояние
+        // «прописано, а прокси не работает» действительно показывается
+        // плашкой, а не только пишется в лог.
+        renderHttpProxy: renderHttpProxy,
+        renderHttpProxyEnv: renderHttpProxyEnv,
+        renderHttpProxyProbe: renderHttpProxyProbe,
         missingKeys: function () {
             // какие русские строки в разметке остались без перевода
             if (!i18nDict) return [];

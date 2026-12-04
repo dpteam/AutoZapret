@@ -123,6 +123,17 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
     $code = Invoke-Step 'node' @('tools\check-bridge.js')
     Record 'мост: обработчики' ($code -eq 0) ''
 
+    # Карточка HTTP-прокси: разметка и действия моста. Статическая часть
+    # ловит пропавшие id и действия без обработчика, браузерная — то, чего
+    # в исходниках не видно: что кнопка шлёт ИМЕННО то, что написано.
+    # Уже был случай, когда «Убрать» отправляла `action:"clear"`, а `send()`
+    # затирал это поле именем действия — то есть делала обратное.
+    $code = Invoke-Step 'node' @('tools\check-httpproxy-ui.js')
+    Record 'HTTP-прокси: карточка' ($code -eq 0) ''
+
+    $code = Invoke-Step 'node' @('tools\check-httpproxy-browser.js')
+    Record 'HTTP-прокси: кнопки в браузере' ($code -eq 0) ''
+
     # Каждая опция из каталога обязана существовать в winws.exe.
     #
     # Это не замена --dry-run (он проверяет и значения), а дешёвая проверка
