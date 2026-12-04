@@ -50,7 +50,27 @@ namespace AutoZapret.Android.Engine
 
                 List<IPAddress> addresses = Doh.Resolve(host);
 
-                if (addresses.Count == 0) return BuildEmpty(id, query, questionEnd, 3);  // NXDOMAIN
+                // Диагностика: сколько адресов дал DoH. Без этого «unknown host»
+                // снаружи неотличим от «DoH не ответил» и «ответ построен неверно».
+                // Пишем прямо в logcat: у DnsServer нет своего логгера, а
+                // передавать сюда делегат ради одной строки — лишняя связность.
+                global::Android.Util.Log.Info("AutoZapret",
+                    "DNS: " + host + " тип=" + qtype + " -> DoH " + addresses.Count + " адр." +
+                    (Doh.LastServer.Length > 0 ? " через " + Doh.LastServer : " (сервер не назван)"));
+
+                // «Не смогли спросить» — это НЕ «имени не существует».
+                //
+                // Раньше здесь стоял код 3 (NXDOMAIN) на любой пустой ответ DoH.
+                // Последствия тяжёлые: клиент и системный кэш netd запоминают
+                // «такого домена нет» на минуты, и сайт остаётся мёртвым ДАЖЕ
+                // ПОСЛЕ того, как туннель заработал. Проверено на телефоне:
+                // после одного сбоя DoH `ping example.com` отвечал
+                // «No address associated with hostname», хотя DoH уже отвечал
+                // правильно — запрос просто не уходил, его съедал кэш.
+                //
+                // Поэтому при отказе DoH отдаём SERVFAIL (2): «спросить не
+                // смогли, повтори». Это честно и не портит кэш.
+                if (addresses.Count == 0) return BuildEmpty(id, query, questionEnd, 2);  // SERVFAIL
 
                 // Оставляем только те записи, о которых спросили.
                 // 1 = A, 28 = AAAA, 255 = ANY (отдаём всё).
@@ -186,8 +206,19 @@ namespace AutoZapret.Android.Engine
 
             response[0] = (byte)(id >> 8);
             response[1] = (byte)(id & 0xFF);
-            response[2] = (byte)(0x81 | (rcode & 0x0F));
-            response[3] = 0x80;
+
+            // ФЛАГИ DNS: два байта, и код возврата живёт в МЛАДШЕМ.
+            //
+            // Раньше здесь стояло `response[2] = 0x81 | rcode`, и это портило
+            // ответ: в старшем байте младшие биты — это RD(0), TC(1), AA(2),
+            // Opcode(3). Код 3 (NXDOMAIN) давал 0x83, то есть TC=1 — «ответ
+            // обрезан», и клиент обязан повторить по TCP:53, которого мы не
+            // обслуживаем. Снаружи это «сайт не открывается».
+            //
+            // Правильно: старший байт — только QR и RD, младший — RA и код.
+            response[2] = 0x81;                                  // QR=1, RD=1
+            response[3] = (byte)(0x80 | (rcode & 0x0F));         // RA=1 + rcode
+
             response[4] = 0;
             response[5] = 1;
             response[6] = 0;

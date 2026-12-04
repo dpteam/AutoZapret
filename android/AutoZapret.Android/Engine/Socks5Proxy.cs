@@ -193,6 +193,18 @@ namespace AutoZapret.Android.Engine
         private volatile bool _quicBlockedLogged;
         private volatile bool _dnsAnswered;
 
+        /// <summary>Сколько UDP-датаграмм уже видели. Только для ограничения журнала.</summary>
+        private long _udpSeen;
+
+        /// <summary>Сколько ошибок приёма UDP видели. Только для ограничения журнала.</summary>
+        private long _udpErrors;
+
+        /// <summary>Сколько ошибок отдачи клиенту видели. Только для ограничения журнала.</summary>
+        private long _downErrors;
+
+        /// <summary>Сколько ответов движка видели. Только для ограничения журнала.</summary>
+        private long _engineReplies;
+
         public DesyncConfig Config = new DesyncConfig();
 
         /// <summary>Куда писать события для интерфейса. Не должен бросать.</summary>
@@ -536,6 +548,11 @@ namespace AutoZapret.Android.Engine
 
                 int relayPort = ((IPEndPoint)relay.Client.LocalEndPoint).Port;
 
+                // Диагностика: видно, что UDP-сессия поднялась и на каком порту.
+                // Без этой строки «hev открыл сессию» и «наш прокси принял
+                // сессию» неотличимы, а дальше не видно, доходят ли датаграммы.
+                Say("UDP-сессия открыта, relay 127.0.0.1:" + relayPort);
+
                 // Ответ на ASSOCIATE: VER REP RSV ATYP=IPv4 127.0.0.1 PORT
                 byte[] reply = new byte[10];
                 reply[0] = 5;
@@ -645,8 +662,14 @@ namespace AutoZapret.Android.Engine
                     {
                         break;
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        // Раньше здесь стоял голый `continue`, и при устойчивой
+                        // ошибке сокета цикл крутился на 100% CPU без единой
+                        // строки в журнале — снаружи это «DNS не работает».
+                        if (Interlocked.Increment(ref _udpErrors) <= 10)
+                            Say("UDP: ошибка приёма — " + ex.GetType().Name + ": " + ex.Message);
+
                         continue;
                     }
 
@@ -665,6 +688,13 @@ namespace AutoZapret.Android.Engine
 
                     int payload = datagram.Length - offset;
 
+                    // Диагностика UDP-пути. Без неё неотличимы три поломки:
+                    // датаграмма не дошла вовсе, дошла не на тот порт, дошла
+                    // но не разобралась как DNS. Считаем в общий счётчик,
+                    // чтобы не залить журнал при звонке.
+                    if (Interlocked.Increment(ref _udpSeen) <= 40)
+                        Say("UDP: " + targetHost + ":" + targetPort + ", " + payload + " Б");
+
                     // ---- DNS перехватываем целиком
                     //
                     // Приложения в VPN резолвят имена сами и получают от
@@ -680,6 +710,14 @@ namespace AutoZapret.Android.Engine
                         if (DnsServer.IsQuery(question))
                         {
                             byte[] answer = DnsServer.Answer(question);
+
+                            // Диагностика пути DNS. Без неё снаружи неотличимы три
+                            // разные поломки: DoH не ответил, ответ построен, но
+                            // битый, и ответ ушёл не тому клиенту. Одна строка на
+                            // запрос — их немного.
+                            Say("DNS-перехват: " + targetHost + ":53, запрос " + payload +
+                                " Б, ответ " + (answer == null ? "нет" : answer.Length + " Б") +
+                                ", от " + from);
 
                             if (answer != null)
                             {
@@ -1178,6 +1216,14 @@ namespace AutoZapret.Android.Engine
 
                     byte[] reply = ReadExact(stream, 10);
 
+                    // Диагностика ответа движка. Длина ответа SOCKS5 зависит от
+                    // ATYP: 10 для IPv4, 22 для IPv6, переменная для имени.
+                    // Читать всегда 10 — значит оставить хвост в потоке, и он
+                    // придёт клиенту как мусор перед настоящими данными.
+                    if (Interlocked.Increment(ref _engineReplies) <= 30)
+                        Say("движок: " + address + ":" + port + " -> ответ " +
+                            (reply == null ? "нет" : "код=" + reply[1] + " atyp=" + reply[3]));
+
                     if (reply == null || reply[1] != 0)
                     {
                         client.Close();
@@ -1285,7 +1331,14 @@ namespace AutoZapret.Android.Engine
                     Interlocked.Add(ref _bytesDown, n);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // Раньше здесь стоял голый `catch { }`, и самый частый отказ в
+                // туннеле — «сервер ответил, а до клиента не дошло» — не оставлял
+                // в журнале ни строки. Снаружи это «страница висит».
+                if (Interlocked.Increment(ref _downErrors) <= 10)
+                    Say("вниз: " + ex.GetType().Name + ": " + ex.Message);
+            }
             finally
             {
                 try { toClient.Close(); } catch { }
