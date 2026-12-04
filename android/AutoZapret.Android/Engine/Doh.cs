@@ -145,6 +145,21 @@ namespace AutoZapret.Android.Engine
                 client = new TcpClient();
                 client.NoDelay = true;
 
+                // Вывести сокет из-под VPN — иначе DoH в VPN-режиме мёртв.
+                //
+                // Замерено (Infinix X6831, 04.12.2026): без `protect()` у
+                // нашего UID в таблице `main` нет маршрута по умолчанию
+                // (`default` живёт в таблице физической сети), поэтому первое
+                // же `connect()` падает за 6 мс, `catch` внизу глотает
+                // исключение, и `Resolve` возвращает пусто. Дальше
+                // `DnsServer.Answer` отвечает SERVFAIL, приложение повторяет,
+                // приложение не открывает TCP вообще — а снаружи это
+                // «обход включён, сайты не грузятся».
+                //
+                // В режиме «только SOCKS5» VPN нет, `ProtectFd == null`, и
+                // вызов ничего не делает — поэтому раньше это и не замечалось.
+                Socks5Proxy.ProtectSocket(client);
+
                 IAsyncResult ar = client.BeginConnect(uri.Host, uri.Port, null, null);
 
                 if (!ar.AsyncWaitHandle.WaitOne(TimeoutMs))

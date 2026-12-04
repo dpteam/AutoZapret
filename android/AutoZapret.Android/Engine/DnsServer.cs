@@ -56,7 +56,12 @@ namespace AutoZapret.Android.Engine
                 // передавать сюда делегат ради одной строки — лишняя связность.
                 global::Android.Util.Log.Info("AutoZapret",
                     "DNS: " + host + " тип=" + qtype + " -> DoH " + addresses.Count + " адр." +
-                    (Doh.LastServer.Length > 0 ? " через " + Doh.LastServer : " (сервер не назван)"));
+                    (Doh.LastServer.Length > 0 ? " через " + Doh.LastServer : " (сервер не назван)") +
+                    // Сами адреса тоже нужны: на этой сети часть диапазонов
+                    // блокирована по IP, и «6 адресов» без них не говорит,
+                    // рабочие они или нет. Проверено: 173.194.22x открываются
+                    // через движок, а 172.217.x и 142.251.x — таймаут.
+                    (addresses.Count > 0 ? " [" + string.Join(", ", ToStrings(addresses)) + "]" : ""));
 
                 // «Не смогли спросить» — это НЕ «имени не существует».
                 //
@@ -129,6 +134,15 @@ namespace AutoZapret.Android.Engine
             host = name.ToString();
 
             return host.Length > 0;
+        }
+
+        private static string[] ToStrings(List<IPAddress> addresses)
+        {
+            string[] result = new string[addresses.Count];
+
+            for (int i = 0; i < addresses.Count; i++) result[i] = addresses[i].ToString();
+
+            return result;
         }
 
         private static byte[] BuildResponse(int id, byte[] query, int questionEnd, List<IPAddress> addresses)

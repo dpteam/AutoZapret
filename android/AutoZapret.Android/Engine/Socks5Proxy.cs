@@ -165,6 +165,38 @@ namespace AutoZapret.Android.Engine
         /// 0 — работаем своим движком.
         /// </summary>
         public int ForwardPort = 0;
+
+        /// <summary>
+        /// Гонять UDP через движок (SOCKS5 UDP ASSOCIATE), а не напрямую.
+        ///
+        /// Зачем. Наш desync работает только с TCP, поэтому до этой правки
+        /// QUIC (YouTube, Google), STUN и DTLS (голос и показ экрана Discord)
+        /// шли мимо обхода целиком. Движок это умеет: `proxy.c:941-948`
+        /// (`S_CMD_AUDP`) → `proxy.c:555-629` (`udp_associate`) →
+        /// `desync.c:706-744` (`desync_udp`).
+        ///
+        /// Цена: на каждый UDP-поток открывается TCP-сокет управления и
+        /// UDP-сокет в движке, плюс лишний локальный хоп. Поэтому выключить
+        /// это можно одной строкой — если UDP через движок окажется хуже
+        /// прямого пути на живой сети.
+        /// </summary>
+        public bool UdpThroughEngine = true;
+
+        /// <summary>
+        /// Сколько подставных датаграмм шлёт движок перед настоящей
+        /// (`-a, --udp-fake`, `main.c:124`).
+        ///
+        /// 1 — как у TCP-фейка: один подставной пакет, потом настоящий.
+        /// 0 — не шлём вовсе, и тогда UDP через движок не даёт ничего, кроме
+        /// лишнего хопа.
+        ///
+        /// ВАЖНО, что из этого следует: `extend.c:812-836` берёт номер раунда
+        /// у управляющего события, а оно никогда не растёт, поэтому фейк
+        /// уходит на КАЖДУЮ датаграмму, а не на первую в потоке. Для голоса
+        /// (десятки пакетов в секунду) это незаметно, для видео по QUIC —
+        /// удвоение исходящих пакетов. Проверять замером, а не на слово.
+        /// </summary>
+        public int UdpFakeCount = 1;
     }
 
     /// <summary>
@@ -202,8 +234,144 @@ namespace AutoZapret.Android.Engine
         /// <summary>Сколько ошибок отдачи клиенту видели. Только для ограничения журнала.</summary>
         private long _downErrors;
 
+        /// <summary>Сколько кусков отдали клиенту. Только для ограничения журнала.</summary>
+        private long _downChunks;
+
+        /// <summary>Сколько сессий не получили от сервера ни байта.</summary>
+        private long _downEmpty;
+
+        /// <summary>Сколько соединений приняли. Только для ограничения журнала.</summary>
+        private long _accepted;
+
+        /// <summary>Сколько адресов приняли CONNECT, но не ответили. Только для журнала.</summary>
+        private long _silentDrops;
+
+        /// <summary>Адрес клиента без исключения, если сокет уже закрыт.</summary>
+        private static string SafeEndPoint(TcpClient client)
+        {
+            try { return client.Client.RemoteEndPoint.ToString(); }
+            catch { return "?"; }
+        }
+
         /// <summary>Сколько ответов движка видели. Только для ограничения журнала.</summary>
         private long _engineReplies;
+
+        // ------------------------------------------- переразбор адреса по SNI
+        //
+        // Зачем это вообще нужно. Замер (Infinix X6831, Android 13, МТС):
+        // блокировка идёт ПО АДРЕСУ, а не по имени.
+        //
+        //   www.youtube.com -> 142.251.150.4, .152.4, .155.4  (8 адресов) — FAIL
+        //   youtube.com     -> 173.194.220.136, .91, .190, .93          — 200
+        //   google.com      -> 64.233.161.101, .138, .100               — 200
+        //
+        // При этом `curl --socks5-hostname 127.0.0.1:1080 -I https://www.youtube.com/`
+        // даёт 200 пять раз из пяти: движок умеет, но только когда сам резолвит
+        // имя и попадает на рабочий адрес.
+        //
+        // В VPN-режиме hev отдаёт нам готовый IP из пакета, поэтому наш DoH не
+        // участвует, и приложение может взять мёртвый PoP из своего кэша:
+        //
+        //   DNS: google.com -> DoH 6 адр. [173.194.73.102, ...]      ← рабочие
+        //   byedpi: connect: Connection timed out (addr=142.251.150.120) ← мёртвый
+        //
+        // Ниже — цена этой попытки. Все числа из замера, а не «на глаз».
+
+        /// <summary>
+        /// Сколько ждём первый блок клиента после нашего «да» на CONNECT.
+        ///
+        /// ClientHello уходит через 1-3 мс после ответа (локальный интерфейс,
+        /// hev уже держит его в буфере), поэтому 900 мс — это запас на «клиент
+        /// молчит», а не реальное ожидание. Молчит он, если это не TLS:
+        /// тогда SNI не будет, и мы просто идём прежним путём.
+        /// </summary>
+        /// <summary>
+        /// Сколько ждём первый блок (ClientHello), прежде чем соединяться.
+        ///
+        /// Замерено на Infinix X6831 (Wi-Fi, 04.12.2026): ClientHello Chrome
+        /// приходит из hev кусками — в журнале видно `кусок #1: 93 Б`,
+        /// `кусок #2: 4417 Б`. 900 мс иногда не хватало, и в движок уходил
+        /// обрывок: `init_proto_info` не распознавал TLS, фейк не отправлялся,
+        /// сайт висел. 1500 мс — запас на «клиент медленно отдаёт начало
+        /// записи», а не ожидание.
+        ///
+        /// Цена ошибки в другую сторону (слишком большое значение) — задержка
+        /// первого байта только у тех соединений, где hello не пришёл целиком.
+        /// </summary>
+        private const int FirstBlockBudgetMs = 1500;
+
+        /// <summary>
+        /// Первая попытка на адресе из пакета. 3000 мс: живой PoP отвечает за
+        /// 40-120 мс (замер), а TCP SYNs на мобильной сети повторяются через
+        /// 1 и 3 с. Ждать дольше — значит держать страницу на мёртвом адресе
+        /// ровно так же, как сейчас.
+        /// </summary>
+        private const int FirstAttemptMs = 3000;
+
+        /// <summary>
+        /// Бюджет на переразбор: DoH плюс попытки. 2000 мс — потолок, после
+        /// которого страница уже выглядит зависшей.
+        /// </summary>
+        private const int RerouteBudgetMs = 2000;
+
+        /// <summary>
+        /// Сколько ждём DoH внутри переразбора.
+        ///
+        /// 1200 мс, а не 4000 (штатный таймаут DoH): в VPN-режиме имя почти
+        /// всегда уже в кэше DoH — его разрешил DnsServer, когда приложение
+        /// спрашивало DNS, — и ответ приходит мгновенно. Сеть нужна только
+        /// если приложение резолвило само (свой DoH в браузере).
+        /// </summary>
+        private const int RerouteDohBudgetMs = 1200;
+
+        /// <summary>
+        /// Попыток на адресах из DoH. 2: рабочих PoP у Google 1-2 из 8 (замер),
+        /// поэтому перебирать все восемь — это 8 × 900 мс впустую.
+        /// </summary>
+        private const int RerouteAttempts = 2;
+
+        /// <summary>
+        /// Сколько ждём ПЕРВЫЙ байт от сервера, чтобы понять, живое ли соединение.
+        ///
+        /// ЗАЧЕМ ЭТО ВООБЩЕ НУЖНО.
+        /// `ciadpi` отвечает на CONNECT кодом 0 СРАЗУ, не дожидаясь, пока он
+        /// сам соединится с целью: он делает `connect()` асинхронно и лишь
+        /// потом пишет `byedpi: connect: Connection timed out`. Снаружи это
+        /// значит, что наш `ConnectViaEngine` считает мёртвый адрес успехом.
+        ///
+        /// Замерено на Infinix X6831 (04.12.2026): YouTube-приложение шло на
+        /// `172.217.119.4`, движок отвечал `код=0`, а данных не было ни байта;
+        /// переразбор по SNI при этом не запускался вовсе — код считал, что
+        /// соединение уже есть, и до шага «попробовать другой адрес» не
+        /// доходил. Снаружи — «YouTube не грузится» при работающем обходе.
+        ///
+        /// 700 мс выбрано по замеру живого PoP: первый байт приходит за
+        /// 40-120 мс, а TLS-сервер обязан прислать ServerHello сразу после
+        /// ClientHello. 700 мс — запас на медленный канал, и при этом не
+        /// превращает перебор в 8 × 3 с.
+        /// </summary>
+        private const int FirstByteBudgetMs = 700;
+
+        /// <summary>
+        /// Таймаут одного connect в переразборе. 900 мс: живой PoP отвечает за
+        /// 40-120 мс, мёртвый не ответит и за 6 с — ждать его бессмысленно.
+        /// </summary>
+        private const int RerouteConnectMs = 900;
+
+        /// <summary>
+        /// Бюджет на попытку «тот же сайт без www.». Отдельный, потому что это
+        /// последняя ступень и она не должна отнимать время у основной.
+        /// </summary>
+        private const int RerouteParentBudgetMs = 1200;
+
+        /// <summary>Меньше этого остатка — не начинаем новую попытку: не успеет.</summary>
+        private const int RerouteMinSliceMs = 250;
+
+        /// <summary>Сколько SNI разобрали (для ограничения журнала).</summary>
+        private long _sniSeen;
+
+        /// <summary>Сколько раз переразбор дал рабочее соединение.</summary>
+        private long _sniRerouteOk;
 
         public DesyncConfig Config = new DesyncConfig();
 
@@ -216,6 +384,16 @@ namespace AutoZapret.Android.Engine
         public long BytesUp { get { return Interlocked.Read(ref _bytesUp); } }
         public long BytesDown { get { return Interlocked.Read(ref _bytesDown); } }
         public int Active { get { return Volatile.Read(ref _active); } }
+
+        /// <summary>
+        /// Сколько раз адрес принял CONNECT, но не ответил на ClientHello.
+        ///
+        /// Это счётчик «мёртвых адресов». Он нужен в `STATE`, потому что по
+        /// нему одним числом видно, идёт ли переразбор: ноль при нерабочем
+        /// YouTube и растущем `вниз` означает «адреса живые, дело не в них»,
+        /// а рост — «приложение упёрлось в мёртвый PoP, и мы его обходим».
+        /// </summary>
+        public long SilentDrops { get { return Interlocked.Read(ref _silentDrops); } }
 
         /// <summary>Запустить. null — успех, иначе текст ошибки.</summary>
         public string Start()
@@ -294,6 +472,12 @@ namespace AutoZapret.Android.Engine
                     return;
                 }
 
+                // Диагностика приёма. Без неё «Chrome не открывает сайт» и
+                // «hev не достучался до прокси» неотличимы: в обоих случаях
+                // журнал молчит. Считаем в счётчик, чтобы не залить.
+                if (Interlocked.Increment(ref _accepted) <= 40)
+                    Say("принято соединение от " + SafeEndPoint(client));
+
                 Thread session = new Thread(delegate () { Session(client); })
                 {
                     IsBackground = true,
@@ -357,18 +541,80 @@ namespace AutoZapret.Android.Engine
                     return;
                 }
 
-                string connectError;
+                string connectError = null;
 
-                upstream = ConnectUpstream(host, port, out connectError);
+                // Переразбор адреса по SNI (см. блок констант выше).
+                //
+                // Работает только когда цель задана АДРЕСОМ и порт — TLS.
+                // Это ровно VPN-случай: hev вынимает адрес из пакета, и имя
+                // сайта известно только из ClientHello. Если пришло имя
+                // (режим «только SOCKS5», браузер с прокси), ConnectUpstream
+                // уже сходил в DoH и перебрал адреса — там добавлять нечего.
+                byte[] firstBlock = null;
+                int firstLength = 0;
+                bool complete = false;
+                bool replied = false;
+
+                // Начало ответа сервера, если его уже прочитала проверка
+                // живости адреса. Отдаётся клиенту первым в `PumpDown`.
+                byte[] replyHead = null;
+                int replyHeadLength = 0;
+
+                // hello уже отправлен внутри проверки — `PumpUp` не должен
+                // отправлять его второй раз (иначе сервер получит два
+                // рукопожатия и порвёт соединение).
+                bool helloSent = false;
+
+                IPAddress target;
+
+                if (IPAddress.TryParse(host, out target) && IsTlsPort(port))
+                {
+                    // Отвечаем «да» ДО соединения. Иначе клиент не пришлёт
+                    // ClientHello, и SNI останется неизвестным — а без него
+                    // нельзя ни спросить DoH, ни выбрать другой адрес.
+                    //
+                    // Цена: если соединение всё-таки не откроется, клиент
+                    // увидит «успех» и сразу закрытие вместо кода ошибки
+                    // SOCKS5. Для браузера и hev это одно и то же — они
+                    // повторяют запрос, — а взамен мы получаем имя сайта.
+                    Reply(fromClient, 0);
+                    replied = true;
+
+                    firstBlock = ReadFirstBlock(client, fromClient, out firstLength, out complete, FirstBlockBudgetMs);
+
+                    string sni = firstBlock == null ? "" : HelloCapture.Sni(firstBlock, firstLength);
+
+                    // Проверять живость можно только полным рукопожатием:
+                    // неполное сервер не разберёт, промолчит, и мы объявим
+                    // живой адрес мёртвым.
+                    //
+                    // ВАЖНО: сам блок не выбрасываем — он всё равно уйдёт
+                    // серверу через PumpUp. Неполнота запрещает только
+                    // ПРОВЕРКУ, а не передачу.
+                    byte[] probeHello = complete ? firstBlock : null;
+                    int probeLength = complete ? firstLength : 0;
+
+                    if (!complete && firstLength > 0 && sni.Length > 0)
+                        Say("hello пришёл не целиком (" + firstLength + " Б) — живость не проверяю");
+
+                    upstream = ConnectBySni(host, sni, port, probeHello, probeLength,
+                                            out replyHead, out replyHeadLength,
+                                            out helloSent, out connectError);
+                }
+                else
+                {
+                    upstream = ConnectUpstream(host, port, out connectError);
+                }
 
                 if (upstream == null)
                 {
-                    Reply(fromClient, 4);   // host unreachable
+                    if (!replied) Reply(fromClient, 4);   // host unreachable
+
                     Say("не удалось подключиться к " + host + ":" + port + " — " + connectError);
                     return;
                 }
 
-                Reply(fromClient, 0);
+                if (!replied) Reply(fromClient, 0);
 
                 // Учёт по сессии. Без него снаружи видно только «соединения
                 // есть, страница пустая»: непонятно, сессия не открылась,
@@ -383,13 +629,17 @@ namespace AutoZapret.Android.Engine
 
                 // Первый кусок в сторону сервера проходит через desync: именно
                 // там лежит ClientHello, который и проверяет DPI.
-                Thread up = new Thread(delegate () { PumpUp(fromClient, upstream, host); })
+                //
+                // `firstBlock` непустой, если мы уже прочитали ClientHello
+                // ради SNI. Отправлять его надо ПЕРВЫМ и ровно один раз:
+                // иначе рукопожатие потеряется, и TLS не поднимется.
+                Thread up = new Thread(delegate () { PumpUp(fromClient, upstream, host, helloSent ? null : firstBlock, helloSent ? 0 : firstLength); })
                 {
                     IsBackground = true,
                     Name = "socks-up"
                 };
 
-                Thread down = new Thread(delegate () { PumpDown(toServer, fromClient); })
+                Thread down = new Thread(delegate () { PumpDown(toServer, fromClient, replyHead, replyHeadLength); })
                 {
                     IsBackground = true,
                     Name = "socks-down"
@@ -523,12 +773,25 @@ namespace AutoZapret.Android.Engine
         /// Один исходящий сокет на сессию (не connected): так ответы от разных
         /// серверов приходят в один поток и не нужно держать сокет на каждого
         /// собеседника — у голосового звонка их десятки.
+        ///
+        /// Пути ДВА, и выбор между ними — не оптимизация, а вопрос обхода:
+        ///   * движок (ciadpi) — когда он запущен (`Config.ForwardPort > 0`).
+        ///     Тогда датаграмма уходит в SOCKS5-ассоциацию, и движок перед
+        ///     настоящей датаграммой отправляет подставную (`--udp-fake`).
+        ///     Именно так QUIC и STUN получают хоть какой-то обход;
+        ///   * напрямую (`out4`/`out6`) — когда движка нет или он не взял
+        ///     адрес (настоящий IPv6, см. `EngineUdp`). Это прежнее поведение.
+        /// DNS (порт 53) всегда идёт своим путём выше и в движок не попадает.
         /// </summary>
         private void UdpRelay(TcpClient client, NetworkStream control)
         {
             UdpClient relay = null;
             UdpClient out4 = null;
             UdpClient out6 = null;
+
+            // Объявлено ДО try: в finally он нужен, а переменная из try там не
+            // видна. Из-за этого же правила когда-то терялись relay/out4.
+            EngineUdp engineUdp = null;
 
             int alive = 1;
             IPEndPoint clientEnd = null;
@@ -545,6 +808,17 @@ namespace AutoZapret.Android.Engine
                 // Если ядро без IPv6 — не повод терять всю UDP-сессию.
                 try { out6 = new UdpClient(AddressFamily.InterNetworkV6); }
                 catch { out6 = null; }
+
+                // Вывести UDP-сокеты из-под VPN.
+                //
+                // Раньше protect вызывался только для TCP, и это было главной
+                // тихой поломкой UDP: у сокета, созданного приложением,
+                // исключённым из туннеля, нет default-маршрута (он живёт в
+                // таблице физической сети, куда ведёт fwmark). `sendto` при
+                // этом не падает с внятной ошибкой — пакет просто не уходит,
+                // а снаружи это «UDP не работает, наверное DPI».
+                ProtectSocket(out4);
+                if (out6 != null) ProtectSocket(out6);
 
                 int relayPort = ((IPEndPoint)relay.Client.LocalEndPoint).Port;
 
@@ -648,6 +922,46 @@ namespace AutoZapret.Android.Engine
                 startDown(out4, IPAddress.Any, "socks-udp-down4");
                 if (out6 != null) startDown(out6, IPAddress.IPv6Any, "socks-udp-down6");
 
+                // ---- UDP через движок
+                //
+                // Что это меняет. Раньше UDP уходил прямым `sendto` в `out4`,
+                // то есть мимо обхода: QUIC, STUN и DTLS голоса не получали
+                // ничего. Теперь датаграмма уходит в SOCKS5-ассоциацию ciadpi,
+                // а тот перед настоящей датаграммой шлёт подставную
+                // (`desync.c:713-738`).
+                //
+                // Почему на сессию, а не на всё приложение: ассоциация живёт
+                // столько же, сколько управляющая TCP-связь с нами, и её
+                // закрытие не должно трогать чужие UDP-сессии (DNS другой
+                // вкладки, второй звонок).
+                if (Config.ForwardPort > 0 && Config.UdpThroughEngine)
+                {
+                    Action<IPEndPoint, byte[]> deliver = delegate (IPEndPoint from, byte[] data)
+                    {
+                        IPEndPoint to;
+
+                        lock (endpointGate) { to = clientEnd; }
+
+                        if (to == null) return;
+
+                        byte[] packet = BuildUdpPacket(from, data);
+
+                        try { relay.Send(packet, packet.Length, to); }
+                        catch { return; }
+
+                        Interlocked.Add(ref _bytesDown, data.Length);
+                    };
+
+                    engineUdp = new EngineUdp(Config.ForwardPort, deliver, Say);
+
+                    Say("UDP пойдёт через движок (порт " + Config.ForwardPort +
+                        ", фейков на датаграмму " + Config.UdpFakeCount + ")");
+                }
+                else if (Config.ForwardPort > 0)
+                {
+                    Say("UDP напрямую: путь через движок выключен (UdpThroughEngine)");
+                }
+
                 // --- от клиента в сеть
                 while (Volatile.Read(ref alive) == 1)
                 {
@@ -742,7 +1056,13 @@ namespace AutoZapret.Android.Engine
                     // QUIC — единственный протокол, где наш desync не работает                    // вовсе: мы отдаём датаграммы как есть. Google-сервисы
                     // пробуют QUIC первыми, поэтому без этого отказа YouTube
                     // идёт мимо обхода и «не грузится», хотя TCP-путь исправен.
-                    if (Config.BlockQuic && targetPort == 443)
+                    //
+                    // Но это верно ТОЛЬКО без движка. С движком UDP 443 нужно
+                    // отдавать ему: там есть `--udp-fake`, а отказ от QUIC
+                    // заставляет YouTube идти по TCP, где на мобильной сети
+                    // он медленнее. Проверяем это ДО резолва имени, чтобы не
+                    // платить за DoH на каждый отброшенный QUIC-поток.
+                    if (Config.BlockQuic && targetPort == 443 && engineUdp == null)
                     {
                         if (!_quicBlockedLogged)
                         {
@@ -755,6 +1075,35 @@ namespace AutoZapret.Android.Engine
 
                     IPAddress target = ResolveUdp(targetHost);
                     if (target == null) continue;
+
+                    // ---- сначала движок, прямой путь — запасной
+                    //
+                    // Порт 53 сюда не пускаем ВООБЩЕ: DNS — единственное, что
+                    // сейчас работает без обхода, и перехват выше отвечает за
+                    // него сам. Датаграмма на 53, которую `DnsServer.IsQuery`
+                    // не признал (чужой формат, DoT-обёртка), должна уйти тем
+                    // же путём, что и раньше, а не в новую ассоциацию.
+                    if (targetPort != 53 && engineUdp != null &&
+                        engineUdp.TrySend(target, targetPort, datagram, offset, payload))
+                    {
+                        Interlocked.Add(ref _bytesUp, payload);
+                        continue;
+                    }
+
+                    // Движок не взял (IPv6, умер, не открылась ассоциация).
+                    // QUIC в таком случае по-прежнему не пропускаем: пустить
+                    // его напрямую — значит отдать трафик без обхода и вдобавок
+                    // лишить клиента повода откатиться на рабочий TCP.
+                    if (Config.BlockQuic && targetPort == 443)
+                    {
+                        if (!_quicBlockedLogged)
+                        {
+                            _quicBlockedLogged = true;
+                            Say("QUIC (UDP 443) не пропускаем — движок его не взял, приложения уйдут на TCP");
+                        }
+
+                        continue;
+                    }
 
                     try
                     {
@@ -776,6 +1125,7 @@ namespace AutoZapret.Android.Engine
             {
                 Volatile.Write(ref alive, 0);
 
+                try { if (engineUdp != null) engineUdp.Dispose(); } catch { }
                 try { if (relay != null) relay.Close(); } catch { }
                 try { if (out4 != null) out4.Close(); } catch { }
                 try { if (out6 != null) out6.Close(); } catch { }
@@ -1132,8 +1482,13 @@ namespace AutoZapret.Android.Engine
         /// Ошибку не считаем фатальной: в режиме без VPN делегата нет вовсе, а
         /// если protect не сработал, соединение просто пойдёт как раньше —
         /// падать из-за этого нельзя, иначе прокси перестанет работать совсем.
+        ///
+        /// `internal`, а не `private`: тот же protect нужен проверкам, которые
+        /// ходят наружу СВОИМ сокетом мимо прокси (TCP-проба адреса в
+        /// `NetworkTuner`). В VPN-режиме без него connect() падает за 6 мс, и
+        /// проба объявила бы «блок по IP» на любой сети с включённым туннелем.
         /// </summary>
-        private static void ProtectSocket(TcpClient client)
+        internal static void ProtectSocket(TcpClient client)
         {
             Func<int, bool> protect = ProtectFd;
 
@@ -1155,6 +1510,638 @@ namespace AutoZapret.Android.Engine
         }
 
         /// <summary>
+        /// То же для UDP-сокета.
+        ///
+        /// Зачем отдельная перегрузка, а не «protect один раз на процесс»:
+        /// `VpnService.protect()` работает с КОНКРЕТНЫМ дескриптором, а не с
+        /// приложением. Раньше protect вызывался только для TCP (`:1182`), а
+        /// `out4`/`out6` создавались «как есть». В VPN-режиме у них нет
+        /// маршрута наружу, поэтому `sendto` падал мгновенно, и весь UDP
+        /// (DNS мимо нас, голос, QUIC) уходил в никуда без единой строки в
+        /// журнале. `TcpClient` и `UdpClient` дают один и тот же fd-вид
+        /// (`Socket.Handle`), поэтому логика повторена один в один.
+        /// </summary>
+        internal static void ProtectSocket(UdpClient client)
+        {
+            Func<int, bool> protect = ProtectFd;
+
+            if (protect == null) return;
+
+            try
+            {
+                int fd = (int)client.Client.Handle;
+
+                if (fd < 0) return;
+
+                if (protect(fd)) Interlocked.Increment(ref ProtectedCount);
+                else Interlocked.Increment(ref ProtectFailures);
+            }
+            catch
+            {
+                Interlocked.Increment(ref ProtectFailures);
+            }
+        }
+
+        // ------------------------------------------------- переразбор по SNI
+
+        /// <summary>
+        /// Порты, где первым байтом почти всегда идёт ClientHello.
+        ///
+        /// Не «443 и хватит»: у Discord и Cloudflare альтернативные порты
+        /// 2053/2083/2087/2096/8443, и блокировка по адресу там такая же.
+        /// Смысл списка — не «поймать побольше», а наоборот: не тратить 900 мс
+        /// на порт, где клиент молчит, потому что сервер говорит первым
+        /// (SMTP, MySQL, IMAP).
+        /// </summary>
+        private static bool IsTlsPort(int port)
+        {
+            return port == 443 || port == 8443 || port == 2053 ||
+                   port == 2083 || port == 2087 || port == 2096;
+        }
+
+        /// <summary>
+        /// Прочитать первый блок клиента, не трогая ReceiveTimeout.
+        ///
+        /// Почему через Poll, а не таймаутом потока: у клиентского сокета
+        /// ReceiveTimeout = 0, и это осознанно (иначе тихие, но живые
+        /// соединения рвутся через минуту — Telegram long poll, heartbeat
+        /// Discord). Выставить его здесь — значит сломать это на весь сеанс.
+        ///
+        /// Читаем не «один read», а всю TLS-запись: hev иногда отдаёт
+        /// ClientHello двумя-тремя кусками (в журнале это видно как
+        /// «кусок #1/#2»), и SNI может оказаться во втором.
+        /// </summary>
+        private static byte[] ReadFirstBlock(TcpClient client, NetworkStream stream,
+                                             out int length, out bool complete, int budgetMs)
+        {
+            length = 0;
+            complete = false;
+
+            byte[] buffer = new byte[8192];
+            long deadline = Environment.TickCount64 + budgetMs;
+
+            try
+            {
+                while (true)
+                {
+                    // Уже прочитанное НИКОГДА не выбрасываем.
+                    //
+                    // Раньше здесь стоял `return null`, и это теряло начало
+                    // ClientHello: он пришёл кусками, первые байты прочитаны,
+                    // таймер вышел — и в PumpUp уходил только ХВОСТ записи.
+                    // Сервер такой обрывок не разбирает, TLS не поднимается, а
+                    // снаружи это «сайт висит» без единой ошибки в журнале.
+                    // Частичный блок безопасен: он уйдёт первым, остальное
+                    // дочитает обычный цикл.
+                    if (length >= buffer.Length) return buffer;
+
+                    long left = deadline - Environment.TickCount64;
+                    if (left <= 0) return length > 0 ? buffer : null;
+
+                    // Poll в микросекундах. true — есть данные ИЛИ закрытие;
+                    // закрытие отличит следующий Read (вернёт 0).
+                    if (!client.Client.Poll((int)Math.Min(left * 1000, int.MaxValue), SelectMode.SelectRead))
+                        return length > 0 ? buffer : null;
+
+                    int n = stream.Read(buffer, length, buffer.Length - length);
+
+                    if (n <= 0)
+                    {
+                        // Закрытие. Если что-то успели прочитать — отдаём: клиент
+                        // мог отправить запрос и закрыть свою сторону записи.
+                        return length > 0 ? buffer : null;
+                    }
+
+                    length += n;
+
+                    // TLS-запись: 5 байт заголовка, длина лежит в 3-4.
+                    if (length >= 5 && buffer[0] == 0x16 && buffer[1] == 0x03)
+                    {
+                        int need = 5 + ((buffer[3] << 8) | buffer[4]);
+
+                        if (need > buffer.Length) need = buffer.Length;   // гиганта не ждём
+
+                        if (length < need) continue;
+
+                        // Полная запись: только её можно отправлять серверу как
+                        // ЦЕЛОЕ рукопожатие. Неполная разбирается DPI как
+                        // обрывок, фейк не отправляется, и сайт висит.
+                        complete = true;
+
+                        return buffer;
+                    }
+
+                    // Не TLS — дальше читать незачем: SNI там не будет.
+                    return buffer;
+                }
+            }
+            catch
+            {
+                return length > 0 ? buffer : null;
+            }
+        }
+
+        /// <summary>
+        /// Подключиться к адресу, зная имя сайта из ClientHello.
+        ///
+        /// Порядок попыток — от дешёвой к дорогой:
+        ///   1. адрес, запомненный для этой пары (адрес, имя): он открывался;
+        ///   2. сам адрес из пакета — обычный путь, для живого PoP на этом всё;
+        ///   3. только при отказе — DoH по имени, до двух других адресов;
+        ///   4. только при отказе — тот же сайт без «www.».
+        ///
+        /// Шаг 3 стоит сети, поэтому он не делается, пока шаг 2 не провалился:
+        /// иначе мы бы замедлили КАЖДОЕ соединение ради редкого случая.
+        /// </summary>
+        private TcpClient ConnectBySni(string host, string sni, int port,
+                                       byte[] hello, int helloLength,
+                                       out byte[] reply, out int replyLength,
+                                       out bool helloSent, out string error)
+        {
+            error = null;
+            reply = null;
+            replyLength = 0;
+            helloSent = false;
+
+            IPAddress original;
+
+            if (!IPAddress.TryParse(host, out original))
+            {
+                error = "цель не адрес";
+                return null;
+            }
+
+            // Проверять живость можно только когда есть чем: hello уже
+            // прочитан, имя известно и порт — TLS. Иначе сервер вправе молчать
+            // (он ждёт запрос), и проверка съела бы бюджет впустую.
+            bool canProbe = hello != null && helloLength > 0 && sni.Length > 0 && IsTlsPort(port);
+
+            if (sni.Length > 0 && Interlocked.Increment(ref _sniSeen) <= 30)
+                Say("SNI из ClientHello: " + sni + " → " + host + ":" + port);
+
+            // 1. Память маршрута: этот адрес для этого имени уже был мёртв,
+            //    и мы знаем, какой открылся.
+            bool knownDead = false;
+
+            if (sni.Length > 0)
+            {
+                string remembered = RouteMemory.Lookup(host, sni);
+
+                if (remembered != null)
+                {
+                    IPAddress working;
+
+                    if (IPAddress.TryParse(remembered, out working) && !working.Equals(original))
+                    {
+                        TcpClient cached = ConnectOne(working, port, RerouteConnectMs, out error);
+
+                        if (cached != null)
+                        {
+                            int got = 0;
+
+                            if (canProbe)
+                            {
+                                reply = Probe(cached, hello, helloLength, host, out got);
+                                if (got > 0) helloSent = true;
+                            }
+
+                            if (!canProbe || got > 0)
+                            {
+                                replyLength = got;
+
+                                if (Interlocked.Increment(ref _sniRerouteOk) <= 30)
+                                    Say("память маршрута: " + host + " (" + sni + ") → " + working);
+
+                                return cached;
+                            }
+
+                            try { cached.Close(); } catch { }
+                        }
+
+                        // Запомненный адрес сам перестал отвечать. Забываем
+                        // пару, иначе будем ходить в неё до конца TTL.
+                        RouteMemory.Forget(host, sni);
+                        knownDead = true;
+                    }
+                }
+            }
+
+            // 2. Адрес из пакета.
+            //
+            // Здесь НЕЛЬЗЯ судить по ответу движка: `ciadpi` отвечает на
+            // CONNECT кодом 0 немедленно и соединяется асинхронно (он пишет
+            // `connect: Connection timed out` уже ПОСЛЕ ответа). Поэтому
+            // мёртвый адрес выглядит рабочим, и переразбор по SNI не
+            // запускался НИКОГДА.
+            //
+            // Судим по ответу СЕРВЕРА: отправляем уже прочитанный hello и
+            // ждём первый байт. TLS обязан ответить ServerHello сразу.
+            //
+            // Если сервер молчит — соединение НЕ закрываем, а держим как
+            // запасное. Слишком большой бюджет ожидания убьёт медленный, но
+            // живой сервер, поэтому «молчит» здесь означает «попробуем
+            // другой адрес», а не «этот точно мёртв».
+            TcpClient silent = null;
+
+            if (!knownDead)
+            {
+                TcpClient direct = ConnectOne(original, port, FirstAttemptMs, out error);
+
+                if (direct != null)
+                {
+                    if (!canProbe) { helloSent = false; return direct; }
+
+                    int got = 0;
+                    byte[] first = Probe(direct, hello, helloLength, host, out got);
+
+                    if (got > 0)
+                    {
+                        helloSent = true;
+                        reply = first;
+                        replyLength = got;
+                        return direct;
+                    }
+
+                    // Молчит. Запоминаем и пробуем переразбор.
+                    silent = direct;
+
+                    if (Interlocked.Increment(ref _silentDrops) <= 20)
+                        Say("адрес " + original + " принял CONNECT, но не ответил за " +
+                            FirstByteBudgetMs + " мс — ищу другой");
+                }
+            }
+
+            // 3. Дальше нужен SNI: без имени переразбирать нечего. Не-TLS
+            //    трафик (и TLS без server_name) идёт прежним путём — молча,
+            //    без задержки и без ошибок.
+            if (sni.Length == 0)
+            {
+                if (silent != null) return silent;
+
+                if (error == null) error = "нет SNI";
+                return null;
+            }
+
+            long deadline = Environment.TickCount64 + RerouteBudgetMs;
+
+            TcpClient rerouted = TryReroute(original, sni, sni, port, deadline, RerouteAttempts,
+                                            hello, helloLength, canProbe,
+                                            out reply, out replyLength, out helloSent, ref error);
+
+            if (rerouted != null)
+            {
+                if (silent != null) try { silent.Close(); } catch { }
+                return rerouted;
+            }
+
+            // 4. «www.youtube.com» → «youtube.com».
+            //
+            // Это не догадка, а замер: www.youtube.com отдаёт 142.251.150.x,
+            // где не открылся ни один из 8 адресов, а youtube.com отдаёт
+            // 173.194.220.x, и открылись все четыре. Сертификат у них общий,
+            // поэтому SNI остаётся прежним и клиент разницы не видит.
+            string parent = ParentHost(sni);
+
+            if (parent.Length > 0)
+            {
+                long parentDeadline = Environment.TickCount64 + RerouteParentBudgetMs;
+
+                rerouted = TryReroute(original, sni, parent, port, parentDeadline, RerouteAttempts,
+                                      hello, helloLength, canProbe,
+                                      out reply, out replyLength, out helloSent, ref error);
+
+                if (rerouted != null)
+                {
+                    if (silent != null) try { silent.Close(); } catch { }
+                    return rerouted;
+                }
+            }
+
+            // Ни один другой адрес не ответил. Отдаём исходное соединение:
+            // `silent` — это уже открытый сокет, и hello на нём отправлен.
+            // Данные могут прийти позже (сервер медленный), и тогда всё
+            // работает; закрывать его было бы хуже.
+            if (silent != null)
+            {
+                helloSent = canProbe;
+                return silent;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Отправить hello и дождаться первого байта от сервера.
+        ///
+        /// Возвращает прочитанное (null — молчание) и длину в `got`.
+        ///
+        /// ПОЧЕМУ ЭТО НЕ ПРОСТО «ПРОВЕРКА». Прочитанные байты — начало
+        /// ответа этого соединения (ServerHello). Их нельзя выбросить: TLS на
+        /// клиенте ждёт именно их, и без них рукопожатие зависнет. Поэтому
+        /// они уходят в `PumpDown` через `reply`/`replyLength`.
+        ///
+        /// ПОЧЕМУ НЕ ЗАКРЫВАЕМ ПРИ МОЛЧАНИИ. 700 мс — это запас на медленный
+        /// канал, а не приговор. Решение «мёртв / жив» принимает вызывающий:
+        /// он сначала ищет другой адрес и только потом возвращается сюда.
+        /// </summary>
+        private byte[] Probe(TcpClient client, byte[] hello, int helloLength,
+                             string host, out int got)
+        {
+            got = 0;
+
+            try
+            {
+                SendFirst(client.Client, hello, helloLength, host);
+
+                Socket socket = client.Client;
+                long deadline = Environment.TickCount64 + FirstByteBudgetMs;
+
+                byte[] buffer = new byte[16384];
+
+                while (true)
+                {
+                    long left = deadline - Environment.TickCount64;
+
+                    if (left <= 0) return null;
+
+                    if (!socket.Poll((int)Math.Min(left * 1000, int.MaxValue), SelectMode.SelectRead))
+                        return null;
+
+                    int n = socket.Receive(buffer, 0, buffer.Length, SocketFlags.None);
+
+                    if (n <= 0) return null;   // закрытие
+
+                    got = n;
+                    return buffer;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Спросить DoH про имя и попробовать другие его адреса.
+        ///
+        /// `sni` — имя, под которым пойдёт TLS (оно в ClientHello и не меняется),
+        /// `name` — что спрашиваем у DoH. Обычно это одно и то же; на шаге 4
+        /// они расходятся (спрашиваем родителя, а SNI остаётся исходным).
+        /// </summary>
+        private TcpClient TryReroute(IPAddress original, string sni, string name, int port,
+                                     long deadline, int attempts,
+                                     byte[] hello, int helloLength, bool canProbe,
+                                     out byte[] reply, out int replyLength, out bool helloSent,
+                                     ref string error)
+        {
+            reply = null;
+            replyLength = 0;
+            helloSent = false;
+
+            List<IPAddress> addresses = ResolveWithin(name, RerouteDohBudgetMs);
+
+            if (addresses.Count == 0)
+            {
+                Say("переразбор: DoH не дал адресов для " + name);
+                return null;
+            }
+
+            string tried = "";
+            int done = 0;
+
+            foreach (IPAddress address in OrderCandidates(addresses, original))
+            {
+                if (done >= attempts) break;
+
+                long left = deadline - Environment.TickCount64;
+
+                if (left < RerouteMinSliceMs) break;
+
+                done++;
+
+                int budget = (int)Math.Min(RerouteConnectMs, left);
+
+                TcpClient client = ConnectOne(address, port, budget, out error);
+
+                if (client == null)
+                {
+                    tried += " " + address;
+                    continue;
+                }
+
+                // Тот же критерий, что и для исходного адреса: не «движок
+                // сказал да», а «сервер ответил на hello». Иначе переразбор
+                // «находил» мёртвые адреса и запоминал их как рабочие.
+                int got = 0;
+
+                if (canProbe)
+                {
+                    // Передаём `sni` (настоящее имя из ClientHello), а не
+                    // `name`: на шаге 4 `name` — родитель для DoH, тогда как
+                    // рукопожатие по-прежнему идёт под исходным именем.
+                    reply = Probe(client, hello, helloLength, sni, out got);
+
+                    if (got <= 0)
+                    {
+                        try { client.Close(); } catch { }
+
+                        tried += " " + address + "(молчит)";
+                        reply = null;
+                        continue;
+                    }
+                }
+
+                // Запоминаем пару (мёртвый адрес, имя) → рабочий адрес.
+                // Страница откроет ещё 5-7 соединений к тому же мёртвому
+                // адресу, и каждое пойдёт сразу сюда, без таймаута.
+                RouteMemory.Remember(original.ToString(), sni, address.ToString());
+
+                Interlocked.Increment(ref _sniRerouteOk);
+
+                Say("переразбор: " + original + " (" + sni + ") не открылся, " +
+                    "но " + address + " из " + name + " ответил — запомнил");
+
+                replyLength = got;
+                helloSent = canProbe;
+
+                return client;
+            }
+
+            if (tried.Length > 0) Say("переразбор: " + name + " — не помогли" + tried);
+
+            reply = null;
+            replyLength = 0;
+
+            return null;
+        }
+
+        /// <summary>
+        /// Одна попытка соединения: через движок или напрямую.
+        ///
+        /// Через движок — всегда, когда он есть: только он делает desync.
+        /// Переразбор без обхода бессмыслен: рабочий адрес на этой сети тоже
+        /// требует разреза (youtube.com открывается через движок, а не «сам»).
+        /// </summary>
+        private TcpClient ConnectOne(IPAddress address, int port, int timeoutMs, out string error)
+        {
+            error = null;
+
+            if (Config.ForwardPort > 0)
+                return ConnectViaEngine(new[] { address }, port, timeoutMs, out error);
+
+            return ConnectDirectOne(address, port, timeoutMs, out error);
+        }
+
+        /// <summary>
+        /// Прямое соединение с одним адресом (внешнего движка нет).
+        ///
+        /// Отдельно от ConnectUpstream, чтобы не трогать горячий путь: там свой
+        /// перебор адресов с общим дедлайном 12 с и сортировкой IPv4 вперёд.
+        /// Здесь нужна ровно одна попытка с заданным бюджетом.
+        /// </summary>
+        private TcpClient ConnectDirectOne(IPAddress address, int port, int timeoutMs, out string error)
+        {
+            error = null;
+
+            // Сокет строго по семейству цели, как в byedpi: от семейства
+            // зависят и TTL, и маршрут.
+            TcpClient client = new TcpClient(address.AddressFamily);
+            client.NoDelay = true;
+
+            ProtectSocket(client);
+
+            try
+            {
+                IAsyncResult ar = client.BeginConnect(address, port, null, null);
+
+                long started = Environment.TickCount64;
+
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                {
+                    error = "таймаут " + timeoutMs + " мс";
+
+                    try { client.Close(); } catch { }
+                    return null;
+                }
+
+                client.EndConnect(ar);
+
+                client.ReceiveTimeout = 60000;
+                client.SendTimeout = 60000;
+
+                Say("connect " + address + ":" + port + " за " +
+                    (Environment.TickCount64 - started) + " мс");
+
+                return client;
+            }
+            catch (Exception ex)
+            {
+                SocketException se = ex as SocketException;
+
+                error = se != null ? se.SocketErrorCode.ToString() : ex.GetType().Name;
+
+                try { client.Close(); } catch { }
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// DoH с бюджетом. Пустой список — не успели или не ответили.
+        ///
+        /// Запрос уходит в отдельный поток и НЕ отменяется: если мы не
+        /// дождались, он всё равно доработает и положит ответ в кэш DoH.
+        /// Следующее соединение к тому же имени получит его мгновенно, так что
+        /// «не успели» здесь не значит «не узнаем никогда».
+        /// </summary>
+        private static List<IPAddress> ResolveWithin(string host, int budgetMs)
+        {
+            if (string.IsNullOrEmpty(host)) return new List<IPAddress>();
+
+            List<IPAddress> result = null;
+
+            Thread worker = new Thread(delegate ()
+            {
+                try { result = Doh.Resolve(host); }
+                catch { }
+            })
+            {
+                IsBackground = true,
+                Name = "sni-doh"
+            };
+
+            worker.Start();
+
+            if (!worker.Join(budgetMs)) return new List<IPAddress>();
+
+            return result ?? new List<IPAddress>();
+        }
+
+        /// <summary>
+        /// Кандидаты в порядке попыток: IPv4 вперёд, исходный адрес выброшен.
+        ///
+        /// Исходный выбрасываем потому, что мы сюда попали после его отказа:
+        /// пробовать его ещё раз — значит заплатить ещё один таймаут.
+        /// </summary>
+        private List<IPAddress> OrderCandidates(List<IPAddress> addresses, IPAddress skip)
+        {
+            List<IPAddress> result = new List<IPAddress>();
+
+            if (addresses == null) return result;
+
+            foreach (IPAddress address in addresses)
+            {
+                if (address == null) continue;
+                if (skip != null && address.Equals(skip)) continue;
+
+                // Движок принимает только IPv4 (ConnectViaEngine пропускает
+                // остальные молча), поэтому в режиме движка IPv6-кандидат —
+                // это потраченная попытка.
+                if (Config.ForwardPort > 0 && address.AddressFamily != AddressFamily.InterNetwork) continue;
+
+                if (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)) continue;
+                if (IPAddress.IsLoopback(address)) continue;
+                if (result.Contains(address)) continue;
+
+                result.Add(address);
+            }
+
+            result.Sort(delegate (IPAddress a, IPAddress b)
+            {
+                int av = a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1;
+                int bv = b.AddressFamily == AddressFamily.InterNetwork ? 0 : 1;
+
+                return av.CompareTo(bv);
+            });
+
+            return result;
+        }
+
+        /// <summary>
+        /// «www.youtube.com» → «youtube.com». Пусто — отбрасывать нечего.
+        ///
+        /// Только приставка «www.»: это единственная форма, где родительский
+        /// домен почти всегда обслуживает то же самое и тот же сертификат.
+        /// Снимать произвольную метку нельзя: для rr1---sn-xxx.googlevideo.com
+        /// родитель чужой, и клиент получил бы ошибку сертификата вместо
+        /// таймаута — то есть обмен одного вида поломки на другой, заметный.
+        /// </summary>
+        private static string ParentHost(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return "";
+
+            string name = host.TrimEnd('.').ToLowerInvariant();
+
+            if (!name.StartsWith("www.", StringComparison.Ordinal)) return "";
+
+            string parent = name.Substring(4);
+
+            // Домен второго уровня: минимум одна точка внутри.
+            if (parent.IndexOf('.') <= 0) return "";
+
+            return parent;
+        }
+
+        /// <summary>
         /// Подключиться через внешний движок (ciadpi) по SOCKS5.
         ///
         /// Отдаём ему IP, а не имя: имя он разберёт системным DNS, а тот
@@ -1162,6 +2149,21 @@ namespace AutoZapret.Android.Engine
         /// настоящий адрес, его и передаём.
         /// </summary>
         private TcpClient ConnectViaEngine(System.Net.IPAddress[] addresses, int port, out string error)
+        {
+            return ConnectViaEngine(addresses, port, 30000, out error);
+        }
+
+        /// <summary>
+        /// То же, но с бюджетом на ответ движка.
+        ///
+        /// `replyTimeoutMs` — сколько ждём, пока ciadpi ответит на CONNECT.
+        /// Именно здесь сидит цена мёртвого адреса: движок сам соединяется с
+        /// целью и молчит до своего таймаута (~10 с, видно в журнале как
+        /// `byedpi: connect: Connection timed out`). Для переразбора ждать
+        /// столько нельзя — закрываем свой конец, движок бросает попытку.
+        /// </summary>
+        private TcpClient ConnectViaEngine(System.Net.IPAddress[] addresses, int port,
+                                           int replyTimeoutMs, out string error)
         {
             error = null;
 
@@ -1175,7 +2177,12 @@ namespace AutoZapret.Android.Engine
                 {
                     IAsyncResult ar = client.BeginConnect(System.Net.IPAddress.Loopback, Config.ForwardPort, null, null);
 
-                    if (!ar.AsyncWaitHandle.WaitOne(3000))
+                    // Подключение к самому движку — локальное и мгновенное, но
+                    // и его ограничиваем бюджетом: при переразборе 900 мс ждать
+                    // «залипший» ciadpi три секунды нельзя.
+                    int connectBudget = replyTimeoutMs < 3000 ? replyTimeoutMs : 3000;
+
+                    if (!ar.AsyncWaitHandle.WaitOne(connectBudget))
                     {
                         client.Close();
                         continue;
@@ -1184,8 +2191,8 @@ namespace AutoZapret.Android.Engine
                     client.EndConnect(ar);
 
                     client.NoDelay = true;
-                    client.ReceiveTimeout = 30000;
-                    client.SendTimeout = 30000;
+                    client.ReceiveTimeout = replyTimeoutMs;
+                    client.SendTimeout = replyTimeoutMs;
 
                     NetworkStream stream = client.GetStream();
 
@@ -1232,6 +2239,12 @@ namespace AutoZapret.Android.Engine
                         continue;
                     }
 
+                    // Таймаут соединения не должен остаться на фазе данных:
+                    // с бюджетом 900 мс переразбора живое соединение рвалось бы
+                    // на первой же паузе. 60 с — как у прямого пути.
+                    client.ReceiveTimeout = 60000;
+                    client.SendTimeout = 60000;
+
                     return client;
                 }
                 catch (Exception ex)
@@ -1246,7 +2259,8 @@ namespace AutoZapret.Android.Engine
             return null;
         }
 
-        private void PumpUp(NetworkStream fromClient, TcpClient upstream, string host)
+        private void PumpUp(NetworkStream fromClient, TcpClient upstream, string host,
+                            byte[] prefetched, int prefetchedLength)
         {
             NetworkStream toServer = upstream.GetStream();
             byte[] buffer = new byte[32 * 1024];
@@ -1255,6 +2269,20 @@ namespace AutoZapret.Android.Engine
 
             try
             {
+                // Блок, прочитанный ДО соединения (он понадобился для SNI),
+                // отправляем первым. Через SendFirst — значит desync применяется
+                // к нему так же, как к любому первому куску: разрез, фейк,
+                // disorder. Для внешнего движка SendFirst просто отдаёт байты.
+                if (prefetched != null && prefetchedLength > 0)
+                {
+                    first = false;
+
+                    SendFirst(upstream.Client, prefetched, prefetchedLength, host);
+                    toServer.Flush();
+
+                    Interlocked.Add(ref _bytesUp, prefetchedLength);
+                }
+
                 while (_running)
                 {
                     int n = fromClient.Read(buffer, 0, buffer.Length);
@@ -1294,7 +2322,21 @@ namespace AutoZapret.Android.Engine
             catch { }
             finally
             {
-                try { toServer.Close(); } catch { }
+                // ПОЛУЗАКРЫТИЕ, а не Close.
+                //
+                // Раньше здесь стоял `toServer.Close()`, и это ломало КАЖДОЕ
+                // соединение с half-close: клиент закончил отправку (или hev
+                // закрыл свою половину), PumpUp выходил и закрывал сокет
+                // ЦЕЛИКОМ — а PumpDown в этот момент ещё читал ответ сервера
+                // и падал с ObjectDisposedException. В журнале это выглядело
+                // как «сессия открыта, вверх 0 Б, вниз 0 Б, 8 мс»: соединение
+                // есть, данных нет, причина не видна.
+                //
+                // Shutdown(Send) отправляет FIN и оставляет чтение живым —
+                // сервер дописывает ответ, PumpDown его дочитывает.
+                // Так же сделано в десктопной версии (HttpProxyServer.PumpUp).
+                try { upstream.Client.Shutdown(SocketShutdown.Send); }
+                catch { }
             }
         }
 
@@ -1314,12 +2356,29 @@ namespace AutoZapret.Android.Engine
             return sb.ToString();
         }
 
-        private void PumpDown(NetworkStream fromServer, NetworkStream toClient)
+        private void PumpDown(NetworkStream fromServer, NetworkStream toClient,
+                              byte[] prefix, int prefixLength)
         {
             byte[] buffer = new byte[32 * 1024];
 
             try
             {
+                // Начало ответа, прочитанное при проверке живости адреса
+                // (см. `ProbeAlive`). Оно принадлежит ЭТОМУ соединению, и без
+                // него TLS-клиент не получит ServerHello — то есть рукопожатие
+                // зависнет навсегда. Отдаём первым, до обычного цикла.
+                if (prefix != null && prefixLength > 0)
+                {
+                    toClient.Write(prefix, 0, prefixLength);
+                    toClient.Flush();
+
+                    Interlocked.Add(ref _bytesDown, prefixLength);
+
+                    if (Interlocked.Increment(ref _downChunks) <= 5)
+                        Say("вниз: первым " + prefixLength + " Б (из проверки адреса), начало " +
+                            Hex(prefix, 0, Math.Min(prefixLength, 6)));
+                }
+
                 while (_running)
                 {
                     int n = fromServer.Read(buffer, 0, buffer.Length);
@@ -1329,6 +2388,14 @@ namespace AutoZapret.Android.Engine
                     toClient.Flush();
 
                     Interlocked.Add(ref _bytesDown, n);
+
+                    // Диагностика обратного потока. Без неё «вниз 0 Б» при
+                    // «код=0» неотличимо от трёх разных поломок: сервер
+                    // молчит, мы прочитали и потеряли на записи клиенту,
+                    // или клиент уже закрыт.
+                    if (Interlocked.Increment(ref _downChunks) <= 5)
+                        Say("вниз: кусок " + n + " Б, начало " +
+                            Hex(buffer, 0, Math.Min(n, 6)));
                 }
             }
             catch (Exception ex)
@@ -1341,6 +2408,10 @@ namespace AutoZapret.Android.Engine
             }
             finally
             {
+                if (Interlocked.Read(ref _downChunks) == 0 &&
+                    Interlocked.Increment(ref _downEmpty) <= 5)
+                    Say("вниз: ни одного байта от сервера");
+
                 try { toClient.Close(); } catch { }
             }
         }

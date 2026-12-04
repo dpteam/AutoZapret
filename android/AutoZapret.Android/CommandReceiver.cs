@@ -571,7 +571,19 @@ namespace AutoZapret.Android
                     ", активных=" + active.Active +
                     ", вверх=" + active.BytesUp +
                     ", вниз=" + active.BytesDown +
+                    ", мёртвых адресов=" + active.SilentDrops +
                     ", hello снято=" + HelloCapture.CachedCount);
+
+                // Статистика hev: читал ли он tun вообще.
+                //
+                // Без неё «пакеты есть, сессий нет» неотличимо от «hev мёртв»:
+                // `tun0 RX` растёт и в том случае, когда читателя нет — счётчик
+                // увеличивает отправляющая сторона. `tx` — это сколько hev
+                // ПРОЧИТАЛ из tun. Ноль при растущем `RX` означает «насос не
+                // качает», и тогда искать надо не в стратегии.
+                string stats = HevTunnel.DescribeStats();
+
+                if (stats.Length > 0) Say("STATE: hev " + stats);
             }
 
             // Telegram-прокси: состояние и готовая ссылка.

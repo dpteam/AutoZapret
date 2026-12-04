@@ -354,15 +354,63 @@ namespace AutoZapret.Android.Engine
         }
 
         /// <summary>
+        /// Имя сайта из ClientHello. "" — не разобрали (не TLS, обрезано,
+        /// расширения server_name нет).
+        ///
+        /// Зачем это нужно в горячем пути прокси. В VPN-режиме hev отдаёт нам
+        /// уже готовый IP из пакета, и имя известно ТОЛЬКО отсюда. Без него
+        /// непонятно, чей это адрес, а значит нельзя ни спросить DoH, ни
+        /// попробовать другой адрес того же сайта. Замер (Infinix X6831):
+        /// www.youtube.com -> 142.251.150.x (8 адресов, все таймаут), а
+        /// youtube.com -> 173.194.220.x (200). Один и тот же телефон, одна сеть,
+        /// разница только в адресе.
+        /// </summary>
+        public static string Sni(byte[] data, int length)
+        {
+            if (data == null) return "";
+
+            if (length <= 0 || length > data.Length) length = data.Length;
+
+            int offset, size;
+
+            if (!FindSni(data, length, out offset, out size)) return "";
+
+            // RFC 6066: имя — не длиннее 255 байт. Всё, что больше, — не имя,
+            // а мусор от неудачного разбора.
+            if (size <= 0 || size > 255) return "";
+            if (offset < 0 || offset + size > length) return "";
+
+            try
+            {
+                return System.Text.Encoding.ASCII.GetString(data, offset, size);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static bool FindSni(byte[] data, out int offset, out int length)
+        {
+            return FindSni(data, data == null ? 0 : data.Length, out offset, out length);
+        }
+
+        /// <summary>
         /// Найти в ClientHello позицию имени в расширении server_name.
         ///
         /// Разбираем по структуре RFC 8446, а не поиском подстроки: имя может
         /// случайно совпасть с байтами в другом расширении.
+        ///
+        /// `limit` — сколько байт буфера принадлежит рукопожатию. В прокси
+        /// буфер больше самого hello (он читается кусками), и без ограничения
+        /// разбор ушёл бы в байты следующей записи.
         /// </summary>
-        private static bool FindSni(byte[] data, out int offset, out int length)
+        private static bool FindSni(byte[] data, int limit, out int offset, out int length)
         {
             offset = 0;
             length = 0;
+
+            if (data == null || limit < 44 || limit > data.Length) return false;
 
             try
             {
@@ -384,12 +432,12 @@ namespace AutoZapret.Android.Engine
                 int compressionLength = data[p];
                 p += 1 + compressionLength;
 
-                if (p + 2 > data.Length) return false;
+                if (p + 2 > limit) return false;
 
                 int extensionsLength = (data[p] << 8) | data[p + 1];
                 p += 2;
 
-                int end = Math.Min(p + extensionsLength, data.Length);
+                int end = Math.Min(p + extensionsLength, limit);
 
                 while (p + 4 <= end)
                 {
@@ -403,7 +451,7 @@ namespace AutoZapret.Android.Engine
                         // список: 2 байта длины, затем записи
                         int listLength = (data[p] << 8) | data[p + 1];
                         int q = p + 2;
-                        int listEnd = Math.Min(q + listLength, data.Length);
+                        int listEnd = Math.Min(q + listLength, limit);
 
                         while (q + 3 <= listEnd)
                         {
@@ -412,7 +460,7 @@ namespace AutoZapret.Android.Engine
 
                             q += 3;
 
-                            if (nameType == 0 && q + nameLength <= data.Length)
+                            if (nameType == 0 && q + nameLength <= limit)
                             {
                                 offset = q;
                                 length = nameLength;

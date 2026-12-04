@@ -32,6 +32,26 @@ namespace AutoZapret.Android.Engine
         private Java.Lang.Process _process;
         private int _port;
 
+        /// <summary>
+        /// Убивать ли «свои» процессы `libciadpi.so` по /proc при остановке.
+        ///
+        /// Для рабочего движка — да (это лечение «остался жить после Stop»).
+        /// Для временного экземпляра в подборе техник — НЕТ: у работающего
+        /// приложения такой процесс уже есть, и это ЕГО обход. Проба, которая
+        /// гасит рабочий обход, выглядит снаружи как «подбор сломал интернет».
+        /// </summary>
+        private readonly bool _killStale = true;
+
+        public CiadpiEngine()
+        {
+        }
+
+        /// <summary>Временный экземпляр для пробы: не трогает процессы, которых не запускал.</summary>
+        internal CiadpiEngine(bool killStale)
+        {
+            _killStale = killStale;
+        }
+
         public bool IsRunning
         {
             get
@@ -161,7 +181,7 @@ namespace AutoZapret.Android.Engine
             {
                 // Процесса в поле нет, но он мог остаться от прошлой версии,
                 // аварии или второго экземпляра сервиса. Ищем своих по /proc.
-                KillStale();
+                if (_killStale) KillStale();
                 return;
             }
 

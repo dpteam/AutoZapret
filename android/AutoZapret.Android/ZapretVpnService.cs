@@ -814,12 +814,45 @@ namespace AutoZapret.Android
             try
             {
                 string error = HevTunnel.Run(fd, config);
-                if (error != null) LogLine(error);
-                else LogLine("туннель остановлен сам");
+
+                // Туннель вышел — это НЕ нормальный конец работы.
+                //
+                // Раньше здесь оставалось только `LogLine`, а `_running` и
+                // `IsRunning` продолжали быть `true`. Снаружи это выглядело
+                // так: `STATE: vpn=on`, tun0 поднят, а сессий ноль и все
+                // сайты висят. Человек видел «обход включён» и искал причину
+                // в стратегии.
+                //
+                // Теперь состояние честное: либо ошибка с текстом, либо
+                // строка «туннель остановлен сам», и в обоих случаях
+                // `IsRunning = false` — интерфейс и STATE покажут правду.
+                if (_running)
+                {
+                    _running = false;
+                    IsRunning = false;
+
+                    LogLine(error != null
+                        ? "туннель остановлен: " + error
+                        : "туннель остановлен сам (внешняя остановка)");
+
+                    NotifyState();
+                }
+                else
+                {
+                    // Штатная остановка: Run вернулся уже после Stop().
+                    if (error != null) LogLine(error);
+                }
             }
             catch (Exception ex)
             {
+                if (_running)
+                {
+                    _running = false;
+                    IsRunning = false;
+                }
+
                 LogLine("туннель упал: " + ex.GetType().Name + ": " + ex.Message);
+                NotifyState();
             }
         }
 
@@ -952,19 +985,13 @@ namespace AutoZapret.Android
             _proxy.Config.BlockQuic = prefs.GetBoolean("block_quic", true);
             _proxy.Config.BindAddress = "";
 
-            string technique = prefs.GetString("technique", ZapretVpnService.DefaultTechnique);
-
-            if (technique == "auto")
-            {
-                TuneProfile tuned = NetworkTuner.ForCurrent(this);
-
-                if (tuned != null) tuned.ApplyTo(_proxy.Config);
-                else DesyncPreset.Split1.ApplyTo(_proxy.Config);
-            }
-            else
-            {
-                DesyncPreset.ById(technique).ApplyTo(_proxy.Config);
-            }
+            // Раньше здесь был свой разбор: только `technique`, без профилей
+            // zapret. Из-за этого режим «только прокси» молча поднимал
+            // `split1` там, где человек выбрал, например, ALT12: строка
+            // `zapret_preset` игнорировалась, и замер показывал чужую технику.
+            // `ApplyTechnique` содержит правильный порядок (профиль → авто →
+            // ручная) и пишет в журнал, что именно применил.
+            ApplyTechnique(prefs, _proxy.Config);
 
             _proxy.Log = LogLine;
 
@@ -1218,6 +1245,33 @@ namespace AutoZapret.Android
 
             if (config.Disorder) args.Append(" --disorder 1");
             if (config.Oob) args.Append(" --oob 1");
+
+            // UDP-фейк.
+            //
+            // Без него UDP через движок бесполезен: `main.c:124` объявляет
+            // `-a, --udp-fake <count>`, по умолчанию 0, и `desync.c:713`
+            // проверяет именно `udp_fake_count != 0`. То есть движок просто
+            // перешлёт датаграмму, ничего не подставив.
+            //
+            // ЧЕГО МЫ СОЗНАТЕЛЬНО НЕ ДЕЛАЕМ
+            //   `-K u` (proto=udp). В `main.c:770` все опции до `--auto`
+            //   попадают в ОДНУ группу, а `check_proto_tcp`
+            //   (`extend.c:259-273`) при `proto = IS_UDP` не находит ни
+            //   IS_HTTP, ни IS_HTTPS и возвращает 0 — то есть группа
+            //   перестаёт подходить к TCP. Одна буква в аргументах молча
+            //   выключила бы весь TCP-обход, а снаружи это «фейк перестал
+            //   работать». Поэтому группа остаётся общей (proto = 0), а
+            //   `--udp-fake` действует только на UDP-путь.
+            //
+            //   `-V` (фильтр портов) по той же причине: он режет и TCP.
+            //
+            //   `-l/--fake-data`: `desync.c:715` берёт ОДИН и тот же
+            //   `dp->fake_data` и для UDP, и для TCP (`desync.c:114`).
+            //   Подставив QUIC-файл, мы заменили бы им TLS ClientHello —
+            //   то есть сломали бы то, что сейчас работает. Раздельный фейк
+            //   требует правки `desync.c`, а не флага.
+            if (config.UdpThroughEngine && config.UdpFakeCount > 0)
+                args.Append(" --udp-fake ").Append(config.UdpFakeCount);
 
             // Разрез. byedpi принимает несколько `--split`, поэтому позиции
             // передаём по одной: `--split 1 --split 5+s`.
