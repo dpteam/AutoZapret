@@ -5326,6 +5326,25 @@ namespace AutoZapret.App
         /// </summary>
         private static void TestEngineInstaller()
         {
+            // ---- рефы: тег, а не ветка
+            //
+            // `main` означает «что сейчас в ветке у автора»: завтра он уедет
+            // вперёд, и у двух людей с одной версией нашей программы окажутся
+            // разные движки. Уже срабатывало: в `2.0.0-rc2` Flowseal удалил
+            // `bin\winws.exe`, и установка движка из UI падала у всех.
+            //
+            // Проверка держит это в selftest, иначе реф тихо вернут на `main`
+            // при следующей правке «чтобы всегда было свежее».
+            AutoZapret.Zapret.EngineInstaller refs = new AutoZapret.Zapret.EngineInstaller();
+
+            Check("движок из UI: Flowseal — тег, а не main",
+                refs.FlowsealRef != "main" && refs.FlowsealRef.Length > 0,
+                refs.FlowsealRef);
+
+            Check("движок из UI: zapret2 — тот же реф, что Flowseal",
+                string.Equals(refs.Zapret2Ref, refs.FlowsealRef, StringComparison.OrdinalIgnoreCase),
+                refs.Zapret2Ref + " против " + refs.FlowsealRef);
+
             // ---- отбрасывание корневой папки архива
             Check("архив: корень отброшен",
                 AutoZapret.Zapret.EngineInstaller.StripArchiveRoot("repo-main/bin/winws.exe") ==

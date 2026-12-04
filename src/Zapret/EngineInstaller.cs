@@ -98,8 +98,32 @@ namespace AutoZapret.Zapret
             "_CMD_ADMIN.cmd"
         };
 
-        public string FlowsealRef = "main";
-        public string Zapret2Ref = "main";
+        /// <summary>
+        /// Тег Flowseal, откуда берём v2 (winws2.exe + lua/) и списки.
+        ///
+        /// ТЕГ, А НЕ `main`. `main` — это «что сейчас в ветке»: завтра автор
+        /// уедет вперёд, и у двух людей с одинаковой версией нашей программы
+        /// окажутся разные движки. Уже сработало 26.11.2026: в `2.0.0-rc2`
+        /// Flowseal удалил `bin\winws.exe`, и установка движка падала у всех.
+        ///
+        /// Меняется вместе с `tools\fetch-engine.ps1` — там тот же тег, и
+        /// расхождение даст разные движки у тех, кто ставил из UI и из скрипта.
+        /// </summary>
+        public string FlowsealRef = "2.0.0";
+
+        /// <summary>
+        /// Тег zapret2. Обязан совпадать с <see cref="FlowsealRef"/>: `lua/` и
+        /// `winws2.exe` связаны жёстко (`NFQWS2_COMPAT_VER`), и расхождение
+        /// даёт `error("N of M blobs failed")` — то есть не запускается НИ ОДНА
+        /// v2-стратегия, а снаружи это «стратегия не помогает».
+        /// </summary>
+        public string Zapret2Ref = "2.0.0";
+
+        /// <summary>
+        /// Ветка бандла bol-van для v1 (`winws.exe`). Ветка, а не тег: у бандла
+        /// нет релизов, а `master` — единственная актуальная ветка, и `winws.exe`
+        /// там не менялся (хеш сверяется после скачивания).
+        /// </summary>
         public string BundleRef = "master";
 
         /// <summary>Прогресс для UI: одна строка без переносов.</summary>

@@ -14,18 +14,28 @@
                          Flowseal с 26.11.2026 winws.exe больше не поставляет:
                          он перешёл на zapret2. Бандл ведёт автор zapret, и все
                          43 имени опций наших v1-стратегий в нём есть.
-      v2 (winws2.exe) <- Flowseal/zapret-discord-youtube (main)
+      v2 (winws2.exe) <- Flowseal/zapret-discord-youtube (тег 2.0.0)
                          С 2.0.0 Flowseal сам поставляет zapret2: winws2.exe,
                          полный lua/ (blobs.lua, wssize-compensate.lua,
-                         quic-upgrade.lua) и новые фейки quic_google2/3,
-                         tls_google2/3. До этого v2 брали из форка SnAnVl —
-                         он с тех пор не двигался, и blobs.lua оттуда падает
-                         с `error("N of M blobs failed")` на новых стратегиях.
-                         Смешивать lua из разных источников нельзя:
-                         NFQWS2_COMPAT_VER жёстко связывает exe и скрипты.
+                         wssize-retry.lua, quic-upgrade.lua) и новые фейки
+                         quic_google2/3, tls_google2/3. До этого v2 брали из
+                         форка SnAnVl — он с тех пор не двигался, и blobs.lua
+                         оттуда падает с `error("N of M blobs failed")` на
+                         новых стратегиях. Смешивать lua из разных источников
+                         нельзя: NFQWS2_COMPAT_VER жёстко связывает exe и скрипты.
 
       Общее (cygwin1.dll, WinDivert.dll/.sys, фейки .bin) — берём из Flowseal.
       Дополнения (elevator.exe, killall.exe, windivert.filter/) — из бандла.
+
+    ПОЧЕМУ ТЕГ, А НЕ main.
+      `main` — это «что сейчас в ветке», то есть не воспроизводимый источник:
+      завтра автор уедет вперёд, и у двух людей с одинаковым тегом нашей
+      программы окажутся разные движки. Так уже случилось 26.11.2026: в
+      2.0.0-rc2 Flowseal удалил bin\winws.exe, и fetch-engine падал на
+      «у Flowseal нет обязательного файла» у всех, кто ставил с чистого клона.
+      Тег же — это конкретный коммит: скачанный движок одинаков у всех и
+      совпадает с тем, с которым проверялись наши стратегии.
+      Меняется только руками, осознанно, вместе с каталогом стратегий.
 
     Раскладка на выходе:
       engine\bin\        winws.exe, winws2.exe, dll, sys, *.bin фейки
@@ -42,17 +52,19 @@
     Ветка/тег zapret-win-bundle. По умолчанию master.
 
 .PARAMETER FlowsealRef
-    Ветка/тег zapret-discord-youtube (v1). По умолчанию main.
+    Тег zapret-discord-youtube. По умолчанию 2.0.0 — фиксированный тег,
+    а не main (см. «ПОЧЕМУ ТЕГ, А НЕ main» выше).
 
 .PARAMETER Zapret2Ref
-    Ветка/тег zapret-discord-youtube (v2). По умолчанию main.
+    Тег zapret-discord-youtube для zapret2. По умолчанию 2.0.0 — тот же, что
+    FlowsealRef: NFQWS2_COMPAT_VER жёстко связывает winws2.exe и lua/.
 #>
 [CmdletBinding()]
 param(
     [switch]$Force,
     [string]$BundleRef   = 'master',
-    [string]$FlowsealRef = 'main',
-    [string]$Zapret2Ref  = 'main'
+    [string]$FlowsealRef = '2.0.0',
+    [string]$Zapret2Ref  = '2.0.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -118,7 +130,7 @@ try {
     #
     # Бандл нужен только для того, чего у Flowseal нет:
     #   elevator.exe, killall.exe, windivert.filter/, lua/ (для zapret2).
-    Write-Host "[1/6] конфиги и бинарники Flowseal ($FlowsealRef) ..."
+    Write-Host "[1/7] конфиги и бинарники Flowseal ($FlowsealRef) ..."
     $flowDir = Join-Path $temp 'flowseal'
     CloneRepo 'https://github.com/Flowseal/zapret-discord-youtube.git' $flowDir $FlowsealRef
 
@@ -191,9 +203,12 @@ try {
     #
     #   lua из бандла по-прежнему НЕ подходит: там нет blobs.lua, а версии
     #   zapret-lib.lua расходятся. NFQWS2_COMPAT_VER связывает exe и скрипты
-    #   жёстко, смешивать нельзя — поэтому lua берём из ТОГО ЖЕ репозитория,
-    #   откуда и winws2.exe.
-    Write-Host "[2/6] zapret2 ($Zapret2Ref) ..."
+    #   жёстко, смешивать нельзя — поэтому lua берём из ТОГО ЖЕ репозитория
+    #   и ТОГО ЖЕ тега, откуда и winws2.exe. Разные ref у FlowsealRef и
+    #   Zapret2Ref — это ровно тот случай, когда blobs.lua не знает блобов,
+    #   которые ждёт exe, и падает с `error("N of M blobs failed")`, то есть
+    #   не запускается НИ ОДНА v2-стратегия.
+    Write-Host "[2/7] zapret2 ($Zapret2Ref) ..."
     $z2Dir = Join-Path $temp 'zapret2'
     $z2Ok = $true
 
@@ -221,14 +236,29 @@ try {
             Write-Host "      [warn] у zapret2 нет bin\winws2.exe" -ForegroundColor Yellow
         }
 
-        # lua — целиком из zapret2
+        # lua — ЦЕЛИКОМ из zapret2.
+        #
+        # Копируется каталог, а не список имён. Это принципиально: в 2.0.0
+        # появился wssize-retry.lua, на который ссылается стратегия
+        # `--lua-init=@"..\lua\wssize-retry.lua"` (YouTube WS). Список имён
+        # в скрипте означал бы, что новый файл молча не доедет, и стратегия
+        # упадёт на «cannot open» уже у человека.
         $z2Lua = Join-Path $z2Dir 'lua'
         if (Test-Path $z2Lua) {
             $luaDir = Join-Path $engine 'lua'
             if (Test-Path $luaDir) { Remove-Item $luaDir -Recurse -Force }
             Copy-Item $z2Lua $luaDir -Recurse -Force
-            $luaCount = (Get-ChildItem $luaDir -File).Count
-            Write-Host "      lua\ ($luaCount файлов)"
+
+            # Сверяем не «сколько файлов», а ИМЕНА: каталог целиком скопировать
+            # можно, а вот расхождение имён означает, что копирование не удалось
+            # (например, файл занят) — и тогда lua неполный, а выглядит полным.
+            $luaSrc = @(Get-ChildItem $z2Lua -File -Filter '*.lua' | ForEach-Object { $_.Name })
+            $luaDst = @(Get-ChildItem $luaDir -File -Filter '*.lua' | ForEach-Object { $_.Name })
+            $luaLost = @($luaSrc | Where-Object { $luaDst -notcontains $_ })
+            if ($luaLost.Count -gt 0) {
+                throw "lua скопирован не целиком: нет $($luaLost -join ', ')"
+            }
+            Write-Host "      lua\ ($($luaDst.Count) файлов: $($luaDst -join ', '))"
         }
 
         # фейки, которых нет ни у кого другого.
@@ -252,19 +282,26 @@ try {
 
         # версия zapret2
         #
-        # Из .service\version.txt берём как есть, НО в Flowseal с 2.0.0 этот
-        # файл забыли обновить: там до сих пор 1.10.4, хотя внутри уже
-        # zapret2. Писать в version2.txt «1.10.4» — значит врать в UI: человек
-        # выбрал стратегию из 2.0.0, а программа показывает чужой номер.
+        # Из .service\version.txt берём как есть, НО автор этот файл обновляет
+        # не всегда: в 2.0.0-rc2 там стояло 1.10.4, хотя внутри уже zapret2.
+        # Писать в version2.txt «1.10.4» — значит врать в UI: человек выбрал
+        # стратегию из 2.0.0, а программа показывает чужой номер.
         #
-        # Берём тег из git — это ФАКТ, а не догадка. `git describe --tags`
-        # на main после 2.0.0-rc2 даёт `2.0.0-rc2-N-g<hash>`: тег, число
-        # коммитов после него и хеш. Если тегов нет вовсе, остаётся то, что
-        # написал автор.
+        # Порядок доверия:
+        #   1) ref, если он сам выглядит тегом (`2.0.0`) — это то, что мы
+        #      ЯВНО попросили склонировать, и .service\version.txt тут ни при чём;
+        #   2) `git describe --tags` — факт из истории: на main после тега он
+        #      даёт `2.0.0-N-g<hash>`, то есть «N коммитов после тега»;
+        #   3) .service\version.txt — слово автора, если git ничего не сказал.
+        #
+        # На shallow-клоне (`--depth 1`) describe работает, потому что тег
+        # тянется вместе с коммитом, — проверено на 2.0.0 (даёт `2.0.0`).
         $z2VersionFile = Join-Path $z2Dir '.service\version.txt'
+        $z2AuthorVersion = ''
         if (Test-Path $z2VersionFile) {
-            $z2Version = (Get-Content $z2VersionFile -Raw).Trim()
+            $z2AuthorVersion = (Get-Content $z2VersionFile -Raw).Trim()
         }
+        $z2Version = $z2AuthorVersion
 
         $z2Describe = ''
         try {
@@ -283,16 +320,23 @@ try {
         $fromTag = ($z2Describe -replace '-\d+-g[0-9a-f]+$', '').TrimStart('v')
 
         if ($fromTag -match '^\d+\.\d+\.\d+') {
-            if ($fromTag -ne $z2Version) {
-                Write-Host "      версия: $fromTag (в .service\version.txt у автора $z2Version)"
-                $z2Version = $fromTag
-            }
+            $z2Version = $fromTag
+        }
+
+        # Явный тег в ref — самый сильный факт: мы склонировали ровно его.
+        $refVersion = $Zapret2Ref.TrimStart('v')
+        if ($refVersion -match '^\d+\.\d+\.\d+') {
+            $z2Version = $refVersion
+        }
+
+        if ($z2Version.Length -gt 0 -and $z2Version -ne $z2AuthorVersion -and $z2AuthorVersion.Length -gt 0) {
+            Write-Host "      версия: $z2Version (в .service\version.txt у автора $z2AuthorVersion)"
         }
     }
 
     # ---------------------------------------------------------------- bundle
     # Только дополнения, которых нет ни у Flowseal, ни у snanvl.
-    Write-Host "[3/6] дополнения из zapret-win-bundle ($BundleRef) ..."
+    Write-Host "[3/7] дополнения из zapret-win-bundle ($BundleRef) ..."
     $bundleDir = Join-Path $temp 'bundle'
     $bundleOk = $true
     try {
@@ -386,7 +430,7 @@ try {
     }
 
     # ---------------------------------------------------------------- utils
-    Write-Host "[4/6] служебные файлы ..."
+    Write-Host "[4/7] служебные файлы ..."
     $utilsSrc = Join-Path $flowDir 'utils'
     if (Test-Path $utilsSrc) {
         Get-ChildItem $utilsSrc -File | ForEach-Object {
@@ -419,7 +463,7 @@ try {
     # Имена берём регуляркой по сырому тексту, а не через ConvertFrom-Json:
     # PowerShell считает JSON регистронезависимым и падает на ключах, которые
     # отличаются только регистром, — а JSON это допускает.
-    Write-Host "[5/6] фейки из assets\fakes ..."
+    Write-Host "[5/7] фейки из assets\fakes ..."
     $fakesSrc = Join-Path $root 'assets\fakes'
     $stratDir = Join-Path $root 'assets\strategies'
 
@@ -462,8 +506,53 @@ try {
         }
     }
 
+    # ---------------------------------------------------------------- blobs.lua
+    #
+    # blobs.lua грузит ВСЕ блобы разом и падает, если хоть одного нет:
+    # `error("N of M blobs failed")`. Один отсутствующий .bin — и не
+    # запускается НИ ОДНА v2-стратегия, хотя exe, lua и остальные 26 файлов
+    # на месте. Снаружи это «стратегия не помогает», в журнале — одна строка
+    # про блобы, которую никто не связывает с движком.
+    #
+    # Поэтому сверяем имена из blobs.lua с тем, что реально лежит в engine\bin.
+    # Список берём из самого скрипта, а не из головы: в 2.0.0 он вырос
+    # (quic_google2/3, tls_google2/3, stun2, ACTIVE_*), и зашитый список имён
+    # отставал бы молча.
+    Write-Host "[6/7] blobs.lua против фейков ..."
+    $blobsLua = Join-Path $engine 'lua\blobs.lua'
+    if (-not (Test-Path $blobsLua)) {
+        Write-Host "      [skip] engine\lua\blobs.lua нет - v2 не установлен"
+    } else {
+        $blobNames = New-Object System.Collections.ArrayList
+        $blobSeen = @{}
+        foreach ($m in [regex]::Matches((Get-Content $blobsLua -Raw), '"[A-Za-z0-9_.\-]+\.bin"')) {
+            $n = $m.Value.Trim('"')
+            if ($blobSeen.ContainsKey($n)) { continue }
+            $blobSeen[$n] = 1
+            $blobNames.Add($n) | Out-Null
+        }
+
+        $blobMissing = New-Object System.Collections.ArrayList
+        foreach ($n in $blobNames) {
+            if (-not (Test-Path (Join-Path $binDir $n))) { $blobMissing.Add($n) | Out-Null }
+        }
+
+        Write-Host "      blobs: $($blobNames.Count), отсутствуют: $($blobMissing.Count)"
+        if ($blobMissing.Count -gt 0) {
+            foreach ($n in $blobMissing) {
+                # Откуда именно брать: подсказка должна быть проверяемой,
+                # иначе человек ищет файл «где-то у Flowseal».
+                $hint = 'в источниках движка нет - искать в Flowseal bin\ и assets\fakes'
+                if (Test-Path (Join-Path $fakesSrc $n)) { $hint = 'есть в assets\fakes, но не скопирован' }
+                elseif (Test-Path (Join-Path $flowBin $n)) { $hint = 'есть в bin\ Flowseal, но не скопирован' }
+                Write-Host "      [ERROR] $n - $hint" -ForegroundColor Red
+            }
+            throw "blobs.lua не соберётся: нет $($blobMissing.Count) из $($blobNames.Count) блобов. Без них падают ВСЕ v2-стратегии (error N of M blobs failed)"
+        }
+    }
+
     # ---------------------------------------------------------------- manifest
-    Write-Host "[6/6] считаю SHA-256 ..."
+    Write-Host "[7/7] считаю SHA-256 ..."
     $entries = @()
     Get-ChildItem $engine -Recurse -File | Where-Object { $_.Name -ne 'manifest.json' } | ForEach-Object {
         $rel = $_.FullName.Substring($engine.Length).TrimStart('\')
