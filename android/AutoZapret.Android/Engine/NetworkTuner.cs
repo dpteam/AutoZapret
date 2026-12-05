@@ -173,6 +173,27 @@ namespace AutoZapret.Android.Engine
         private const int TrialTimeoutMs = 3500;
 
         /// <summary>
+        /// Сколько ждём строку статуса HTTP после успешного TLS-рукопожатия.
+        ///
+        /// ЗАЧЕМ ЭТО ВООБЩЕ НУЖНО.
+        /// Раньше проба возвращала `ssl.IsAuthenticated`, то есть «рукопожатие
+        /// прошло». Этого мало: есть сети, где TLS поднимается, а данные после
+        /// него молча выбрасываются. Замерено 04.12.2026 на `us.aws.cdn.hf.co`
+        /// (адреса 15.236.x, 13.37.x): `connect()` за 86 мс, TLS-рукопожатие
+        /// висит 20 с, plain `GET /` на порт 80 не возвращает НИ БАЙТА. Проба
+        /// «по рукопожатию» на такой сети проходит, а сайт не открывается —
+        /// и человек ищет причину в стратегии.
+        ///
+        /// Что требуем: строку статуса `HTTP/1.x`. Код при этом НЕ важен:
+        /// у `cdn.discordapp.com` штатный ответ — 403, у `i.ytimg.com` — 404,
+        /// и оба означают «данные доходят». Важно, что сервер заговорил.
+        ///
+        /// 1500 мс: живой сервер отвечает за 100-300 мс после рукопожатия,
+        /// а 1,5 с не удлиняет перебор заметно (проба и так до 3,5 с).
+        /// </summary>
+        private const int HttpProbeTimeoutMs = 1500;
+
+        /// <summary>
         /// Сколько адресов цели пробуем на одну технику.
         ///
         /// Зачем не один. Замер на Infinix X6831 (Wi-Fi, Android 13): DoH для
@@ -529,6 +550,10 @@ namespace AutoZapret.Android.Engine
             // НЕ провал сети, и в вердикте его надо назвать отдельно.
             bool engineFailed = false;
 
+            // Текст причины отказа движка. Нужен в итоговом вердикте: без него
+            // «техника не подошла» неотличимо от «движок не запустился».
+            string lastEngineReason = null;
+
             foreach (string candidate in Candidates)
             {
                 // Перед каждым кандидатом: если человек нажал «Остановить»
@@ -550,11 +575,24 @@ namespace AutoZapret.Android.Engine
                 }
 
                 IPAddress via;
-                VerifyResult result = Verify(context, profile, TargetHost, trial, token, out via);
+                string engineReason;
+
+                VerifyResult result = Verify(context, profile, TargetHost, trial, token,
+                                             out via, out engineReason);
 
                 bool ok = result == VerifyResult.Passed;
 
-                if (result == VerifyResult.EngineFailed) engineFailed = true;
+                if (result == VerifyResult.EngineFailed)
+                {
+                    engineFailed = true;
+
+                    // Причину сохраняем: без неё «техника не подошла» скрывает
+                    // «движок не запустился», и человек меняет техники, хотя
+                    // чинить надо запуск.
+                    if (engineReason != null) lastEngineReason = engineReason;
+
+                    Report(progress, "движок: " + engineReason);
+                }
 
                 // Отмена во время пробы: её результат недостоверен (соединение
                 // закрыли мы, а не сеть), и записывать его в «проверено» значит
@@ -571,7 +609,10 @@ namespace AutoZapret.Android.Engine
                 outcome.Tested++;
 
                 outcome.Rows.Add((ok ? "+ " : "  ") + Describe(profile) +
-                                 (ok ? "  прошло, адрес " + via : "  нет"));
+                                 (ok ? "  прошло, адрес " + via
+                                     : (result == VerifyResult.EngineFailed && engineReason != null
+                                            ? "  движок: " + engineReason
+                                            : "  нет")));
 
                 Report(progress, (ok ? "[ok] " : "[--] ") + Describe(profile) +
                                  (ok ? " — " + via : ""));
@@ -608,7 +649,7 @@ namespace AutoZapret.Android.Engine
 
             if (outcome.Winner == null)
             {
-                outcome.Detail = FailureDetail(TargetHost, trial, engineFailed) +
+                outcome.Detail = FailureDetail(TargetHost, trial, engineFailed, lastEngineReason) +
                                  " · " + outcome.MeasuredVia;
                 return outcome;
             }
@@ -652,8 +693,10 @@ namespace AutoZapret.Android.Engine
                 else
                 {
                     IPAddress via;
+                    string checkReason;
+
                     VerifyResult check = Verify(context, outcome.Winner, BackupHost, backupReachable,
-                                                token, out via);
+                                                token, out via, out checkReason);
 
                     if (token.IsCancellationRequested)
                     {
@@ -666,7 +709,10 @@ namespace AutoZapret.Android.Engine
                     if (check != VerifyResult.Passed)
                     {
                         outcome.Detail = "прошло на " + TargetHost + ", но не на " + BackupHost +
-                                         " — профиль не сохранён";
+                                         " — профиль не сохранён" +
+                                         (check == VerifyResult.EngineFailed && checkReason != null
+                                             ? " (движок: " + checkReason + ")"
+                                             : "");
                         outcome.Winner = null;
                         return outcome;
                     }
@@ -693,14 +739,20 @@ namespace AutoZapret.Android.Engine
         /// Сюда мы попадаем только когда TCP до хотя бы одного адреса есть
         /// (иначе вышли раньше, на «блок по IP»).
         /// </summary>
-        private static string FailureDetail(string host, List<IPAddress> reachable, bool engineFailed)
+        private static string FailureDetail(string host, List<IPAddress> reachable, bool engineFailed,
+                                            string engineReason)
         {
             if (engineFailed)
             {
                 // Нельзя объявлять сеть виноватой, если половину вариантов
                 // нечем было проверить: fake у нас выполняет только byedpi.
+                //
+                // Причину называем ТЕКСТОМ: «движок не запустился» без неё
+                // заставляет искать проблему в технике, хотя она в запуске.
                 return "TCP открывается (" + AddressList(reachable) + "), " +
-                       "но движок byedpi не запустился — fake-варианты остались непроверенными. " +
+                       "но движок byedpi не запустился" +
+                       (engineReason != null ? " (" + engineReason + ")" : "") +
+                       " — fake-варианты остались непроверенными. " +
                        "Это не вывод о сети: сначала проверьте движок";
             }
 
@@ -1006,9 +1058,10 @@ namespace AutoZapret.Android.Engine
         /// </summary>
         private static VerifyResult Verify(global::Android.Content.Context context, TuneProfile profile,
                                            string host, List<IPAddress> addresses, CancellationToken token,
-                                           out IPAddress winner)
+                                           out IPAddress winner, out string engineReason)
         {
             winner = null;
+            engineReason = null;
 
             if (token.IsCancellationRequested) return VerifyResult.Failed;
             if (addresses == null || addresses.Count == 0) return VerifyResult.Failed;
@@ -1033,7 +1086,11 @@ namespace AutoZapret.Android.Engine
                 {
                     int enginePort = FreePort();
 
-                    if (enginePort <= 0) return VerifyResult.EngineFailed;
+                    if (enginePort <= 0)
+                    {
+                        engineReason = "не нашлось свободного порта для движка";
+                        return VerifyResult.EngineFailed;
+                    }
 
                     engine = new CiadpiEngine(false);
 
@@ -1045,8 +1102,23 @@ namespace AutoZapret.Android.Engine
                                                       (engineArgs + " -I 0.0.0.0").Trim(),
                                                       delegate { });
 
-                    if (engineError != null || !WaitListening(enginePort, token))
+                    // Причина ОТДЕЛЬНО от «техника не подошла».
+                    //
+                    // Раньше оба случая схлопывались в одно `EngineFailed`, и
+                    // в отчёте было «техника не подошла», хотя движок вообще
+                    // не встал. Человек менял техники, а виноват был запуск.
+                    if (engineError != null)
+                    {
+                        engineReason = "движок не запустился: " + engineError;
                         return VerifyResult.EngineFailed;
+                    }
+
+                    if (!WaitListening(enginePort, token))
+                    {
+                        engineReason = "движок не начал слушать порт " + enginePort +
+                                       " за отведённое время";
+                        return VerifyResult.EngineFailed;
+                    }
 
                     proxy.Config.ForwardPort = enginePort;
                 }
@@ -1255,7 +1327,23 @@ namespace AutoZapret.Android.Engine
                     {
                         ssl.AuthenticateAsClient(host);
 
-                        return ssl.IsAuthenticated && !token.IsCancellationRequested;
+                        if (!ssl.IsAuthenticated) return false;
+
+                        if (token.IsCancellationRequested) return false;
+
+                        // Рукопожатия МАЛО: требуем, чтобы сервер заговорил.
+                        //
+                        // Зачем. Есть сети, где TLS поднимается, а данные после
+                        // него молча выбрасываются (записано в AGENTS.md:
+                        // `us.aws.cdn.hf.co`, TCP за 86 мс, TLS висит 20 с,
+                        // plain GET не возвращает ни байта). Проба «по
+                        // рукопожатию» на такой сети проходит, и техника
+                        // объявляется рабочей, хотя сайт не открывается.
+                        //
+                        // Код ответа не важен: 403 у cdn.discordapp.com и 404 у
+                        // i.ytimg.com — нормальные ответы, данные доходят.
+                        // Важна САМА строка статуса.
+                        return ServerAnswered(ssl, host, token);
                     }
                 }
                 catch
@@ -1269,12 +1357,78 @@ namespace AutoZapret.Android.Engine
             }
         }
 
+        /// <summary>
+        /// Спросить у сервера строку статуса HTTP.
+        ///
+        /// Возвращает true, если сервер ответил `HTTP/1.x ...` — код при этом
+        /// любой. Это проверка «данные доходят», а не «сайт разрешён»:
+        /// 403 и 404 — законные ответы.
+        ///
+        /// Почему `Connection: close` и `GET /`: нужен минимальный запрос,
+        /// который любой HTTPS-сервер обязан разобрать. Тело не читаем —
+        /// довольно строки статуса.
+        /// </summary>
+        private static bool ServerAnswered(SslStream ssl, string host, CancellationToken token)
+        {
+            try
+            {
+                string request =
+                    "GET / HTTP/1.1\r\n" +
+                    "Host: " + host + "\r\n" +
+                    "User-Agent: AutoZapret\r\n" +
+                    "Accept: */*\r\n" +
+                    "Connection: close\r\n\r\n";
+
+                byte[] bytes = System.Text.Encoding.ASCII.GetBytes(request);
+
+                ssl.Write(bytes, 0, bytes.Length);
+                ssl.Flush();
+
+                byte[] buffer = new byte[64];
+                long deadline = Environment.TickCount64 + HttpProbeTimeoutMs;
+
+                int total = 0;
+
+                // Читаем до 64 байт: строки статуса хватает с запасом.
+                // Читать по байту нельзя — сокет отдаёт пакетами.
+                while (total < buffer.Length)
+                {
+                    if (token.IsCancellationRequested) return false;
+
+                    long left = deadline - Environment.TickCount64;
+
+                    if (left <= 0) break;
+
+                    ssl.ReadTimeout = (int)Math.Min(left, HttpProbeTimeoutMs);
+
+                    int n = ssl.Read(buffer, total, buffer.Length - total);
+
+                    if (n <= 0) break;
+
+                    total += n;
+
+                    // Строка статуса заканчивается переводом строки — раньше
+                    // читать незачем.
+                    if (total >= 5) break;
+                }
+
+                if (total < 5) return false;
+
+                // «HTTP/» — ровно то, что обязан прислать любой HTTP-сервер.
+                return buffer[0] == (byte)'H' && buffer[1] == (byte)'T' &&
+                       buffer[2] == (byte)'T' && buffer[3] == (byte)'P' &&
+                       buffer[4] == (byte)'/';
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void CloseQuietly(TcpClient client)
         {
             try { if (client != null) client.Close(); } catch { }
-        }
-
-        /// <summary>
+        }        /// <summary>
         /// Прочитать ответ SOCKS5 на CONNECT.
         ///
         /// Длина ответа зависит от ATYP: 10 байт для IPv4, 22 для IPv6,

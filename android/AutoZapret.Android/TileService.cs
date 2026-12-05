@@ -296,6 +296,7 @@ namespace AutoZapret.Android
                 {
                     tile.State = TileState.Active;
                     tile.Label = LabelName;
+                    Subtitle(tile, Technique());
                     Describe(tile, "Обход включён");
                 }
                 else if (_pendingUntil > SystemClock.ElapsedRealtime())
@@ -304,18 +305,21 @@ namespace AutoZapret.Android
                     // нажимать второй раз незачем.
                     tile.State = TileState.Unavailable;
                     tile.Label = LabelBusy;
+                    Subtitle(tile, "");
                     Describe(tile, "Обход включается");
                 }
                 else if (_needsConsent)
                 {
                     tile.State = TileState.Inactive;
                     tile.Label = LabelConsent;
+                    Subtitle(tile, "");
                     Describe(tile, "Нужно разрешение на VPN: нажатие откроет приложение");
                 }
                 else
                 {
                     tile.State = TileState.Inactive;
                     tile.Label = LabelName;
+                    Subtitle(tile, "");
                     Describe(tile, "Обход выключен");
                 }
 
@@ -324,6 +328,78 @@ namespace AutoZapret.Android
             catch (Exception ex)
             {
                 Say("обновить плитку не удалось: " + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Вторая строка плитки: какой техникой идёт обход.
+        ///
+        /// Зачем. Подпись «Обход» одинаково выглядит и при `fake TTL 8`, и при
+        /// разрезе, и при сломанной технике. Человек, у которого не открывается
+        /// YouTube, не может из шторки понять, что вообще включено, — и идёт
+        /// в приложение искать это в логе.
+        ///
+        /// `Tile.Subtitle` есть с Android 10 (API 29), то есть на нашем
+        /// minSdk проверка версии не нужна. Но подпись НЕ заменяет
+        /// `StateDescription`: TalkBack читает состояние оттуда, а не отсюда.
+        /// </summary>
+        private static void Subtitle(Tile tile, string text)
+        {
+            try
+            {
+                tile.Subtitle = text ?? "";
+            }
+            catch
+            {
+                // Слишком старый API или прошивка без subtitle — не повод
+                // ронять обновление плитки.
+            }
+        }
+
+        /// <summary>
+        /// Чем сейчас идёт обход — короткой строкой для плитки.
+        ///
+        /// Берём из настроек, а не из работающего прокси: плитка живёт в другом
+        /// процессе и до внутреннего состояния сервиса не достаёт. Настройка
+        /// совпадает с тем, чем сервис запущен, потому что он читает её же.
+        /// </summary>
+        private string Technique()
+        {
+            try
+            {
+                ISharedPreferences prefs = GetSharedPreferences("autozapret", FileCreationMode.Private);
+
+                string technique = prefs.GetString("technique", "");
+
+                if (string.IsNullOrEmpty(technique)) return "";
+
+                // Идентификатор пресета (`fake8`, `split1`) в шторке читается
+                // как код. Переводим в короткие слова.
+                switch (technique)
+                {
+                    case "off": return "без обхода";
+                    case "split1": return "разрез";
+                    case "split2": return "разрез 2";
+                    case "multisplit": return "мультиразрез";
+                    case "disorder": return "disorder";
+                    case "oob": return "oob";
+                    case "fake-split": return "фейк + разрез";
+                    case "fake-disorder": return "фейк + disorder";
+                }
+
+                if (technique.StartsWith("fake"))
+                {
+                    int colon = technique.IndexOf(':');
+                    string ttl = colon > 0 ? technique.Substring(colon + 1) : "";
+
+                    return ttl.Length > 0 ? "фейк TTL " + ttl : "фейк";
+                }
+
+                return technique;
+            }
+            catch
+            {
+                return "";
             }
         }
 

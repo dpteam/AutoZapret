@@ -194,6 +194,23 @@ namespace AutoZapret.Android.Engine
         public static string LogLevel = "warn";
 
         /// <summary>
+        /// Туннель реально работает прямо сейчас.
+        ///
+        /// ЗАЧЕМ ЭТОТ ФЛАГ, А НЕ ПРОСТО `Quit()` ВСЛЕПУЮ.
+        /// `hev_socks5_tunnel_stop()` ставит бит `SYNC_STOP` ТОЛЬКО в ветке
+        /// «туннель уже не работает» (`hev-socks5-tunnel.c:917-919`). Если
+        /// позвать `Quit()` после того, как `Run` уже вернулся, бит встанет —
+        /// и следующий запуск выйдет на первой строке.
+        ///
+        /// Наша сборка этот бит сбрасывает в `init()` (`tools\patch-hev.ps1`),
+        /// поэтому повторный запуск работает даже при лишнем `Quit()`. Но
+        /// полагаться только на патч нельзя: если однажды соберём hev без
+        /// правки (или upstream перепишет `init`), лишний `Quit()` снова
+        /// сделает туннель мёртвым. Флаг убирает саму возможность.
+        /// </summary>
+        private static volatile bool _alive;
+
+        /// <summary>
         /// Блокирующий запуск. Возвращает текст ошибки или null.
         /// Вызывать только из фонового потока.
         /// </summary>
@@ -203,6 +220,8 @@ namespace AutoZapret.Android.Engine
 
             int result;
 
+            _alive = true;
+
             try
             {
                 result = MainFromStr(bytes, (uint)bytes.Length, tunFd);
@@ -211,12 +230,30 @@ namespace AutoZapret.Android.Engine
             {
                 return "hev: " + ex.GetType().Name + ": " + ex.Message;
             }
+            finally
+            {
+                // Снимаем ДО возврата: с этого момента `Quit()` не нужен и
+                // вреден — туннеля уже нет.
+                _alive = false;
+            }
 
             return result == 0 ? null : "hev: туннель завершился с кодом " + result;
         }
 
+        /// <summary>Работает ли туннель прямо сейчас (для решения, звать ли Stop).</summary>
+        public static bool IsAlive { get { return _alive; } }
+
         public static void Stop()
         {
+            // `Quit()` только когда туннель действительно работает.
+            //
+            // Иначе `stop()` в hev уходит в ветку `else` и ставит `SYNC_STOP`
+            // (`hev-socks5-tunnel.c:917-919`), из-за которого следующий `run()`
+            // выходит мгновенно. Патч в `tools\patch-hev.ps1` это лечит, но
+            // звать `Quit()` «на всякий случай» всё равно нельзя: это работа
+            // с чужим состоянием без нужды.
+            if (!_alive) return;
+
             try { Quit(); } catch { }
         }
 
