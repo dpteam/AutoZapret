@@ -90,6 +90,27 @@ namespace AutoZapret.Android
         private const string TunnelAddress = "10.10.10.10";
 
         /// <summary>
+        /// Адрес, на который приложения отправляют DNS.
+        ///
+        /// ПОЧЕМУ ОН НЕ РАВЕН АДРЕСУ ТУННЕЛЯ. Это была ошибка, из-за которой
+        /// в VPN-режиме на телефоне умирал ВЕСЬ интернет: `AddDnsServer` и
+        /// `AddAddress` получали один и тот же `10.10.10.10`, и hev (lwIP)
+        /// считал пакет адресованным СЕБЕ — обрабатывал локально и в SOCKS5
+        /// не отдавал. Наш перехват DNS (порт 53 в `UdpRelay`) не получал
+        /// ни одной датаграммы, имена не разрешались, и снаружи это
+        /// «включил VPN — интернет пропал».
+        ///
+        /// Замерено 05.12.2026 (Nothing A015, Android 16):
+        ///   ping 8.8.8.8      → 0.115 мс (это hev отвечал сам, `icmp: reply`)
+        ///   ping example.com  → `unknown host`
+        ///   в журнале         → НИ ОДНОЙ строки про DNS
+        ///
+        /// С отдельным адресом пакет приходит на чужой для netif адрес,
+        /// lwIP отдаёт его в SOCKS5 UDP, и перехват по порту 53 работает.
+        /// </summary>
+        private const string DnsAddress = "10.10.10.11";
+
+        /// <summary>
         /// MTU туннеля.
         ///
         /// ВАЖНО: hev сам выставляет MTU интерфейсу через ioctl(SIOCSIFMTU),
@@ -531,15 +552,42 @@ namespace AutoZapret.Android
             // движка это выглядело как `connect: Connection timed out`.
             // Снаружи — "discord не открывается при работающем обходе".
             //
-            // Наш перехват ловит порт 53 НЕЗАВИСИМО от адреса назначения
-            // (см. Socks5Proxy.UdpRelay: проверка `targetPort == 53`, без
-            // сравнения с конкретным IP), поэтому адрес здесь — формальность
-            // для системы. Он лишь должен быть таким, чтобы Chrome не узнал
-            // в нём провайдера.
+            // ПОЧЕМУ ОТДЕЛЬНЫЙ АДРЕС, А НЕ АДРЕС ТУННЕЛЯ. Здесь стоял
+            // `TunnelAddress` (10.10.10.10) — тот же адрес, что в
+            // `AddAddress`. И это убивало ВЕСЬ интернет в VPN-режиме: hev
+            // (lwIP) считал пакет адресованным своему netif, обрабатывал
+            // локально и в SOCKS5 не отдавал. Наш перехват по порту 53 не
+            // получал ни одной датаграммы, имена не разрешались.
             //
-            // Адрес туннеля берём свой: он гарантированно не встречается в
-            // чужих таблицах, и его не нужно держать в двух местах.
-            builder.AddDnsServer(TunnelAddress);
+            // Замерено 05.12.2026 (Nothing A015, Android 16):
+            //   ping 8.8.8.8     → 0.115 мс (hev отвечал сам, `icmp: reply`)
+            //   ping example.com → `unknown host`
+            //   в журнале        → НИ ОДНОЙ строки про DNS
+            //
+            // Наш перехват ловит порт 53 НЕЗАВИСИМО от адреса назначения
+            // (см. Socks5Proxy.UdpRelay: проверка `targetPort == 53`), поэтому
+            // адрес нужен только затем, чтобы пакет ушёл в tun и не совпал
+            // с адресом интерфейса.
+            builder.AddDnsServer(DnsAddress);
+
+            // Маршрут к DNS-адресу. Формально он уже покрыт `0.0.0.0/0`, но
+            // объявляем явно: если однажды появится split-туннель (маршрут
+            // только на список), DNS обязан остаться внутри.
+            builder.AddRoute(DnsAddress, 32);
+
+            // Страховка от повторения: DNS-адрес НЕ имеет права совпасть с
+            // адресом интерфейса. При совпадении hev обрабатывает датаграмму
+            // локально, наш перехват по порту 53 её не видит, и в VPN-режиме
+            // умирает ВЕСЬ интернет («включил VPN — пропала сеть»).
+            //
+            // Проверка стоит здесь, а не в тесте, потому что цена ошибки —
+            // полностью неработающий телефон, а заметить её можно только
+            // на устройстве.
+            if (string.Equals(DnsAddress, TunnelAddress, StringComparison.Ordinal))
+            {
+                AbortStart("DNS-адрес совпал с адресом туннеля — DNS работать не будет");
+                return;
+            }
 
             // MTU обязан совпадать с тем, что прописан в конфиге hev.
             //
@@ -727,8 +775,13 @@ namespace AutoZapret.Android
 
             try { if (System.IO.File.Exists(hevLog)) System.IO.File.Delete(hevLog); } catch { }
 
-            string config = HevTunnel.BuildConfig(TunnelAddress, tunnel6, port, hevLog);
+            // Адрес для mapdns обязан совпадать с тем, что ушёл в
+            // `builder.AddDnsServer` ВЫШЕ. Расхождение означает «приложение
+            // спрашивает DNS на одном адресе, hev слушает другой», и имена
+            // перестают разрешаться вовсе. Держим одно значение в одном месте.
+            HevTunnel.MapDnsAddress = DnsAddress;
 
+            string config = HevTunnel.BuildConfig(TunnelAddress, tunnel6, port, hevLog);
             _running = true;
             IsRunning = true;
             Running = _proxy;
@@ -833,9 +886,12 @@ namespace AutoZapret.Android
 
         private void TunnelLoop(int fd, string config)
         {
+            bool died = false;
+            string error = null;
+
             try
             {
-                string error = HevTunnel.Run(fd, config);
+                error = HevTunnel.Run(fd, config);
 
                 // Туннель вышел — это НЕ нормальный конец работы.
                 //
@@ -844,38 +900,68 @@ namespace AutoZapret.Android
                 // так: `STATE: vpn=on`, tun0 поднят, а сессий ноль и все
                 // сайты висят. Человек видел «обход включён» и искал причину
                 // в стратегии.
-                //
-                // Теперь состояние честное: либо ошибка с текстом, либо
-                // строка «туннель остановлен сам», и в обоих случаях
-                // `IsRunning = false` — интерфейс и STATE покажут правду.
-                if (_running)
-                {
-                    _running = false;
-                    IsRunning = false;
-
-                    LogLine(error != null
-                        ? "туннель остановлен: " + error
-                        : "туннель остановлен сам (внешняя остановка)");
-
-                    NotifyState();
-                }
-                else
-                {
-                    // Штатная остановка: Run вернулся уже после Stop().
-                    if (error != null) LogLine(error);
-                }
+                died = _running;
             }
             catch (Exception ex)
             {
-                if (_running)
-                {
-                    _running = false;
-                    IsRunning = false;
-                }
+                died = _running;
 
-                LogLine("туннель упал: " + ex.GetType().Name + ": " + ex.Message);
-                NotifyState();
+                error = "туннель упал: " + ex.GetType().Name + ": " + ex.Message;
             }
+            finally
+            {
+                // ССЫЛКУ НА ПОТОК ОБНУЛЯЕМ ЗДЕСЬ, А НЕ В StopTunnel.
+                //
+                // `_thread` — это признак «туннель ещё жив». Раньше его
+                // обнулял только `StopTunnel`, и если hev умирал САМ (ошибка
+                // конфига, внутренний сбой), ссылка оставалась навсегда.
+                //
+                // Последствие было тяжёлым: `StartTunnel` отказывался
+                // начинать новый туннель («предыдущий не завершился»),
+                // причём ожидание не помогало — поток давно мёртв, а ссылка
+                // жива. Включить обход можно было только перезапуском
+                // приложения.
+                //
+                // Поток завершается здесь, значит ссылка больше не нужна.
+                _thread = null;
+            }
+
+            if (!died)
+            {
+                // Штатная остановка: Run вернулся уже после Stop().
+                if (error != null) LogLine(error);
+                return;
+            }
+
+            _running = false;
+            IsRunning = false;
+
+            LogLine(error != null
+                ? "туннель остановлен: " + error
+                : "туннель остановлен сам (внешняя остановка)");
+
+            NotifyState();
+
+            // АВАРИЙНАЯ УБОРКА — ОТДЕЛЬНЫМ ПОТОКОМ.
+            //
+            // Если hev умер сам, одного `IsRunning = false` мало: tun остаётся
+            // поднятым, и ВЕСЬ трафик телефона продолжает уходить в мёртвый
+            // туннель. Снаружи это «пропал интернет у всех приложений», и
+            // человек ищет причину в сети, а не в программе.
+            //
+            // `StopTunnel` звать прямо отсюда нельзя: он делает
+            // `_thread.Join(...)`, то есть ждал бы сам себя. Отдельный поток
+            // этого не боится, а `_thread` уже null — Join пропустится.
+            Thread cleanup = new Thread(delegate ()
+            {
+                try { StopTunnel(); } catch { }
+            })
+            {
+                IsBackground = true,
+                Name = "tunnel-cleanup"
+            };
+
+            cleanup.Start();
         }
 
         /// <summary>
@@ -996,6 +1082,22 @@ namespace AutoZapret.Android
             // Гасим туннель и движок от предыдущего режима.
             try { if (_tun != null) { HevTunnel.Stop(); _tun.Close(); _tun = null; } } catch { }
             try { _engine.Stop(); } catch { }
+
+            // Ждём завершения потока туннеля и только потом обнуляем ссылку.
+            //
+            // Без этого переключение «VPN → только прокси» оставляло `_thread`
+            // непустым, и следующее включение VPN отклонялось «предыдущий
+            // туннель ещё не завершился». Ожидание не помогало: поток уже
+            // мёртв, а ссылка жива. Снаружи — «после переключения режимов VPN
+            // больше не включается».
+            try
+            {
+                if (_thread != null && _thread.Join(1500)) _thread = null;
+            }
+            catch { }
+
+            _running = false;
+            IsRunning = false;
 
             ISharedPreferences prefs = GetSharedPreferences("autozapret", FileCreationMode.Private);
 

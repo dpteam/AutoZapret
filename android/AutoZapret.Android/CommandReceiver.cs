@@ -571,7 +571,7 @@ namespace AutoZapret.Android
                     ", активных=" + active.Active +
                     ", вверх=" + active.BytesUp +
                     ", вниз=" + active.BytesDown +
-                    ", мёртвых адресов=" + active.SilentDrops +
+                    ", мёртвых адресов=" + active.Reroutes +
                     ", hello снято=" + HelloCapture.CachedCount);
 
                 // Статистика hev: читал ли он tun вообще.

@@ -33,6 +33,14 @@ namespace AutoZapret.Android.Engine
         private int _port;
 
         /// <summary>
+        /// Сервер, выводящий сокеты движка из-под VPN (`--protect-path`).
+        ///
+        /// Живёт ровно столько, сколько процесс движка: после Stop() сокет
+        /// удаляется, иначе следующий запуск получил бы EADDRINUSE.
+        /// </summary>
+        private ProtectServer _protect;
+
+        /// <summary>
         /// Убивать ли «свои» процессы `libciadpi.so` по /proc при остановке.
         ///
         /// Для рабочего движка — да (это лечение «остался жить после Stop»).
@@ -89,10 +97,54 @@ namespace AutoZapret.Android.Engine
 
                 // Аргументы — только латиница: cmd-строка процесса не должна
                 // зависеть от локали. Техника задаётся флагами byedpi.
-                string args = "-p " + port + " -i 127.0.0.1 -x 0 " + (extraArgs ?? "");
+                // (Строка ниже — для журнала: ProcessBuilder собирает массив сам.)
+
+                // ---- protect-path: вывести сокеты движка из-под VPN
+                //
+                // ЗАЧЕМ. Мы исключаем свой пакет из VPN, иначе получается
+                // петля «tun → hev → наш прокси → снова tun». Но исключённое
+                // приложение остаётся БЕЗ маршрута по умолчанию: `default`
+                // живёт в таблице физической сети, куда ведёт fwmark от
+                // `VpnService.protect()`. Свои сокеты мы защищаем сами, а
+                // ciadpi — отдельный процесс, и позвать protect() из него
+                // нельзя.
+                //
+                // Замерено 05.12.2026 (Nothing A015, Android 16): через SOCKS5
+                // без VPN те же адреса отвечают 405 (работают), а с включённым
+                // VPN в журнале `byedpi: connect: Connection timed out`.
+                // Снаружи это «обход включён, а YouTube не грузится».
+                //
+                // Флаг передаём ТОЛЬКО когда protect вообще доступен (то есть
+                // в VPN-режиме). В режиме «только прокси» VPN нет, маршрут
+                // обычный, и лишний сокет-сервер ни к чему.
+                string protectPath = null;
+
+                if (Socks5Proxy.ProtectFd != null)
+                {
+                    _protect = new ProtectServer();
+
+                    if (!_protect.Start(context.CacheDir.AbsolutePath, log))
+                    {
+                        // Не «попробовать и посмотреть»: без protect движок в
+                        // VPN-режиме гарантированно не сможет выйти наружу, и
+                        // человек получит «не работает» без причины.
+                        _protect.Dispose();
+                        _protect = null;
+
+                        return "не удалось поднять protect-path для движка";
+                    }
+
+                    protectPath = _protect.Path;
+                }
 
                 Java.Lang.ProcessBuilder builder = new Java.Lang.ProcessBuilder(
                     new[] { path, "-p", port.ToString(), "-i", "127.0.0.1", "-x", "0" });
+
+                if (protectPath != null)
+                {
+                    builder.Command().Add("--protect-path");
+                    builder.Command().Add(protectPath);
+                }
 
                 // Разбиваем extraArgs по пробелам: ProcessBuilder ждёт массив,
                 // а не строку.
@@ -109,7 +161,11 @@ namespace AutoZapret.Android.Engine
                 _process = builder.Start();
                 _port = port;
 
-                if (log != null) log("движок byedpi запущен на 127.0.0.1:" + port + " " + (extraArgs ?? ""));
+                if (log != null)
+                {
+                    log("движок byedpi запущен на 127.0.0.1:" + port + " " + (extraArgs ?? "") +
+                        (protectPath != null ? " · сокеты выводятся из-под VPN" : ""));
+                }
 
                 // Читаем stdout в фоне, чтобы процесс не встал на заполненном
                 // буфере. Логи движка полезны при разборе.
@@ -119,6 +175,11 @@ namespace AutoZapret.Android.Engine
             }
             catch (Exception ex)
             {
+                // Protect-сервер уже поднят, а процесс не запустился: гасим
+                // его, иначе до следующего Stop() висит поток и слушающий
+                // unix-сокет, а при повторных неудачах они накапливаются.
+                StopProtect();
+
                 return "ciadpi: " + ex.GetType().Name + ": " + ex.Message;
             }
         }
@@ -182,6 +243,9 @@ namespace AutoZapret.Android.Engine
                 // Процесса в поле нет, но он мог остаться от прошлой версии,
                 // аварии или второго экземпляра сервиса. Ищем своих по /proc.
                 if (_killStale) KillStale();
+
+                StopProtect();
+
                 return;
             }
 
@@ -201,6 +265,23 @@ namespace AutoZapret.Android.Engine
             }
 
             _process = null;
+
+            // protect-сервер держим только пока живёт движок: после его
+            // смерти принимать дескрипторы не от кого, а файл сокета
+            // помешал бы следующему запуску.
+            StopProtect();
+        }
+
+        /// <summary>Погасить protect-сервер (если он был).</summary>
+        private void StopProtect()
+        {
+            ProtectServer server = _protect;
+
+            _protect = null;
+
+            if (server == null) return;
+
+            try { server.Dispose(); } catch { }
         }
 
         /// <summary>Подождать завершения процесса. true — процесс мёртв.</summary>

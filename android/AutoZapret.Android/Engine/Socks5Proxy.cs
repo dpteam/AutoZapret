@@ -244,7 +244,7 @@ namespace AutoZapret.Android.Engine
         private long _accepted;
 
         /// <summary>Сколько адресов приняли CONNECT, но не ответили. Только для журнала.</summary>
-        private long _silentDrops;
+        private long _reroutes;
 
         /// <summary>Адрес клиента без исключения, если сокет уже закрыт.</summary>
         private static string SafeEndPoint(TcpClient client)
@@ -331,28 +331,6 @@ namespace AutoZapret.Android.Engine
         private const int RerouteAttempts = 2;
 
         /// <summary>
-        /// Сколько ждём ПЕРВЫЙ байт от сервера, чтобы понять, живое ли соединение.
-        ///
-        /// ЗАЧЕМ ЭТО ВООБЩЕ НУЖНО.
-        /// `ciadpi` отвечает на CONNECT кодом 0 СРАЗУ, не дожидаясь, пока он
-        /// сам соединится с целью: он делает `connect()` асинхронно и лишь
-        /// потом пишет `byedpi: connect: Connection timed out`. Снаружи это
-        /// значит, что наш `ConnectViaEngine` считает мёртвый адрес успехом.
-        ///
-        /// Замерено на Infinix X6831 (04.12.2026): YouTube-приложение шло на
-        /// `172.217.119.4`, движок отвечал `код=0`, а данных не было ни байта;
-        /// переразбор по SNI при этом не запускался вовсе — код считал, что
-        /// соединение уже есть, и до шага «попробовать другой адрес» не
-        /// доходил. Снаружи — «YouTube не грузится» при работающем обходе.
-        ///
-        /// 700 мс выбрано по замеру живого PoP: первый байт приходит за
-        /// 40-120 мс, а TLS-сервер обязан прислать ServerHello сразу после
-        /// ClientHello. 700 мс — запас на медленный канал, и при этом не
-        /// превращает перебор в 8 × 3 с.
-        /// </summary>
-        private const int FirstByteBudgetMs = 700;
-
-        /// <summary>
         /// Таймаут одного connect в переразборе. 900 мс: живой PoP отвечает за
         /// 40-120 мс, мёртвый не ответит и за 6 с — ждать его бессмысленно.
         /// </summary>
@@ -386,14 +364,14 @@ namespace AutoZapret.Android.Engine
         public int Active { get { return Volatile.Read(ref _active); } }
 
         /// <summary>
-        /// Сколько раз адрес принял CONNECT, но не ответил на ClientHello.
+        /// Сколько соединений не открылись по адресу из пакета и ушли в
+        /// переразбор по SNI.
         ///
-        /// Это счётчик «мёртвых адресов». Он нужен в `STATE`, потому что по
-        /// нему одним числом видно, идёт ли переразбор: ноль при нерабочем
-        /// YouTube и растущем `вниз` означает «адреса живые, дело не в них»,
-        /// а рост — «приложение упёрлось в мёртвый PoP, и мы его обходим».
+        /// Это счётчик «адрес из кеша приложения мёртв». Он нужен в STATE,
+        /// потому что по нему одним числом видно, работает ли переразбор:
+        /// ноль при нерабочем YouTube означает «дело не в адресах».
         /// </summary>
-        public long SilentDrops { get { return Interlocked.Read(ref _silentDrops); } }
+        public long Reroutes { get { return Interlocked.Read(ref _reroutes); } }
 
         /// <summary>Запустить. null — успех, иначе текст ошибки.</summary>
         public string Start()
@@ -555,16 +533,6 @@ namespace AutoZapret.Android.Engine
                 bool complete = false;
                 bool replied = false;
 
-                // Начало ответа сервера, если его уже прочитала проверка
-                // живости адреса. Отдаётся клиенту первым в `PumpDown`.
-                byte[] replyHead = null;
-                int replyHeadLength = 0;
-
-                // hello уже отправлен внутри проверки — `PumpUp` не должен
-                // отправлять его второй раз (иначе сервер получит два
-                // рукопожатия и порвёт соединение).
-                bool helloSent = false;
-
                 IPAddress target;
 
                 if (IPAddress.TryParse(host, out target) && IsTlsPort(port))
@@ -584,22 +552,16 @@ namespace AutoZapret.Android.Engine
 
                     string sni = firstBlock == null ? "" : HelloCapture.Sni(firstBlock, firstLength);
 
-                    // Проверять живость можно только полным рукопожатием:
-                    // неполное сервер не разберёт, промолчит, и мы объявим
-                    // живой адрес мёртвым.
-                    //
-                    // ВАЖНО: сам блок не выбрасываем — он всё равно уйдёт
-                    // серверу через PumpUp. Неполнота запрещает только
-                    // ПРОВЕРКУ, а не передачу.
-                    byte[] probeHello = complete ? firstBlock : null;
-                    int probeLength = complete ? firstLength : 0;
-
+                    // Неполное рукопожатие отправляем как есть: сервер
+                    // дочитает остаток обычным циклом (`PumpUp`). Раньше
+                    // здесь стояла ещё и проверка живости адреса — убрана,
+                    // потому что теперь движок честно сообщает об отказе
+                    // (после `--protect-path`), а проверка стоила до 10 с
+                    // на каждое соединение и объявляла живые адреса мёртвыми.
                     if (!complete && firstLength > 0 && sni.Length > 0)
-                        Say("hello пришёл не целиком (" + firstLength + " Б) — живость не проверяю");
+                        Say("hello пришёл не целиком (" + firstLength + " Б) — отправляю как есть");
 
-                    upstream = ConnectBySni(host, sni, port, probeHello, probeLength,
-                                            out replyHead, out replyHeadLength,
-                                            out helloSent, out connectError);
+                    upstream = ConnectBySni(host, sni, port, out connectError);
                 }
                 else
                 {
@@ -633,13 +595,13 @@ namespace AutoZapret.Android.Engine
                 // `firstBlock` непустой, если мы уже прочитали ClientHello
                 // ради SNI. Отправлять его надо ПЕРВЫМ и ровно один раз:
                 // иначе рукопожатие потеряется, и TLS не поднимется.
-                Thread up = new Thread(delegate () { PumpUp(fromClient, upstream, host, helloSent ? null : firstBlock, helloSent ? 0 : firstLength); })
+                Thread up = new Thread(delegate () { PumpUp(fromClient, upstream, host, firstBlock, firstLength); })
                 {
                     IsBackground = true,
                     Name = "socks-up"
                 };
 
-                Thread down = new Thread(delegate () { PumpDown(toServer, fromClient, replyHead, replyHeadLength); })
+                Thread down = new Thread(delegate () { PumpDown(toServer, fromClient); })
                 {
                     IsBackground = true,
                     Name = "socks-down"
@@ -670,7 +632,10 @@ namespace AutoZapret.Android.Engine
                     long ms = Environment.TickCount64 - started;
 
                     Say("сессия " + traceHost + ":" + tracePort + " → вверх " + up +
-                        " Б, вниз " + down + " Б, " + ms + " мс");
+                        " Б, вниз " + down + " Б, " + ms + " мс" +
+                        (ms > 0 && down > 0
+                            ? ", " + (down * 1000 / Math.Max(ms, 1)) + " Б/с"
+                            : ""));
                 }
 
                 Interlocked.Decrement(ref _active);
@@ -1653,15 +1618,9 @@ namespace AutoZapret.Android.Engine
         /// Шаг 3 стоит сети, поэтому он не делается, пока шаг 2 не провалился:
         /// иначе мы бы замедлили КАЖДОЕ соединение ради редкого случая.
         /// </summary>
-        private TcpClient ConnectBySni(string host, string sni, int port,
-                                       byte[] hello, int helloLength,
-                                       out byte[] reply, out int replyLength,
-                                       out bool helloSent, out string error)
+        private TcpClient ConnectBySni(string host, string sni, int port, out string error)
         {
             error = null;
-            reply = null;
-            replyLength = 0;
-            helloSent = false;
 
             IPAddress original;
 
@@ -1670,11 +1629,6 @@ namespace AutoZapret.Android.Engine
                 error = "цель не адрес";
                 return null;
             }
-
-            // Проверять живость можно только когда есть чем: hello уже
-            // прочитан, имя известно и порт — TLS. Иначе сервер вправе молчать
-            // (он ждёт запрос), и проверка съела бы бюджет впустую.
-            bool canProbe = hello != null && helloLength > 0 && sni.Length > 0 && IsTlsPort(port);
 
             if (sni.Length > 0 && Interlocked.Increment(ref _sniSeen) <= 30)
                 Say("SNI из ClientHello: " + sni + " → " + host + ":" + port);
@@ -1697,25 +1651,10 @@ namespace AutoZapret.Android.Engine
 
                         if (cached != null)
                         {
-                            int got = 0;
+                            if (Interlocked.Increment(ref _sniRerouteOk) <= 30)
+                                Say("память маршрута: " + host + " (" + sni + ") → " + working);
 
-                            if (canProbe)
-                            {
-                                reply = Probe(cached, hello, helloLength, host, out got);
-                                if (got > 0) helloSent = true;
-                            }
-
-                            if (!canProbe || got > 0)
-                            {
-                                replyLength = got;
-
-                                if (Interlocked.Increment(ref _sniRerouteOk) <= 30)
-                                    Say("память маршрута: " + host + " (" + sni + ") → " + working);
-
-                                return cached;
-                            }
-
-                            try { cached.Close(); } catch { }
+                            return cached;
                         }
 
                         // Запомненный адрес сам перестал отвечать. Забываем
@@ -1726,49 +1665,17 @@ namespace AutoZapret.Android.Engine
                 }
             }
 
-            // 2. Адрес из пакета.
-            //
-            // Здесь НЕЛЬЗЯ судить по ответу движка: `ciadpi` отвечает на
-            // CONNECT кодом 0 немедленно и соединяется асинхронно (он пишет
-            // `connect: Connection timed out` уже ПОСЛЕ ответа). Поэтому
-            // мёртвый адрес выглядит рабочим, и переразбор по SNI не
-            // запускался НИКОГДА.
-            //
-            // Судим по ответу СЕРВЕРА: отправляем уже прочитанный hello и
-            // ждём первый байт. TLS обязан ответить ServerHello сразу.
-            //
-            // Если сервер молчит — соединение НЕ закрываем, а держим как
-            // запасное. Слишком большой бюджет ожидания убьёт медленный, но
-            // живой сервер, поэтому «молчит» здесь означает «попробуем
-            // другой адрес», а не «этот точно мёртв».
-            TcpClient silent = null;
-
+            // 2. Адрес из пакета — обычный путь.
             if (!knownDead)
             {
                 TcpClient direct = ConnectOne(original, port, FirstAttemptMs, out error);
 
-                if (direct != null)
-                {
-                    if (!canProbe) { helloSent = false; return direct; }
+                if (direct != null) return direct;
 
-                    int got = 0;
-                    byte[] first = Probe(direct, hello, helloLength, host, out got);
-
-                    if (got > 0)
-                    {
-                        helloSent = true;
-                        reply = first;
-                        replyLength = got;
-                        return direct;
-                    }
-
-                    // Молчит. Запоминаем и пробуем переразбор.
-                    silent = direct;
-
-                    if (Interlocked.Increment(ref _silentDrops) <= 20)
-                        Say("адрес " + original + " принял CONNECT, но не ответил за " +
-                            FirstByteBudgetMs + " мс — ищу другой");
-                }
+                // Не открылось по адресу из пакета. Считаем: по этому числу в
+                // STATE видно, нужен ли переразбор вообще, или дело не в
+                // адресах (приложение берёт мёртвый PoP из своего кеша).
+                Interlocked.Increment(ref _reroutes);
             }
 
             // 3. Дальше нужен SNI: без имени переразбирать нечего. Не-TLS
@@ -1776,23 +1683,15 @@ namespace AutoZapret.Android.Engine
             //    без задержки и без ошибок.
             if (sni.Length == 0)
             {
-                if (silent != null) return silent;
-
                 if (error == null) error = "нет SNI";
                 return null;
             }
 
             long deadline = Environment.TickCount64 + RerouteBudgetMs;
 
-            TcpClient rerouted = TryReroute(original, sni, sni, port, deadline, RerouteAttempts,
-                                            hello, helloLength, canProbe,
-                                            out reply, out replyLength, out helloSent, ref error);
+            TcpClient rerouted = TryReroute(original, sni, sni, port, deadline, RerouteAttempts, ref error);
 
-            if (rerouted != null)
-            {
-                if (silent != null) try { silent.Close(); } catch { }
-                return rerouted;
-            }
+            if (rerouted != null) return rerouted;
 
             // 4. «www.youtube.com» → «youtube.com».
             //
@@ -1806,79 +1705,12 @@ namespace AutoZapret.Android.Engine
             {
                 long parentDeadline = Environment.TickCount64 + RerouteParentBudgetMs;
 
-                rerouted = TryReroute(original, sni, parent, port, parentDeadline, RerouteAttempts,
-                                      hello, helloLength, canProbe,
-                                      out reply, out replyLength, out helloSent, ref error);
+                rerouted = TryReroute(original, sni, parent, port, parentDeadline, RerouteAttempts, ref error);
 
-                if (rerouted != null)
-                {
-                    if (silent != null) try { silent.Close(); } catch { }
-                    return rerouted;
-                }
-            }
-
-            // Ни один другой адрес не ответил. Отдаём исходное соединение:
-            // `silent` — это уже открытый сокет, и hello на нём отправлен.
-            // Данные могут прийти позже (сервер медленный), и тогда всё
-            // работает; закрывать его было бы хуже.
-            if (silent != null)
-            {
-                helloSent = canProbe;
-                return silent;
+                if (rerouted != null) return rerouted;
             }
 
             return null;
-        }
-
-        /// <summary>
-        /// Отправить hello и дождаться первого байта от сервера.
-        ///
-        /// Возвращает прочитанное (null — молчание) и длину в `got`.
-        ///
-        /// ПОЧЕМУ ЭТО НЕ ПРОСТО «ПРОВЕРКА». Прочитанные байты — начало
-        /// ответа этого соединения (ServerHello). Их нельзя выбросить: TLS на
-        /// клиенте ждёт именно их, и без них рукопожатие зависнет. Поэтому
-        /// они уходят в `PumpDown` через `reply`/`replyLength`.
-        ///
-        /// ПОЧЕМУ НЕ ЗАКРЫВАЕМ ПРИ МОЛЧАНИИ. 700 мс — это запас на медленный
-        /// канал, а не приговор. Решение «мёртв / жив» принимает вызывающий:
-        /// он сначала ищет другой адрес и только потом возвращается сюда.
-        /// </summary>
-        private byte[] Probe(TcpClient client, byte[] hello, int helloLength,
-                             string host, out int got)
-        {
-            got = 0;
-
-            try
-            {
-                SendFirst(client.Client, hello, helloLength, host);
-
-                Socket socket = client.Client;
-                long deadline = Environment.TickCount64 + FirstByteBudgetMs;
-
-                byte[] buffer = new byte[16384];
-
-                while (true)
-                {
-                    long left = deadline - Environment.TickCount64;
-
-                    if (left <= 0) return null;
-
-                    if (!socket.Poll((int)Math.Min(left * 1000, int.MaxValue), SelectMode.SelectRead))
-                        return null;
-
-                    int n = socket.Receive(buffer, 0, buffer.Length, SocketFlags.None);
-
-                    if (n <= 0) return null;   // закрытие
-
-                    got = n;
-                    return buffer;
-                }
-            }
-            catch
-            {
-                return null;
-            }
         }
 
         /// <summary>
@@ -1889,15 +1721,8 @@ namespace AutoZapret.Android.Engine
         /// они расходятся (спрашиваем родителя, а SNI остаётся исходным).
         /// </summary>
         private TcpClient TryReroute(IPAddress original, string sni, string name, int port,
-                                     long deadline, int attempts,
-                                     byte[] hello, int helloLength, bool canProbe,
-                                     out byte[] reply, out int replyLength, out bool helloSent,
-                                     ref string error)
+                                     long deadline, int attempts, ref string error)
         {
-            reply = null;
-            replyLength = 0;
-            helloSent = false;
-
             List<IPAddress> addresses = ResolveWithin(name, RerouteDohBudgetMs);
 
             if (addresses.Count == 0)
@@ -1923,54 +1748,25 @@ namespace AutoZapret.Android.Engine
 
                 TcpClient client = ConnectOne(address, port, budget, out error);
 
-                if (client == null)
+                if (client != null)
                 {
-                    tried += " " + address;
-                    continue;
+                    // Запоминаем пару (мёртвый адрес, имя) → рабочий адрес.
+                    // Страница откроет ещё 5-7 соединений к тому же мёртвому
+                    // адресу, и каждое пойдёт сразу сюда, без таймаута.
+                    RouteMemory.Remember(original.ToString(), sni, address.ToString());
+
+                    Interlocked.Increment(ref _sniRerouteOk);
+
+                    Say("переразбор: " + original + " (" + sni + ") не открылся, " +
+                        "но " + address + " из " + name + " открылся — запомнил");
+
+                    return client;
                 }
 
-                // Тот же критерий, что и для исходного адреса: не «движок
-                // сказал да», а «сервер ответил на hello». Иначе переразбор
-                // «находил» мёртвые адреса и запоминал их как рабочие.
-                int got = 0;
-
-                if (canProbe)
-                {
-                    // Передаём `sni` (настоящее имя из ClientHello), а не
-                    // `name`: на шаге 4 `name` — родитель для DoH, тогда как
-                    // рукопожатие по-прежнему идёт под исходным именем.
-                    reply = Probe(client, hello, helloLength, sni, out got);
-
-                    if (got <= 0)
-                    {
-                        try { client.Close(); } catch { }
-
-                        tried += " " + address + "(молчит)";
-                        reply = null;
-                        continue;
-                    }
-                }
-
-                // Запоминаем пару (мёртвый адрес, имя) → рабочий адрес.
-                // Страница откроет ещё 5-7 соединений к тому же мёртвому
-                // адресу, и каждое пойдёт сразу сюда, без таймаута.
-                RouteMemory.Remember(original.ToString(), sni, address.ToString());
-
-                Interlocked.Increment(ref _sniRerouteOk);
-
-                Say("переразбор: " + original + " (" + sni + ") не открылся, " +
-                    "но " + address + " из " + name + " ответил — запомнил");
-
-                replyLength = got;
-                helloSent = canProbe;
-
-                return client;
+                tried += " " + address;
             }
 
             if (tried.Length > 0) Say("переразбор: " + name + " — не помогли" + tried);
-
-            reply = null;
-            replyLength = 0;
 
             return null;
         }
@@ -2356,29 +2152,12 @@ namespace AutoZapret.Android.Engine
             return sb.ToString();
         }
 
-        private void PumpDown(NetworkStream fromServer, NetworkStream toClient,
-                              byte[] prefix, int prefixLength)
+        private void PumpDown(NetworkStream fromServer, NetworkStream toClient)
         {
             byte[] buffer = new byte[32 * 1024];
 
             try
             {
-                // Начало ответа, прочитанное при проверке живости адреса
-                // (см. `ProbeAlive`). Оно принадлежит ЭТОМУ соединению, и без
-                // него TLS-клиент не получит ServerHello — то есть рукопожатие
-                // зависнет навсегда. Отдаём первым, до обычного цикла.
-                if (prefix != null && prefixLength > 0)
-                {
-                    toClient.Write(prefix, 0, prefixLength);
-                    toClient.Flush();
-
-                    Interlocked.Add(ref _bytesDown, prefixLength);
-
-                    if (Interlocked.Increment(ref _downChunks) <= 5)
-                        Say("вниз: первым " + prefixLength + " Б (из проверки адреса), начало " +
-                            Hex(prefix, 0, Math.Min(prefixLength, 6)));
-                }
-
                 while (_running)
                 {
                     int n = fromServer.Read(buffer, 0, buffer.Length);

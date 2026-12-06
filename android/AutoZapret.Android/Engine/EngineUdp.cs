@@ -107,6 +107,9 @@ namespace AutoZapret.Android.Engine
         private long _deadNotes;
         private long _deliverNotes;
 
+        /// <summary>Сколько раз приём остановился на настоящей ошибке. Для журнала.</summary>
+        private long _readErrors;
+
         /// <param name="enginePort">Порт ciadpi на 127.0.0.1 (`Config.ForwardPort`).</param>
         /// <param name="deliver">Куда отдавать ответ: (адрес отправителя, полезная нагрузка).</param>
         /// <param name="log">Журнал (`Socks5Proxy.Say`), не `Console`.</param>
@@ -175,31 +178,74 @@ namespace AutoZapret.Android.Engine
 
             byte[] packet = BuildHeader(address, port, data, offset, count);
 
-            try
+            // ДВЕ попытки, потому что гонка здесь неизбежна.
+            //
+            // Поток чтения (`ReadLoop`) закрывает сокет ассоциации, когда
+            // движок рвёт relay — и делает это в любой момент. Между `Find`
+            // (вернул живую) и `Send` сокет может быть уже закрыт: тогда
+            // приходит `ObjectDisposedException`, а датаграмма теряется.
+            //
+            // Замерено на Nothing A015 (Android 16, 05.12.2026): из 12
+            // QUIC-датаграмм 10 падали именно так, и YouTube не получал
+            // ответов вовсе — снаружи «лента не грузится» при живом TCP.
+            //
+            // Поэтому на закрытый сокет не сдаёмся, а открываем новую
+            // ассоциацию и отправляем ещё раз. Больше двух попыток не нужно:
+            // если и вторая сорвалась, дело не в гонке, а в движке.
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                // Отправляем ИМЕННО с сокета ассоциации: движок на первой
-                // датаграмме делает `connect(cfd, ...)` (`proxy.c:843`), и
-                // пакет с другого порта он уже не примет.
-                assoc.Socket.Send(packet, packet.Length, assoc.Relay);
+                try
+                {
+                    // Отправляем ИМЕННО с сокета ассоциации: движок на первой
+                    // датаграмме делает `connect(cfd, ...)` (`proxy.c:843`), и
+                    // пакет с другого порта он уже не примет.
+                    assoc.Socket.Send(packet, packet.Length, assoc.Relay);
 
-                assoc.LastUsed = now;
+                    assoc.LastUsed = now;
 
-                Interlocked.Increment(ref _sent);
+                    Interlocked.Increment(ref _sent);
 
-                return true;
+                    return true;
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Сокет закрыт другим потоком — это не отказ движка.
+                    Retire(assoc);
+
+                    if (attempt > 0)
+                    {
+                        if (Interlocked.Increment(ref _failed) <= 5)
+                            Note("UDP через движок: сокет закрылся дважды подряд — " +
+                                 "датаграмма уйдёт напрямую");
+
+                        return false;
+                    }
+
+                    Association again = Open(address, port, key);
+
+                    if (again == null) return false;
+
+                    assoc = Publish(key, again);
+
+                    if (assoc == null) return false;
+
+                    continue;
+                }
+                catch (Exception ex)
+                {
+                    long failures = Interlocked.Increment(ref _failed);
+
+                    if (failures <= 5)
+                        Note("UDP через движок: отправка не удалась — " +
+                             ex.GetType().Name + ": " + ex.Message + ", иду напрямую");
+
+                    Retire(assoc);
+
+                    return false;
+                }
             }
-            catch (Exception ex)
-            {
-                long failures = Interlocked.Increment(ref _failed);
 
-                if (failures <= 5)
-                    Note("UDP через движок: отправка не удалась — " +
-                         ex.GetType().Name + ": " + ex.Message + ", иду напрямую");
-
-                Retire(assoc);
-
-                return false;
-            }
+            return false;
         }
 
         /// <summary>
@@ -318,7 +364,19 @@ namespace AutoZapret.Android.Engine
             {
                 Association assoc;
 
-                if (_map.TryGetValue(key, out assoc) && !assoc.Dead)
+                // `fresh.Dead` проверяем ОБЯЗАТЕЛЬНО.
+                //
+                // `ReadLoop` новой ассоциации стартует внутри `Open`, ДО этого
+                // вызова. Если движок успел закрыть relay, поток уже вышел и
+                // поставил `Dead`. Без проверки в таблицу попадала МЁРТВАЯ
+                // ассоциация, и `TrySend` падал на ней с
+                // `ObjectDisposedException` — то самое «сокет закрылся дважды
+                // подряд» на «свежей» ассоциации.
+                if (fresh.Dead)
+                {
+                    existing = null;
+                }
+                else if (_map.TryGetValue(key, out assoc) && !assoc.Dead)
                 {
                     existing = assoc;
                 }
@@ -328,6 +386,13 @@ namespace AutoZapret.Android.Engine
 
                     _map[key] = fresh;
                 }
+            }
+
+            if (fresh.Dead)
+            {
+                Retire(fresh);
+
+                return null;
             }
 
             if (existing != null)
@@ -596,10 +661,42 @@ namespace AutoZapret.Android.Engine
                 {
                     break;
                 }
-                catch (SocketException)
+                catch (SocketException ex)
                 {
-                    // ICMP «порт закрыт» на connected-сокете приходит сюда:
-                    // адресат исчез, держать ассоциацию незачем.
+                    // ВРЕМЕННЫЕ ОШИБКИ НЕ ГАСЯТ АССОЦИАЦИЮ.
+                    //
+                    // byedpi в своём UDP-цикле считает `ECONNREFUSED` и
+                    // `EMSGSIZE` не fatal (`proxy.c:825-826`, `:887-888`) и
+                    // просто продолжает. Мы же гасили ассоциацию на ЛЮБОЙ
+                    // ошибке, кроме `Interrupted`.
+                    //
+                    // На Android `recvfrom` на UDP регулярно отдаёт
+                    // `ConnectionRefused` (пришёл ICMP), `MessageSize` и
+                    // `NoBufferSpaceAvailable`. Каждая такая ошибка убивала
+                    // живую ассоциацию, и датаграммы переставали ходить —
+                    // снаружи «голос пропал», «QUIC не работает».
+                    //
+                    // Замерено 05.12.2026 (Nothing A015, Android 16): из 30
+                    // QUIC-датаграмм 15 уходили в «сокет закрылся дважды
+                    // подряд».
+                    switch (ex.SocketErrorCode)
+                    {
+                        case SocketError.Interrupted:
+                        case SocketError.WouldBlock:
+                        case SocketError.TryAgain:
+                        case SocketError.ConnectionRefused:
+                        case SocketError.MessageSize:
+                        case SocketError.NoBufferSpaceAvailable:
+                            continue;
+                    }
+
+                    // Остальное — действительно конец ассоциации. Но сказать
+                    // об этом ОБЯЗАТЕЛЬНО: раньше здесь стоял голый `break`,
+                    // и причина смерти ассоциации не попадала никуда.
+                    if (Interlocked.Increment(ref _readErrors) <= 5)
+                        Note("UDP через движок: приём остановлен — " +
+                             ex.SocketErrorCode + ": " + ex.Message);
+
                     break;
                 }
                 catch
