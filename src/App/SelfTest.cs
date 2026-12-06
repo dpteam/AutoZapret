@@ -7554,6 +7554,44 @@ namespace AutoZapret.App
 
                 Check("бандл: у всех файлов есть имя", broken == 0, broken + " без имени");
 
+                // ---- стартовый набор доменов
+                //
+                // Он лежит в бандле как `list-general-user.txt` и попадает в
+                // engine\lists только если личный список пуст. Проверяем две
+                // вещи, которые легко сломать незаметно:
+                //   1. нужные домены там ЕСТЬ и ВКЛЮЧЕНЫ (без «#» в начале);
+                //   2. шапка-комментарий не превратилась в записи списка —
+                //      иначе движок получит «домены» из русских слов.
+                string startSet = System.IO.Path.Combine(
+                    AutoZapret.Lists.BundledLists.SourceDir, "list-general-user.txt");
+
+                System.Collections.Generic.List<AutoZapret.Lists.ListEntry> startEntries =
+                    AutoZapret.Lists.HostlistManager.Read(startSet);
+
+                bool hasRutracker = false;
+                bool hasMega = false;
+                int junk = 0;
+
+                foreach (AutoZapret.Lists.ListEntry entry in startEntries)
+                {
+                    if (!AutoZapret.Lists.HostlistManager.IsValidDomain(entry.Value)) junk++;
+                    if (!entry.Enabled) continue;
+
+                    string value = entry.Value.ToLowerInvariant();
+
+                    if (value == "rutracker.org") hasRutracker = true;
+                    if (value == "mega.nz" || value == "mega.co.nz" || value == "mega.io") hasMega = true;
+                }
+
+                Check("стартовый набор: rutracker.org включён", hasRutracker,
+                    "записей " + startEntries.Count);
+
+                Check("стартовый набор: mega.* включён", hasMega,
+                    "записей " + startEntries.Count);
+
+                Check("стартовый набор: только домены, шапка не стала записями", junk == 0,
+                    junk + " мусорных из " + startEntries.Count);
+
                 try { System.IO.Directory.Delete(dir, true); } catch { }
             }
             catch (Exception ex)

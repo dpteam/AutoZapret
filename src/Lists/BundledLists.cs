@@ -63,6 +63,32 @@ namespace AutoZapret.Lists
         }
 
         /// <summary>
+        /// Есть ли в файле хотя бы одна настоящая запись.
+        ///
+        /// Комментарии (`#`, `;`) и пустые строки записью не считаются: именно
+        /// так выглядит пустая заготовка, которую мы вправе заполнить.
+        /// </summary>
+        private static bool HasEntries(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+
+                foreach (string raw in File.ReadLines(path))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0) continue;
+                    if (line[0] == '#' || line[0] == ';') continue;
+
+                    return true;
+                }
+            }
+            catch { }
+
+            return false;
+        }
+
+        /// <summary>
         /// Разложить вшитые списки в engine\lists там, где их нет или они пустые.
         /// Возвращает отчёт: что восстановлено, что оставлено и почему.
         /// </summary>
@@ -102,9 +128,42 @@ namespace AutoZapret.Lists
                     try { targetSize = new FileInfo(target).Length; } catch { }
                 }
 
-                // Личный список не трогаем никогда, если он существует: даже
-                // пустой — это осознанный выбор человека.
+                // Личный список не трогаем, если в нём есть ХОТЬ ОДНА запись.
+                //
+                // Раньше здесь стояло «не трогать никогда, даже пустой», и это
+                // было верно для человека, который осознанно очистил список.
+                // Но у всех, кто установил программу раньше, в файле лежала
+                // пустая заготовка (2 байта CRLF), и стартовый набор из бандла
+                // до них не доходил НИКОГДА — они видели «Мои домены» пустыми
+                // и не знали, что набор существует.
+                //
+                // Теперь: пустой личный список (только комментарии и пустые
+                // строки) заполняется из бандла, а любой список с записями
+                // остаётся неприкосновенным. Потерять чужие записи нельзя:
+                // «пусто» означает, что терять нечего.
                 bool isUser = file.EndsWith("-user.txt", StringComparison.OrdinalIgnoreCase);
+
+                if (exists && isUser && !HasEntries(target) && HasEntries(source))
+                {
+                    try
+                    {
+                        File.Copy(source, target, true);
+
+                        entry.Restored = true;
+                        entry.Reason = "личный список был пуст — заполнен стартовым набором";
+
+                        Log.Info("LIST", "личный список был пуст, заполнен из бандла: " + file);
+                    }
+                    catch (Exception ex)
+                    {
+                        entry.Kept = true;
+                        entry.Reason = "ошибка: " + ex.Message;
+
+                        Log.Warn("LIST", "не заполнил пустой " + file + ": " + ex.Message);
+                    }
+
+                    continue;
+                }
 
                 if (exists && (isUser || targetSize >= MinSize(file)))
                 {

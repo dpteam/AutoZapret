@@ -47,7 +47,7 @@ namespace AutoZapret.Lists
                     Id = "general",
                     File = HostlistManager.FileGeneral,
                     Title = "Мои домены",
-                    Note = "Личные домены для обхода. Строка с «!» — исключение",
+                    Note = "Личные домены для обхода. Стартовый набор (rutracker, mega) уже внутри — правьте как угодно. Строка с «!» — исключение",
                     User = true
                 },
                 new ListKind
