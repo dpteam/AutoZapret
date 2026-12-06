@@ -7541,8 +7541,36 @@ namespace AutoZapret.App
                 // правило на файлах, а сам Restore — только на «не бросает»
                 Check("бандл: личный список не пуст", beforeUser > 0, beforeUser + " байт");
 
+                // СНИМОК ЛИЧНЫХ СПИСКОВ ПЕРЕД Restore().
+                //
+                // Restore() работает с настоящим engine\lists, а publish копирует
+                // именно его в релиз. То есть тест, запущенный перед сборкой,
+                // мог увезти людям свои тестовые записи — ровно та грабля, что
+                // уже была со strategies.custom.json. Снимаем копию и
+                // возвращаем как было.
+                Dictionary<string, byte[]> userSnapshot = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
+                try
+                {
+                    if (Directory.Exists(Paths.EngineListsDir))
+                    {
+                        foreach (string file in Directory.GetFiles(Paths.EngineListsDir, "*-user.txt"))
+                            userSnapshot[file] = File.ReadAllBytes(file);
+                    }
+                }
+                catch { }
+
                 System.Collections.Generic.List<AutoZapret.Lists.RestoreEntry> result =
                     AutoZapret.Lists.BundledLists.Restore();
+
+                try
+                {
+                    foreach (KeyValuePair<string, byte[]> pair in userSnapshot)
+                    {
+                        try { File.WriteAllBytes(pair.Key, pair.Value); } catch { }
+                    }
+                }
+                catch { }
 
                 Check("бандл: восстановление не бросает", result != null,
                     result == null ? "null" : result.Count + " файлов");
