@@ -12,3 +12,4 @@ rutracker.org
 mega.nz
 mega.co.nz
 mega.io
+gofile.io

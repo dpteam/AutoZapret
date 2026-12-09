@@ -7617,6 +7617,17 @@ namespace AutoZapret.App
                 Check("стартовый набор: mega.* включён", hasMega,
                     "записей " + startEntries.Count);
 
+                bool hasGofile = false;
+
+                foreach (AutoZapret.Lists.ListEntry entry in startEntries)
+                {
+                    if (!entry.Enabled) continue;
+                    if (entry.Value.ToLowerInvariant() == "gofile.io") hasGofile = true;
+                }
+
+                Check("стартовый набор: gofile.io включён", hasGofile,
+                    "записей " + startEntries.Count);
+
                 Check("стартовый набор: только домены, шапка не стала записями", junk == 0,
                     junk + " мусорных из " + startEntries.Count);
 
