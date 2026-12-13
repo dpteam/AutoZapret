@@ -207,7 +207,10 @@ namespace AutoZapret.App
                 }
                 else if (state == ProtectionState.Stopped || state == ProtectionState.Error)
                 {
-                    if (_autoPilot.IsRunning) _autoPilot.Stop();
+                    // Не гасим автопилот, если он САМ остановил движок ради
+                    // переключения: иначе он выключал бы себя посреди работы,
+                    // а следующий Start поднимал второй поток Loop.
+                    if (_autoPilot.IsRunning && !_autoPilot.IsSwitching) _autoPilot.Stop();
                 }
 
                 PushState();
@@ -259,6 +262,8 @@ namespace AutoZapret.App
             // из автопилота обходил оба слоя.
             _autoPilot.Starter = StartEngine;
 
+            SyncAutoPilotSettings();
+
             _autoPilot.StatusChanged += status => SendAutoState();
 
             // автопилот сменил стратегию — сохраняем, иначе после перезапуска вернётся старая
@@ -275,6 +280,21 @@ namespace AutoZapret.App
                 PushStrategies();
                 SendAutoState();
             };
+        }
+
+        /// <summary>
+        /// Пороги автопилота — из настроек, а не из полей класса.
+        ///
+        /// Иначе значения жили бы только в коде: человеку, у которого сторож
+        /// замолчал или мигает интернет, нечего было бы поправить.
+        /// </summary>
+        private void SyncAutoPilotSettings()
+        {
+            if (_autoPilot == null || _settings == null) return;
+
+            _autoPilot.MinutesBetweenSwitches = Math.Max(0, _settings.AutoPilotCooldownMinutes);
+            _autoPilot.MaxSwitchesPerHour = Math.Max(0, _settings.AutoPilotMaxPerHour);
+            _autoPilot.MinTargets = Math.Max(1, _settings.AutoPilotMinTargets);
         }
 
         private void WirePresets()
@@ -6965,6 +6985,9 @@ namespace AutoZapret.App
                 "reconnectOnStrategy", _settings.ReconnectOnStrategy,
                 "serviceRestartOnStrategy", _settings.ServiceRestartOnStrategy,
                 "probeOwnList", _settings.ProbeOwnList,
+                "autoPilotCooldown", (long)_settings.AutoPilotCooldownMinutes,
+                "autoPilotMaxPerHour", (long)_settings.AutoPilotMaxPerHour,
+                "autoPilotMinTargets", (long)_settings.AutoPilotMinTargets,
                 "processPresets", _settings.ProcessPresets,
                 "logFile", Log.CurrentFile ?? "",
                 // служба держит обход: наша кнопка питания должна это знать
@@ -7072,7 +7095,81 @@ namespace AutoZapret.App
                 // режим движка отдельно: «own» — это не engine стратегий, и
                 // путать их значит однажды отфильтровать список не по тому полю
                 "engineKind", _settings.EngineKind,
+                "sections", DescribeSections(engine),
                 "engines", _zapret.DescribeEngines()));
+        }
+
+        private List<StrategySection> _sectionsCache;
+
+        private List<StrategySection> Sections()
+        {
+            // Файл — часть поставки, в рантайме не меняется. Читаем один раз,
+            // чтобы список стратегий не перечитывал его на каждый показ.
+            if (_sectionsCache == null)
+                _sectionsCache = StrategySections.Load(StrategySections.DefaultPath);
+
+            return _sectionsCache;
+        }
+
+        /// <summary>
+        /// Секции «только YouTube» / «только Discord» для интерфейса.
+        ///
+        /// Правило отбора живёт ЗДЕСЬ, а не в `app.js`: иначе оно разъедется
+        /// с тем, что проверяет selftest, и в секцию попадёт общий обход.
+        ///
+        /// Для чужого движка секция отдаётся с нулём стратегий и честной
+        /// причиной: у zapret 2 ютубных записей две, и «секция пуста» без
+        /// объяснения выглядит как «стратегии пропали».
+        /// </summary>
+        private List<object> DescribeSections(string engine)
+        {
+            List<object> result = new List<object>();
+
+            foreach (StrategySection sec in Sections())
+            {
+                List<Strategy> matched = StrategySections.ForSection(sec, _zapret.Strategies.All);
+                List<Strategy> ordered = StrategySections.OrderForDisplay(sec, matched);
+
+                List<object> ids = new List<object>();
+                List<object> curated = new List<object>();
+
+                bool sameEngine = string.Equals(sec.Engine, engine, StringComparison.OrdinalIgnoreCase);
+
+                if (sameEngine)
+                {
+                    foreach (Strategy s in ordered) ids.Add(s.Id);
+
+                    foreach (string id in sec.Curated)
+                        if (matched.Exists(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase)))
+                            curated.Add(id);
+                }
+
+                List<object> probeTargets = new List<object>();
+                foreach (string t in sec.ProbeTargets) probeTargets.Add(t);
+
+                string note = sec.Note;
+
+                if (!sameEngine)
+                {
+                    note = "для движка " + engine + " эта секция не заполнена: " +
+                           "её стратегии собраны под " + sec.Engine;
+                }
+
+                result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "id", sec.Id },
+                    { "title", sec.Title },
+                    { "note", note },
+                    { "engine", sec.Engine },
+                    { "hostlist", sec.Hostlist },
+                    { "curated", curated },
+                    { "ids", ids },
+                    { "count", (long)ids.Count },
+                    { "probeTargets", probeTargets }
+                });
+            }
+
+            return result;
         }
 
         private void ApplySettings(Dictionary<string, object> msg)
@@ -7092,6 +7189,9 @@ namespace AutoZapret.App
             _settings.ReconnectOnStrategy = Json.GetBool(msg, "reconnectOnStrategy", _settings.ReconnectOnStrategy);
             _settings.ServiceRestartOnStrategy = Json.GetBool(msg, "serviceRestartOnStrategy", _settings.ServiceRestartOnStrategy);
             _settings.ProbeOwnList = Json.GetBool(msg, "probeOwnList", _settings.ProbeOwnList);
+            _settings.AutoPilotCooldownMinutes = Json.GetInt(msg, "autoPilotCooldown", _settings.AutoPilotCooldownMinutes);
+            _settings.AutoPilotMaxPerHour = Json.GetInt(msg, "autoPilotMaxPerHour", _settings.AutoPilotMaxPerHour);
+            _settings.AutoPilotMinTargets = Json.GetInt(msg, "autoPilotMinTargets", _settings.AutoPilotMinTargets);
             _settings.Language = NormalizeLanguage(Json.GetString(msg, "language", _settings.Language));
             _settings.UpdateEngine = Json.GetBool(msg, "updateEngine", _settings.UpdateEngine);
             _settings.UpdateApp = Json.GetBool(msg, "updateApp", _settings.UpdateApp);
@@ -7101,6 +7201,10 @@ namespace AutoZapret.App
                 _settings.UpdateChannel = "stable";
 
             _settings.Save();
+
+            // Пороги автопилота могли измениться — применяем сразу, иначе
+            // «сохранил, а не действует» до перезапуска программы.
+            SyncAutoPilotSettings();
 
             // Настройки могли изменить транспорт на ходу: прокси читает релей
             // на каждом соединении, поэтому перезапуск не нужен.

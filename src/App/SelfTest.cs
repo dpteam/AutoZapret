@@ -8,6 +8,7 @@ using System.Threading;
 using System.Windows.Forms;
 using AutoZapret.Android.Engine;
 using AutoZapret.Core;
+using AutoZapret.Zapret;
 
 namespace AutoZapret.App
 {
@@ -164,6 +165,9 @@ namespace AutoZapret.App
 
                 Section("автопилот");
                 TestAutoPilot();
+
+                Section("секции каталога");
+                TestStrategySections();
 
                 Section("сеть: переподбор при смене");
                 TestNetworkRepick();
@@ -3990,6 +3994,117 @@ namespace AutoZapret.App
             return true;
         }
 
+        /// <summary>
+        /// Секции каталога («только YouTube», «только Discord»).
+        ///
+        /// Проверяем не «файл есть», а три вещи, которые ломаются молча:
+        ///   * правило отбора не пускает в узкую секцию общий обход
+        ///     (иначе «YouTube» — это 113 записей, из них 67 компромиссных);
+        ///   * каждый `curated` — реально существующий id: выдуманный просто
+        ///     не покажется, и заметить это можно только глазами;
+        ///   * цели замера — https-адреса, а не что попало.
+        /// </summary>
+        private static void TestStrategySections()
+        {
+            if (!Directory.Exists(Paths.StrategiesDir))
+            {
+                Skip("секции каталога", "нет каталога стратегий: " + Paths.StrategiesDir);
+                return;
+            }
+
+            string path = StrategySections.DefaultPath;
+
+            if (!File.Exists(path))
+            {
+                Check("секции: файл на месте", false, "НЕТ " + path);
+                return;
+            }
+
+            List<StrategySection> sections = StrategySections.Load(path);
+
+            Check("секции: разобраны", sections.Count > 0, sections.Count + " шт.");
+
+            if (sections.Count == 0) return;
+
+            AutoZapret.Zapret.StrategyStore store;
+
+            using (AutoZapret.Zapret.ZapretService svc = new AutoZapret.Zapret.ZapretService())
+            {
+                svc.EnsureStrategies();
+                store = svc.Strategies;
+            }
+
+            foreach (StrategySection sec in sections)
+            {
+                List<Strategy> matched = StrategySections.ForSection(sec, store.All);
+
+                Check("секция " + sec.Id + ": стратегии найдены", matched.Count > 0,
+                    matched.Count + " шт.");
+
+                // Общий обход не должен попадать в узкую секцию: у него цели
+                // youtube+discord+games сразу, то есть он компромиссный.
+                List<Strategy> common = matched.FindAll(s =>
+                    s.Targets.Contains("games") || s.Targets.Contains("general"));
+
+                Check("секция " + sec.Id + ": общий обход не попал", common.Count == 0,
+                    common.Count == 0 ? "чисто" : string.Join(", ", common.ConvertAll(s => s.Id).ToArray()));
+
+                List<string> missing = new List<string>();
+
+                foreach (string id in sec.Curated)
+                    if (!matched.Exists(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase)))
+                        missing.Add(id);
+
+                Check("секция " + sec.Id + ": curated существуют", missing.Count == 0,
+                    missing.Count == 0 ? sec.Curated.Count + " шт."
+                                       : "выдуманные: " + string.Join(", ", missing.ToArray()));
+
+                // Порядок показа: curated идут первыми и в записанном порядке.
+                List<Strategy> ordered = StrategySections.OrderForDisplay(sec, matched);
+
+                bool orderOk = ordered.Count == matched.Count;
+
+                for (int i = 0; orderOk && i < sec.Curated.Count; i++)
+                    orderOk = string.Equals(ordered[i].Id, sec.Curated[i], StringComparison.OrdinalIgnoreCase);
+
+                Check("секция " + sec.Id + ": curated идут первыми", orderOk,
+                    orderOk ? "ok" : "порядок не совпал");
+
+                int badUrls = 0;
+
+                foreach (string url in sec.ProbeTargets)
+                    if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) badUrls++;
+
+                Check("секция " + sec.Id + ": цели замера — https", badUrls == 0,
+                    badUrls == 0 ? sec.ProbeTargets.Count + " шт." : badUrls + " шт. не https");
+            }
+
+            // Свой список доменов секции: если он указан, файл обязан быть в
+            // поставке. Иначе `--hostlist` на несуществующий файл — это блокер
+            // preflight, и движок просто не стартует.
+            string listsDir = AutoZapret.Lists.BundledLists.SourceDir;
+
+            foreach (StrategySection sec in sections)
+            {
+                if (string.IsNullOrEmpty(sec.Hostlist)) continue;
+
+                string file = sec.Hostlist;
+                int slash = file.LastIndexOf('/');
+                if (slash >= 0) file = file.Substring(slash + 1);
+
+                string full = Path.Combine(listsDir, file);
+
+                if (!Directory.Exists(listsDir))
+                {
+                    Skip("секция " + sec.Id + ": список доменов", "нет каталога списков");
+                    continue;
+                }
+
+                Check("секция " + sec.Id + ": список доменов на месте", File.Exists(full),
+                    File.Exists(full) ? file : "НЕТ " + file);
+            }
+        }
+
         private static void TestAutoPilot()
         {
             // ---- Beta-сэмплер: значения в [0,1], распределение вменяемое
@@ -4213,6 +4328,20 @@ namespace AutoZapret.App
             Check("авто: нулевая пауза не блокирует",
                 AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
                     t0, t0, null, 0, 0, out why), why ?? "ok");
+
+            // Откат часов: время «ушло назад». Раньше это давало отрицательные
+            // минуты, пауза считалась непройденной на всё время отката, а в
+            // причину печаталось «прошло -30 мин из 30».
+            Check("авто: часы откатили назад — пауза не запирает",
+                AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0.AddMinutes(-40), t0, null, 30, 2, out why), why ?? "ok");
+
+            // Запись журнала «из будущего» не должна съедать часовой потолок.
+            List<DateTime> future = new List<DateTime> { t0.AddMinutes(30), t0.AddMinutes(30) };
+
+            Check("авто: записи из будущего не считаются за час",
+                AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0, DateTime.MinValue, future, 0, 2, out why), why ?? "ok");
 
             // ---- дебаунс: сигнал учитывается сразу, событие ждёт тишины
             AutoZapret.Orchestrator.NetworkWatcher watcher =

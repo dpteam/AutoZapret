@@ -52,6 +52,26 @@ namespace AutoZapret.Core
         /// </summary>
         public bool ServiceRestartOnStrategy = false;
         public bool AutoPilot = false;             // автоподбор стратегии в фоне
+
+        /// <summary>
+        /// Пауза между переключениями автопилота, минуты.
+        ///
+        /// Каждый перезапуск движка рвёт все соединения, поэтому «нашёл, что не
+        /// работает — переключил» без паузы превращается в мигание интернета:
+        /// цикл проверки короче, чем время стабилизации сети. 0 — без паузы.
+        /// </summary>
+        public int AutoPilotCooldownMinutes = 30;
+
+        /// <summary>Потолок переключений автопилота за час (0 — без потолка).</summary>
+        public int AutoPilotMaxPerHour = 2;
+
+        /// <summary>
+        /// Сколько целей нужно, чтобы вывод «стратегия не работает» считался
+        /// доказанным. При 1–2 целях это лотерея (0% или 100%), поэтому набор
+        /// добирается встроенными целями до этого числа.
+        /// </summary>
+        public int AutoPilotMinTargets = 3;
+
         public bool ProcessPresets = false;        // переключать стратегию под запущенное приложение
 
         /// <summary>
@@ -340,6 +360,9 @@ namespace AutoZapret.Core
                 }
                 s.ServiceMode = Json.GetBool(zapret, "serviceMode", s.ServiceMode);
                 s.AutoPilot = Json.GetBool(zapret, "autoPilot", s.AutoPilot);
+                s.AutoPilotCooldownMinutes = Json.GetInt(zapret, "autoPilotCooldown", s.AutoPilotCooldownMinutes);
+                s.AutoPilotMaxPerHour = Json.GetInt(zapret, "autoPilotMaxPerHour", s.AutoPilotMaxPerHour);
+                s.AutoPilotMinTargets = Json.GetInt(zapret, "autoPilotMinTargets", s.AutoPilotMinTargets);
                 s.ProcessPresets = Json.GetBool(zapret, "processPresets", s.ProcessPresets);
                 s.ProbeOwnList = Json.GetBool(zapret, "probeOwnList", s.ProbeOwnList);
                 s.StrategyIdV1 = Json.GetString(zapret, "strategyIdV1", s.StrategyIdV1);
@@ -464,6 +487,9 @@ namespace AutoZapret.Core
                 "systemDns", SystemDns,
                 "serviceMode", ServiceMode,
                 "autoPilot", AutoPilot,
+                "autoPilotCooldown", AutoPilotCooldownMinutes,
+                "autoPilotMaxPerHour", AutoPilotMaxPerHour,
+                "autoPilotMinTargets", AutoPilotMinTargets,
                 "processPresets", ProcessPresets,
                 "probeOwnList", ProbeOwnList);
 

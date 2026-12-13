@@ -125,11 +125,23 @@ namespace AutoZapret.Orchestrator
         /// <summary>Потолок переключений в час — защита от шторма при «прыгающей» сети.</summary>
         public int MaxSwitchesPerHour = 2;
 
+        /// <summary>
+        /// Пауза после переключения, которое замер признал неудачным, минуты.
+        ///
+        /// Полная пауза нужна против «дёрнули зря». Когда замер доказал, что
+        /// стратегия не пробивает, ждать её целиком значит продлевать простой:
+        /// человек сидит без интернета, хотя известно, что дело не в паузе.
+        /// </summary>
+        public int RetryCooldownMinutes = 5;
+
         private DateTime _lastSwitchAt = DateTime.MinValue;
         private readonly List<DateTime> _switchLog = new List<DateTime>();
 
         /// <summary>Цели последнего цикла — чтобы проверить стратегию сразу после переключения.</summary>
         private List<ProbeTarget> _probeTargets;
+
+        /// <summary>На какой сети снят <see cref="_probeTargets"/>. Пусто — не снят.</summary>
+        private string _probeNetwork = "";
 
         /// <summary>
         /// Чем запускать стратегию. Задаёт `AppHost`.
@@ -149,9 +161,44 @@ namespace AutoZapret.Orchestrator
 
         public bool IsRunning { get { return _running; } }
 
+        /// <summary>
+        /// Автопилот прямо сейчас перезапускает движок.
+        ///
+        /// ЗАЧЕМ ЭТО НАРУЖУ. `ApplySwitch` выключает и включает обход, а хост на
+        /// событие «Stopped» гасит автопилот (он живёт только с запущенным
+        /// обходом). Получалось, что автопилот останавливал САМ СЕБЯ посреди
+        /// переключения: поток выходил, следующий `Start` поднимал второй, и
+        /// дальше два цикла мерили и переключали одновременно. Теперь хост
+        /// спрашивает `IsSwitching` и не гасит того, кто сам инициировал
+        /// остановку.
+        /// </summary>
+        public bool IsSwitching { get { return _switching; } }
+
+        private volatile bool _switching;
+
         public AutoPilotStatus Status
         {
-            get { lock (_gate) return _status; }
+            get
+            {
+                lock (_gate)
+                {
+                    // Пауза считается В МОМЕНТ запроса, а не только при смене
+                    // статуса: иначе интерфейс показывает снимок «ещё 30 мин»
+                    // все 30 минут, потому что опроса состояния нет.
+                    _status.CooldownLeftMinutes = CooldownLeft(DateTime.Now);
+                    return _status;
+                }
+            }
+        }
+
+        /// <summary>Сколько минут осталось до разрешённого переключения (0 — можно).</summary>
+        private int CooldownLeft(DateTime now)
+        {
+            if (_lastSwitchAt == DateTime.MinValue || MinutesBetweenSwitches <= 0) return 0;
+
+            double left = MinutesBetweenSwitches - (now - _lastSwitchAt).TotalMinutes;
+
+            return left > 0 ? (int)Math.Ceiling(left) : 0;
         }
 
         // ---------------------------------------------------------------- start
@@ -168,6 +215,11 @@ namespace AutoZapret.Orchestrator
                 _network = NetworkFingerprint.Hash();
                 _running = true;
                 _networkChangePending = false;
+
+                // Прошлый набор целей относится к прошлому запуску (возможно,
+                // к другой сети). Замер после переключения не должен брать его.
+                _probeTargets = null;
+                _probeNetwork = "";
 
                 // Сигналы, пришедшие до включения, уже не новость: иначе первое же
                 // событие сети сразу после старта выглядело бы как смена сети.
@@ -214,7 +266,14 @@ namespace AutoZapret.Orchestrator
 
             try { _wake.Set(); } catch { }   // чтобы поток не досыпал секунду
 
-            try { if (thread != null) thread.Join(3000); } catch { }
+            // Join СВОЕГО ЖЕ потока — это 3 секунды простоя или
+            // ThreadStateException. Автопилот зовёт Stop() косвенно: через
+            // событие «движок остановлен» при своём переключении. Такой вызов
+            // должен быть мгновенным и безобидным.
+            if (thread != null && thread != Thread.CurrentThread)
+            {
+                try { thread.Join(3000); } catch { }
+            }
 
             try { _store.Save(); } catch { }
 
@@ -234,6 +293,8 @@ namespace AutoZapret.Orchestrator
         {
             if (string.IsNullOrEmpty(strategyId)) return;
 
+            bool changed = false;
+
             lock (_gate)
             {
                 if (!_running) return;
@@ -241,15 +302,17 @@ namespace AutoZapret.Orchestrator
                 if (!string.Equals(_current, strategyId, StringComparison.OrdinalIgnoreCase))
                 {
                     _current = strategyId;
-
-                    // Ручной выбор — не переключение автопилота: паузу и потолок
-                    // он не расходует. Но и повод переключать сразу после него
-                    // появляться не должен, поэтому сбрасываем счётчик неудач.
-                    _lastSwitchAt = DateTime.MinValue;
+                    changed = true;
                 }
+
+                // Паузу НЕ обнуляем. Раньше здесь стояло `_lastSwitchAt =
+                // MinValue` с комментарием про счётчик неудач, которого тут
+                // нет: строка снимала защиту от мигания по любому клику в
+                // списке. Ручной выбор не расходует бюджет переключений, но и
+                // не отменяет уже взятую паузу.
             }
 
-            Log.Info("AUTO", "учтён ручной выбор стратегии: " + strategyId);
+            if (changed) Log.Info("AUTO", "учтён ручной выбор стратегии: " + strategyId);
         }
 
         /// <summary>Разбудить немедленно (кнопка «проверить сейчас»).</summary>
@@ -522,20 +585,42 @@ namespace AutoZapret.Orchestrator
                                  "), для " + network + " беру встроенные цели");
             }
 
-            // Цель одна-две — вывод «не работает» недоказан. Это не ошибка сети,
-            // это отсутствие данных, поэтому переключать нечего.
-            if (targets.Count < Math.Max(1, MinTargets))
+            // ДОБОР ЦЕЛЕЙ ДО МИНИМУМА.
+            //
+            // Базовая линия помнит только заблокированное, и при одном
+            // заблокированном сайте набор был бы из одной цели. Вывод «не
+            // работает» по одной цели — лотерея (0% или 100%), поэтому раньше
+            // сторож в таком случае просто молчал: каждые 20 минут «целей 1 —
+            // мало», и ни данных, ни переключения. Теперь добираем
+            // встроенными целями: заблокированное остаётся первым, но вывод
+            // опирается на достаточное число проверок.
+            int need = Math.Max(1, MinTargets);
+
+            if (targets.Count < need)
             {
-                SetStatus(AutoPilotState.Waiting,
-                    "целей " + targets.Count + " — мало для вывода (нужно " +
-                    MinTargets + "), стратегию не меняю", 0);
-                return;
+                List<ProbeTarget> all = ConnectivityProbe.ZapretTargets();
+                int before = targets.Count;
+
+                foreach (ProbeTarget t in all)
+                {
+                    if (targets.Count >= need) break;
+
+                    if (!targets.Exists(x => string.Equals(x.Name, t.Name, StringComparison.OrdinalIgnoreCase)))
+                        targets.Add(t);
+                }
+
+                if (targets.Count > before)
+                {
+                    Log.Info("AUTO", "целей было " + before + ", добрал до " +
+                                     targets.Count + " встроенными");
+                }
             }
 
             // Запоминаем, чем мерили: этим же набором проверим стратегию сразу
             // после переключения. Иначе проверка шла бы по другим целям, и
             // «стало лучше» означало бы «сравнили разное».
             _probeTargets = targets;
+            _probeNetwork = network;
 
             ConnectivityProbe probe = new ConnectivityProbe();
             ProbeReport report = probe.CheckAll(targets, 8, 4);
@@ -607,9 +692,13 @@ namespace AutoZapret.Orchestrator
 
             if (minutesBetween > 0 && lastSwitch != DateTime.MinValue)
             {
+                // Отрицательная разница — часы перевели назад (или NTP).
+                // Считать это «пауза не прошла» нельзя: сторож замирал бы на
+                // всё время отката, а в причину печаталось «прошло -30 мин».
+                // Считаем такие часы «прошло достаточно».
                 double minutes = (now - lastSwitch).TotalMinutes;
 
-                if (minutes < minutesBetween)
+                if (minutes >= 0 && minutes < minutesBetween)
                 {
                     reason = "прошло " + (int)minutes + " мин из " + minutesBetween;
                     return false;
@@ -621,7 +710,13 @@ namespace AutoZapret.Orchestrator
             if (history != null)
             {
                 for (int i = 0; i < history.Count; i++)
-                    if ((now - history[i]).TotalMinutes < 60) lastHour++;
+                {
+                    double age = (now - history[i]).TotalMinutes;
+
+                    // Запись «из будущего» (откат часов) не должна съедать
+                    // потолок: иначе он срабатывает ложно и не чистится.
+                    if (age >= 0 && age < 60) lastHour++;
+                }
             }
 
             if (maxPerHour > 0 && lastHour >= maxPerHour)
@@ -656,14 +751,23 @@ namespace AutoZapret.Orchestrator
                 _switchLog.Add(now);
 
                 // Держим только последний час: список не должен расти за сутки.
+                // Записи «из будущего» (откат часов) тоже выбрасываем, иначе
+                // они останутся навсегда и будут ложно съедать потолок.
                 for (int i = _switchLog.Count - 1; i >= 0; i--)
-                    if ((now - _switchLog[i]).TotalMinutes >= 60) _switchLog.RemoveAt(i);
+                {
+                    double age = (now - _switchLog[i]).TotalMinutes;
+                    if (age >= 60 || age < 0) _switchLog.RemoveAt(i);
+                }
             }
         }
 
         private void SwitchToBetter(string network, string currentStrategy, ProbeReport report)
         {
-            SetStatus(AutoPilotState.Switching, "подбираю другую стратегию…", report.OkCount);
+            // score, а не OkCount: это поле — процент (0..100), а число целей
+            // (0..6) интерфейс показывал как «счёт».
+            int score = (int)Math.Round(report.SuccessRate * 100);
+
+            SetStatus(AutoPilotState.Switching, "подбираю другую стратегию…", score);
 
             _zapret.EnsureStrategies();
 
@@ -678,14 +782,14 @@ namespace AutoZapret.Orchestrator
 
             if (candidates.Count == 0)
             {
-                SetStatus(AutoPilotState.Failed, "других стратегий нет", report.OkCount);
+                SetStatus(AutoPilotState.Failed, "других стратегий нет", score);
                 return;
             }
 
             string next = _bandit.Pick(candidates, _store, network);
             if (string.IsNullOrEmpty(next))
             {
-                SetStatus(AutoPilotState.Failed, "не удалось выбрать стратегию", report.OkCount);
+                SetStatus(AutoPilotState.Failed, "не удалось выбрать стратегию", score);
                 return;
             }
 
@@ -700,6 +804,10 @@ namespace AutoZapret.Orchestrator
         {
             Log.Info("AUTO", "переключаюсь: " + currentStrategy + " -> " + next);
 
+            // Хост гасит автопилот на событии «движок остановлен». Без этого
+            // флага мы останавливали бы себя сами посреди переключения.
+            _switching = true;
+
             try
             {
                 _zapret.Stop();
@@ -710,6 +818,15 @@ namespace AutoZapret.Orchestrator
                 Func<string, string> starter = Starter;
 
                 string error = starter != null ? starter(next) : _zapret.Start(next);
+
+                // `StartEngine` отвечает null и когда запуск УЖЕ идёт (повторный
+                // запрос отклонён). Это не успех: стратегия `next` не поднялась,
+                // а движок работает на прежней. Проверяем по состоянию, а не по
+                // коду возврата.
+                if (error == null && _zapret.State != ProtectionState.Running)
+                {
+                    error = "движок не перешёл в состояние «работает» (" + _zapret.State + ")";
+                }
 
                 if (error != null)
                 {
@@ -738,8 +855,24 @@ namespace AutoZapret.Orchestrator
                 // не выбирал эту стратегию снова.
                 List<ProbeTarget> targets = _probeTargets;
 
+                // Цели могли быть сняты на ДРУГОЙ сети (сеть сменилась, и
+                // RepickForNetwork вызвал переключение раньше первого цикла).
+                // Проверять стратегию на сети B целями сети A — это «сравнили
+                // разное», ровно то, от чего защищает Baseline.MatchesTargets.
+                if (!string.Equals(_probeNetwork, network, StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Info("AUTO", "цели замера сняты на другой сети (" + _probeNetwork +
+                                     "), для проверки беру встроенные");
+                    targets = ConnectivityProbe.ZapretTargets();
+                }
+
                 if (targets != null && targets.Count > 0)
                 {
+                    // Дать фильтру WinDivert встать: замер сразу после Start
+                    // ловит ещё не поднятый обход и объявляет рабочую стратегию
+                    // провалившейся.
+                    Thread.Sleep(1500);
+
                     ConnectivityProbe probe = new ConnectivityProbe();
                     ProbeReport check = probe.CheckAll(targets, 8, 4);
 
@@ -759,6 +892,25 @@ namespace AutoZapret.Orchestrator
                               check.OkCount + "/" + check.Total + ")",
                         checkScore);
 
+                    if (!checkOk)
+                    {
+                        // Пауза защищает от «дёрнули зря». Но здесь мы ДОКАЗАЛИ,
+                        // что работать нечем: полные 30 минут без интернета —
+                        // это не осторожность, а простой. Укорачиваем паузу до
+                        // RetryCooldownMinutes; от шторма защищает часовой
+                        // потолок, который не трогаем.
+                        lock (_gate)
+                        {
+                            // Не уходим в будущее: при паузе 0 «минус пять»
+                            // дало бы время впереди, и пауза стала бы вечной.
+                            int back = Math.Max(0, MinutesBetweenSwitches - RetryCooldownMinutes);
+                            _lastSwitchAt = DateTime.Now.AddMinutes(-back);
+                        }
+
+                        Log.Info("AUTO", "пауза сокращена до " + RetryCooldownMinutes +
+                                         " мин: стратегия проверена и не пробила");
+                    }
+
                     return;
                 }
 
@@ -768,6 +920,12 @@ namespace AutoZapret.Orchestrator
             {
                 Log.Exception("AUTO", "переключение", ex);
                 SetStatus(AutoPilotState.Failed, ex.Message, 0);
+            }
+            finally
+            {
+                // Снимаем флаг ВСЕГДА, иначе хост перестанет гасить автопилот
+                // при ручном выключении обхода.
+                _switching = false;
             }
         }
 
@@ -792,16 +950,7 @@ namespace AutoZapret.Orchestrator
 
                 // Остаток паузы — чтобы интерфейс мог показать «следующее
                 // переключение не раньше чем через N мин», а не молчать.
-                if (_lastSwitchAt != DateTime.MinValue && MinutesBetweenSwitches > 0)
-                {
-                    double left = MinutesBetweenSwitches - (DateTime.Now - _lastSwitchAt).TotalMinutes;
-
-                    _status.CooldownLeftMinutes = left > 0 ? (int)Math.Ceiling(left) : 0;
-                }
-                else
-                {
-                    _status.CooldownLeftMinutes = 0;
-                }
+                _status.CooldownLeftMinutes = CooldownLeft(DateTime.Now);
 
                 snapshot = _status;
             }

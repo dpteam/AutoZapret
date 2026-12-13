@@ -1,0 +1,35 @@
+# Узкий список доменов YouTube — только то, что нужно видеосервису.
+#
+# Зачем отдельный файл: общий list-google.txt содержит ещё play.google.com,
+# fonts.googleapis.com, google.ru и прочее, что к YouTube отношения не имеет.
+# Для «узкого» обхода лишние имена — это лишние профили, лишний трафик через
+# движок и лишний шанс зацепить сервис, который и так работает.
+#
+# Источник: upstream zapret-win-bundle, files/list-youtube.txt (14 строк),
+# плюс два имени, которые использует сам плеер:
+#   youtube.googleapis.com   — конфигурация плеера и реклама;
+#   yt3.googleusercontent.com — аватары и превью каналов.
+#
+# Формат: одна запись на строку, комментарии через «#».
+# Ни «!» (исключение в hostlist.c не поддерживается), ни «^» (подстрока)
+# здесь не используются намеренно: это ровно те имена, которые нужны.
+#
+# Внимание: файл НЕ должен быть меньше 256 байт, иначе BundledLists.Restore
+# сочтёт его пустой заготовкой и перезапишет при каждом запуске.
+
+googlevideo.com
+youtube.com
+youtubei.googleapis.com
+ytimg.com
+ytimg.l.google.com
+yt3.ggpht.com
+yt4.ggpht.com
+youtube-nocookie.com
+youtubeembeddedplayer.googleapis.com
+jnn-pa.googleapis.com
+wide-youtube.l.google.com
+youtube-ui.l.google.com
+yt-video-upload.l.google.com
+youtu.be
+youtube.googleapis.com
+yt3.googleusercontent.com

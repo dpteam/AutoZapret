@@ -444,6 +444,40 @@
         if (el) el.textContent = (value === undefined || value === null || value === "") ? "—" : value;
     }
 
+    /// Записать число в поле ввода, не затирая то, что человек как раз набирает.
+    function setNumber(id, value) {
+        var el = document.getElementById(id);
+        if (!el) return;
+
+        if (value === undefined || value === null) return;
+
+        // Поле в фокусе и его значение уже разошлось с сохранённым — значит
+        // идёт набор. Перезапись вернула бы старое число под курсор.
+        if (document.activeElement === el && el.value !== String(value)) return;
+
+        el.value = String(value);
+    }
+
+    /// Поле-число: при изменении отправляет настройку, при мусоре возвращает прежнее.
+    function bindNumber(id, key, min, max) {
+        var el = document.getElementById(id);
+        if (!el) return;
+
+        el.addEventListener("change", function () {
+            var v = parseInt(el.value, 10);
+
+            if (!isNaN(v) && v >= min && v <= max) {
+                var patch = {};
+                patch[key] = v;
+                queueSave(patch);
+            } else {
+                // Возврат к сохранённому значению: молча «исправить» на min
+                // значит показать число, которого человек не вводил.
+                el.value = state[key] === undefined ? "" : String(state[key]);
+            }
+        });
+    }
+
     function applySimpleMode(on) {
         // Простой режим: только то, что нужно каждый день. Всё остальное помечено
         // data-advanced в разметке и скрывается через CSS — так список скрытого
@@ -769,6 +803,13 @@
         // Цели проверки: переключатель + сколько доменов реально проверятся.
         setSwitch("diag-own-targets", s.probeOwnList === true);
         send("diag.targets");
+
+        // Пороги автопилота. Значение пишем и в value, и не трогаем, если
+        // человек как раз редактирует поле (иначе ввод затирается каждым
+        // обновлением состояния).
+        setNumber("set-auto-cooldown", s.autoPilotCooldown);
+        setNumber("set-auto-max", s.autoPilotMaxPerHour);
+        setNumber("set-auto-targets", s.autoPilotMinTargets);
 
         // о программе
         text("about-version", s.version);
@@ -1822,6 +1863,13 @@
             // пробелы и переводы строк — почти всегда «скопировал с хвостом»
             queueSave({ proxyRelay: relay.value.trim() });
         });
+
+        // Пороги автопилота: каждое поле — одно число в допустимом диапазоне.
+        // Недопустимое возвращаем к сохранённому, а не «исправляем молча»:
+        // человек должен видеть, что ввод не принят.
+        bindNumber("set-auto-cooldown", "autoPilotCooldown", 0, 600);
+        bindNumber("set-auto-max", "autoPilotMaxPerHour", 0, 20);
+        bindNumber("set-auto-targets", "autoPilotMinTargets", 1, 10);
 
         var cfCheck = document.getElementById("btn-cfproxy-test");
         if (cfCheck) cfCheck.addEventListener("click", function () {
@@ -4725,7 +4773,13 @@
 
         // Пауза после переключения — видимая, а не «почему не переключает».
         // Без неё человек видит «не пробило» и ждёт, что вот-вот переключится.
-        if (msg.cooldown > 0) parts.push("пауза перед переключением: ещё " + msg.cooldown + " мин");
+        // Показываем ТОЛЬКО при включённом автопилоте: иначе после выключения
+        // в карточке остаётся «ещё 30 мин» и выглядит как «не выключился».
+        if (msg.enabled && msg.cooldown > 0) {
+            parts.push("пауза перед переключением: ещё " + msg.cooldown + " мин");
+        }
+
+        if (msg.enabled && msg.lastSwitch) parts.push("последнее переключение: " + msg.lastSwitch);
 
         if (msg.nextCheck) parts.push("следующая проверка: " + msg.nextCheck);
 

@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "idFormat": 2,
+  "kind": "section",
+  "sections": [
+    {
+      "id": "youtube",
+      "title": "YouTube",
+      "note": "46 стратегий каталога имеют цель youtube (stressozz.Yv01–Yv35 и stressozz.gVideo1–gVideo11). В curated отобраны 8 разных техник, у пяти есть перекрытие seq (--dpi-desync-split-seqovl). Узкий список доменов — ${LISTS}/list-youtube.txt.",
+      "engine": "v1",
+      "targets": ["youtube"],
+      "include": { "targets": ["youtube"], "excludeTargets": ["games", "general"] },
+      "curated": [
+        "stressozz.Yv01",
+        "stressozz.Yv04",
+        "stressozz.Yv03",
+        "stressozz.Yv05",
+        "stressozz.Yv13",
+        "stressozz.Yv20",
+        "stressozz.Yv08",
+        "stressozz.gVideo6"
+      ],
+      "hostlist": "${LISTS}/list-youtube.txt",
+      "probeTargets": [
+        "https://www.youtube.com",
+        "https://i.ytimg.com",
+        "https://youtu.be",
+        "https://redirector.googlevideo.com"
+      ]
+    },
+    {
+      "id": "discord",
+      "title": "Discord",
+      "note": "15 стратегий каталога имеют цель discord (stressozz.Dv*). В curated — 5 разных техник. Все Dv* работают только по TCP (порты 2053/2083/2087/2096/8443, hostlist-domains=discord.media), поэтому голос и показ экрана (UDP) они не покрывают: для голоса нужен профиль с --filter-l7=discord,stun и fake-dht.",
+      "engine": "v1",
+      "targets": ["discord"],
+      "include": { "targets": ["discord"], "excludeTargets": ["games", "youtube"] },
+      "curated": [
+        "stressozz.Dv1",
+        "stressozz.Dv10",
+        "stressozz.Dv12",
+        "stressozz.Dv14",
+        "stressozz.Dv16"
+      ],
+      "hostlist": "",
+      "probeTargets": [
+        "https://discord.com",
+        "https://cdn.discordapp.com"
+      ]
+    }
+  ]
+}

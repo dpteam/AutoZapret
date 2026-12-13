@@ -58,6 +58,7 @@
     <Compile Include="../src/Zapret/CommandLine.cs" />
     <Compile Include="../src/Zapret/StrategyParser.cs" />
     <Compile Include="../src/Zapret/StrategyStore.cs" />
+    <Compile Include="../src/Zapret/StrategySections.cs" />
     <Compile Include="../src/Zapret/StrategyConf.cs" />
     <Compile Include="../src/Zapret/StrategyBatWriter.cs" />
     <Compile Include="../src/Zapret/EngineInstaller.cs" />
