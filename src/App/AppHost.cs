@@ -254,6 +254,11 @@ namespace AutoZapret.App
 
         private void WireAutoPilot()
         {
+            // Запуск стратегии — через ТОТ ЖЕ путь, что и у кнопки: гейт
+            // `_engineStartGate` и ветка «свой движок». Прямой `_zapret.Start`
+            // из автопилота обходил оба слоя.
+            _autoPilot.Starter = StartEngine;
+
             _autoPilot.StatusChanged += status => SendAutoState();
 
             // автопилот сменил стратегию — сохраняем, иначе после перезапуска вернётся старая
@@ -351,6 +356,11 @@ namespace AutoZapret.App
                 RememberStrategy(_settings.EngineKind, id);
                 _settings.Save();
                 Log.Info("WINWS", "выбрана стратегия: " + id);
+
+                // Автопилот обязан узнать про ручной выбор: иначе он продолжит
+                // считать текущей прежнюю стратегию и «вернёт» её на следующем
+                // цикле — снаружи «выбрал свою, а стало обратно».
+                try { _autoPilot.NoticeManualSelection(id); } catch { }
 
                 // Смена стратегии на лету: перезапускаем обход, иначе выбранная
                 // стратегия начнёт работать только после ручного выключения.
@@ -3675,6 +3685,9 @@ namespace AutoZapret.App
                 "score", (long)status.LastScore,
                 "failures", (long)status.ConsecutiveFailures,
                 "probes", (long)status.ProbesDone,
+                "cooldown", (long)status.CooldownLeftMinutes,
+                "lastSwitch", status.LastSwitchAt == DateTime.MinValue
+                    ? "" : status.LastSwitchAt.ToString("HH:mm"),
                 "nextCheck", next));
         }
 

@@ -4722,6 +4722,11 @@
         var parts = [];
         if (msg.state) parts.push(msg.state);
         if (msg.message) parts.push(msg.message);
+
+        // Пауза после переключения — видимая, а не «почему не переключает».
+        // Без неё человек видит «не пробило» и ждёт, что вот-вот переключится.
+        if (msg.cooldown > 0) parts.push("пауза перед переключением: ещё " + msg.cooldown + " мин");
+
         if (msg.nextCheck) parts.push("следующая проверка: " + msg.nextCheck);
 
         box.textContent = parts.join(" · ");

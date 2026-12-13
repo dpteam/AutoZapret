@@ -4180,6 +4180,40 @@ namespace AutoZapret.App
                 AutoZapret.Orchestrator.AutoPilot.PickBestKnown(two) == "strong",
                 AutoZapret.Orchestrator.AutoPilot.PickBestKnown(two) ?? "null");
 
+            // ---- пауза и потолок переключений
+            //
+            // Проверяем чистую функцию по времени: без сети, без движка и без
+            // ожидания. Именно эти два ограничения не дают автопилоту
+            // перезапускать движок каждые 20 минут.
+            DateTime t0 = new DateTime(2026, 12, 13, 12, 0, 0);
+            string why;
+
+            Check("авто: первое переключение разрешено",
+                AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0, DateTime.MinValue, null, 30, 2, out why), why ?? "ok");
+
+            Check("авто: пауза не прошла — отказ",
+                !AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0.AddMinutes(10), t0, null, 30, 2, out why), why ?? "ok");
+
+            Check("авто: пауза прошла — разрешено",
+                AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0.AddMinutes(31), t0, null, 30, 2, out why), why ?? "ok");
+
+            List<DateTime> hour = new List<DateTime> { t0, t0.AddMinutes(5) };
+
+            Check("авто: потолок за час — отказ",
+                !AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0.AddMinutes(40), t0.AddMinutes(5), hour, 0, 2, out why), why ?? "ok");
+
+            Check("авто: старые переключения не считаются",
+                AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0.AddMinutes(70), t0.AddMinutes(5), hour, 0, 2, out why), why ?? "ok");
+
+            Check("авто: нулевая пауза не блокирует",
+                AutoZapret.Orchestrator.AutoPilot.SwitchAllowed(
+                    t0, t0, null, 0, 0, out why), why ?? "ok");
+
             // ---- дебаунс: сигнал учитывается сразу, событие ждёт тишины
             AutoZapret.Orchestrator.NetworkWatcher watcher =
                 new AutoZapret.Orchestrator.NetworkWatcher { DebounceMs = 300 };
