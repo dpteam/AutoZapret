@@ -527,7 +527,12 @@ namespace AutoZapret.Orchestrator
             }
 
             SetStatus(AutoPilotState.Switching, "сеть сменилась — ставлю лучшее известное: " + best, 0);
-            ApplySwitch(network, strategy, best);
+
+            // Смена сети — внешняя причина, поэтому бюджет переключений она не
+            // тратит. Иначе два перехода «Wi-Fi → LTE → Wi-Fi» за час съедали
+            // потолок, и переключение по деградации блокировалось на 30 минут,
+            // хотя причина была совсем другая.
+            ApplySwitch(network, strategy, best, false);
 
             try { _store.Save(); } catch { }
         }
@@ -625,6 +630,30 @@ namespace AutoZapret.Orchestrator
             ConnectivityProbe probe = new ConnectivityProbe();
             ProbeReport report = probe.CheckAll(targets, 8, 4);
 
+            // НЕТ СЕТИ ≠ СТРАТЕГИЯ СЛОМАЛАСЬ.
+            //
+            // Если не пробило НИ ОДНОЙ цели, виновата либо стратегия, либо
+            // отсутствие интернета вообще (провайдер, роутер, Wi-Fi отвалился).
+            // Разница принципиальна: во втором случае переключение не поможет,
+            // а перезапуск движка ещё и рвёт то немногое, что держится.
+            //
+            // Контрольная цель — сайт, который не блокируют и который zapret
+            // никогда не трогает. Открылся без обхода, а наши цели нет — значит
+            // дело в стратегии. Не открылся и он — сеть.
+            if (report.OkCount == 0 && !HasInternet())
+            {
+                Log.Warn("AUTO", "не пробило ни одной цели, и контрольный сайт тоже недоступен — " +
+                                 "это сеть, а не стратегия; не переключаю");
+
+                // В статистику пишем, но НЕ как провал стратегии: иначе бандит
+                // перестанет выбирать рабочую стратегию из-за упавшего Wi-Fi.
+                SetStatus(AutoPilotState.Waiting,
+                    "нет интернета (контрольный сайт недоступен) — стратегию не меняю",
+                    (int)Math.Round(report.SuccessRate * 100));
+
+                return;
+            }
+
             bool ok = report.SuccessRate >= SuccessThreshold;
             int score = (int)Math.Round(report.SuccessRate * 100);
 
@@ -671,6 +700,37 @@ namespace AutoZapret.Orchestrator
 
             SwitchToBetter(network, strategy, report);
             try { _store.Save(); } catch { }
+        }
+
+        /// <summary>
+        /// Есть ли интернет вообще — проверка одним сайтом, который не блокируют.
+        ///
+        /// Нужна, чтобы отличить «стратегия перестала работать» от «сети нет».
+        /// Вызывается ТОЛЬКО когда ни одна цель не пробилась, поэтому лишнего
+        /// запроса в обычном цикле не делает.
+        /// </summary>
+        private static bool HasInternet()
+        {
+            try
+            {
+                ConnectivityProbe probe = new ConnectivityProbe();
+
+                List<ProbeTarget> control = new List<ProbeTarget>
+                {
+                    // Не блокируется в РФ и не входит ни в один наш список.
+                    new ProbeTarget("control", "https://example.com")
+                };
+
+                ProbeReport report = probe.CheckAll(control, 6, 1);
+
+                return report.OkCount > 0;
+            }
+            catch
+            {
+                // Не смогли проверить — считаем, что сеть есть. Иначе одна
+                // ошибка проверки навсегда запретила бы переключение.
+                return true;
+            }
         }
 
         /// <summary>
@@ -771,7 +831,13 @@ namespace AutoZapret.Orchestrator
 
             _zapret.EnsureStrategies();
 
-            string engine = Settings.Current.EngineKind;
+            // Движок стратегий, а не режим движка.
+            //
+            // `Settings.Current.EngineKind` может быть `"own"`, а такого
+            // значения в каталоге нет: стратегии лежат под `"v1"`. Сырое
+            // значение давало пустой список, и автопилот переключался наугад
+            // по всему каталогу, включая стратегии чужого движка.
+            string engine = ZapretService.StrategyEngineFor(Settings.Current.EngineKind);
             List<Strategy> pool = _zapret.Strategies.ByEngine(engine);
             if (pool.Count == 0) pool = new List<Strategy>(_zapret.Strategies.All);
 
@@ -800,7 +866,7 @@ namespace AutoZapret.Orchestrator
         /// Перезапустить движок на другой стратегии. Общий путь для «не пробило N раз»
         /// и для «сеть сменилась»: сам перезапуск одинаковый, различается только выбор.
         /// </summary>
-        private void ApplySwitch(string network, string currentStrategy, string next)
+        private void ApplySwitch(string network, string currentStrategy, string next, bool countsBudget = true)
         {
             Log.Info("AUTO", "переключаюсь: " + currentStrategy + " -> " + next);
 
@@ -838,7 +904,12 @@ namespace AutoZapret.Orchestrator
 
                 lock (_gate) _current = next;
 
-                NoteSwitch(DateTime.Now);
+                // Бюджет тратит только переключение ПО ДЕГРАДАЦИИ. Смена сети —
+                // внешняя причина: ограничивать её паузой бессмысленно (на новой
+                // сети старая стратегия может не работать вовсе), и тратить на
+                // неё часовой потолок значит блокировать настоящую деградацию.
+                if (countsBudget) NoteSwitch(DateTime.Now);
+                else Log.Info("AUTO", "смена сети: пауза и потолок не расходуются");
 
                 Action<string> handler = StrategySwitched;
                 if (handler != null) { try { handler(next); } catch { } }
@@ -892,7 +963,7 @@ namespace AutoZapret.Orchestrator
                               check.OkCount + "/" + check.Total + ")",
                         checkScore);
 
-                    if (!checkOk)
+                    if (!checkOk && countsBudget)
                     {
                         // Пауза защищает от «дёрнули зря». Но здесь мы ДОКАЗАЛИ,
                         // что работать нечем: полные 30 минут без интернета —

@@ -241,6 +241,20 @@
         <div class="mini-log" id="custom-strategies-log" style="display:none;max-height:200px"></div>
       </div>
 
+      <!-- Узкие секции каталога: только перечисленные домены, а не весь трафик.
+           Отдельная карточка, потому что это ДРУГОЙ обход: человек, выбравший
+           секцию, ждёт «интернет заработал», а получает YouTube. Предупреждение
+           стоит здесь, до выбора, а не в подсказке к строке списка. -->
+      <div class="card" id="card-sections" style="display:none">
+        <div class="card-title">YouTube и Discord</div>
+
+        <div class="row-hint diag-warn">
+          Это не общий обход, а узкий — только перечисленные домены. Для всего остального используйте общий список
+        </div>
+
+        <div id="sections-list" style="margin-top:10px"></div>
+      </div>
+
       <div class="card">
         <div class="card-title">DNS</div>
 

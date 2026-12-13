@@ -283,6 +283,12 @@
         // динамические подписи (статус, подсказки движка) уже отрисованы
         // по-русски — перерисуем из последнего состояния
         if (state && state.version) renderState(state);
+
+        // Списки стратегий пересобираем отдельно: подписи групп, заголовки и
+        // счётчики секций строятся в момент отрисовки, поэтому translateDom
+        // их не видит — после смены языка они остались бы русскими.
+        if (strategyItems.length > 0) renderStrategies(strategyItems);
+        if (strategySections.length > 0) renderSections(strategySections, strategyItems);
     }
 
     /// <summary>
@@ -732,6 +738,10 @@
         var sel = document.getElementById("strategy-select");
         if (sel && s.strategyId && sel.value !== s.strategyId) sel.value = s.strategyId;
 
+        // Списки внутри карточек секций показывают то же, что выбрано сейчас:
+        // иначе первый пункт секции читается как текущий выбор.
+        syncSectionSelects(s.strategyId);
+
         // результат последнего скана для выбранной стратегии: человек выбирает
         // её здесь, значит и «проверена / 6 из 6 / счёт 98» должно быть здесь,
         // а не на другом экране
@@ -862,6 +872,49 @@
         }
     }
 
+    /**
+     * К какой группе относится стратегия — для <optgroup> в общем списке.
+     *
+     * Правило ОДНО на весь интерфейс: по нему группируется список и по нему же
+     * карточка узких секций. Две копии правила означали бы, что «YouTube» в
+     * списке и «YouTube» в карточке — разные наборы, и человек выберет не то.
+     *
+     * `games` и `general` сильнее остальных целей: такая стратегия обходит
+     * широко, и в узкой группе она выглядела бы как «только YouTube», хотя
+     * трогает весь трафик. Ошибка в эту сторону дешевле: широкая стратегия в
+     * «Общем обходе» никого не удивит.
+     */
+    function sectionOf(item) {
+        var targets = (item && item.targets) || [];
+
+        var has = function (name) { return targets.indexOf(name) >= 0; };
+
+        if (has("games") || has("general")) return "general";
+        if (has("youtube") || has("video")) return "video";
+        if (has("discord")) return "discord";
+        return "general";
+    }
+
+    /**
+     * Пункт списка стратегий.
+     *
+     * Подпись собирается в одном месте, потому что стратегия показывается в
+     * двух списках (общий и секция): разошедшиеся подписи читаются как разные
+     * стратегии с одинаковым id.
+     */
+    function strategyOption(s) {
+        var opt = document.createElement("option");
+        opt.value = s.id;
+
+        var label = s.name;
+        if (s.recommended) label = "★ " + label;
+        if (s.custom) label += " (своя)";
+        if (s.note) label += "  —  " + s.note;
+
+        opt.textContent = label;
+        return opt;
+    }
+
     function renderStrategies(items) {
         var sel = document.getElementById("strategy-select");
         if (!sel) return;
@@ -887,15 +940,39 @@
             return;
         }
 
+        // Группы по целям. Каталог — это 141 строка подряд, и в нём не видно,
+        // что стратегия про YouTube, а что про Discord: приходилось читать
+        // каждое имя. Группы собираем одним проходом, чтобы порядок внутри
+        // каждой остался прежним (рекомендованные — там, где их поставил
+        // каталог, а не пересортированы по алфавиту).
+        var groups = [
+            { id: "video", title: t("YouTube и видео"), items: [] },
+            { id: "discord", title: t("Discord"), items: [] },
+            { id: "general", title: t("Общий обход"), items: [] }
+        ];
+
         items.forEach(function (s) {
-            var opt = document.createElement("option");
-            opt.value = s.id;
-            var label = s.name;
-            if (s.recommended) label = "★ " + label;
-            if (s.custom) label += " (своя)";
-            if (s.note) label += "  —  " + s.note;
-            opt.textContent = label;
-            sel.appendChild(opt);
+            var where = sectionOf(s);
+
+            for (var g = 0; g < groups.length; g++) {
+                if (groups[g].id !== where) continue;
+                groups[g].items.push(s);
+                break;
+            }
+        });
+
+        groups.forEach(function (group) {
+            // Пустой optgroup — это заголовок, под которым ничего нет.
+            if (group.items.length === 0) return;
+
+            var box = document.createElement("optgroup");
+            box.label = group.title;
+
+            group.items.forEach(function (s) {
+                box.appendChild(strategyOption(s));
+            });
+
+            sel.appendChild(box);
         });
 
         // Раньше здесь стояло `sel.value = current` без проверки: если такого
@@ -920,6 +997,139 @@
         if (toggleRow) {
             toggleRow.style.display =
                 (state.engineKind === "v2") ? "" : "none";
+        }
+    }
+
+    /**
+     * Карточка «YouTube и Discord»: узкие секции каталога.
+     *
+     * Секция трогает только свои домены (свой hostlist), поэтому выбор в ней —
+     * это НЕ «включить обход». Именно поэтому предупреждение стоит в самой
+     * карточке: человек, который ждал «интернет заработал», иначе решит, что
+     * обход не работает.
+     *
+     * Секции приходят из ядра (`strategy.list` → `sections`), а не собираются
+     * здесь: правило отбора одно и живёт в C#, где его проверяет selftest.
+     */
+    function renderSections(sections, items) {
+        var card = document.getElementById("card-sections");
+        var list = document.getElementById("sections-list");
+        if (!card || !list) return;
+
+        list.innerHTML = "";
+
+        // Нет файла секций — нет и карточки. Пустая рамка с заголовком читается
+        // как «секции сломались», хотя их просто нет в поставке.
+        if (!sections || sections.length === 0) {
+            card.style.display = "none";
+            return;
+        }
+
+        // Карта id → стратегия: в секции лежат только id, и без карты список
+        // назывался бы «stressozz.Yv01» вместо человеческого имени.
+        var byId = {};
+        (items || []).forEach(function (s) { byId[s.id] = s; });
+
+        sections.forEach(function (sec) {
+            var block = document.createElement("div");
+
+            var head = document.createElement("div");
+            head.className = "row";
+
+            var left = document.createElement("div");
+
+            var title = document.createElement("div");
+            title.className = "row-label";
+            title.textContent = sec.title || sec.id;
+            left.appendChild(title);
+
+            var count = document.createElement("div");
+            count.className = "row-hint";
+            count.textContent = tf("стратегий: {0}", sec.count || 0);
+            left.appendChild(count);
+
+            head.appendChild(left);
+
+            var actions = document.createElement("div");
+            actions.style.cssText = "display:flex;gap:8px;align-items:center";
+
+            var select = null;
+
+            // Ноль стратегий — это не «пустой список», а объяснение: у чужого
+            // движка note говорит, под какой движок секция собрана. Кнопка без
+            // единого пункта выглядела бы как рабочая.
+            if ((sec.count || 0) > 0) {
+                select = document.createElement("select");
+                select.style.minWidth = "220px";
+                select.setAttribute("data-section-id", sec.id || "");
+
+                (sec.ids || []).forEach(function (id) {
+                    var item = byId[id];
+
+                    if (item) {
+                        select.appendChild(strategyOption(item));
+                        return;
+                    }
+
+                    // id есть, а стратегии в присланном списке нет (её скрыл
+                    // фильтр движка). Показываем сам id: пропущенный пункт
+                    // сдвинул бы выбор на соседний, и «Выбрать» отправил бы
+                    // не ту стратегию.
+                    var only = document.createElement("option");
+                    only.value = id;
+                    only.textContent = id;
+                    select.appendChild(only);
+                });
+
+                var pick = document.createElement("button");
+                pick.className = "btn primary";
+                pick.type = "button";
+                pick.textContent = t("Выбрать");
+
+                // Значение читается в момент нажатия: если запомнить его при
+                // отрисовке, выбор в соседней секции отправлял бы не то, что
+                // человек видит на экране.
+                pick.addEventListener("click", function () {
+                    if (!select.value) return;
+                    send("strategy.select", { id: select.value });
+                });
+
+                actions.appendChild(select);
+                actions.appendChild(pick);
+            }
+
+            head.appendChild(actions);
+            block.appendChild(head);
+
+            if (sec.note) {
+                var note = document.createElement("div");
+                note.className = "row-hint";
+                note.style.paddingBottom = "9px";
+                note.textContent = sec.note;
+                block.appendChild(note);
+            }
+
+            list.appendChild(block);
+        });
+
+        card.style.display = "";
+
+        // В карточке должно стоять то, что выбрано на самом деле: иначе первый
+        // пункт секции читается как текущий выбор.
+        syncSectionSelects(state.strategyId);
+    }
+
+    /// Показать в списках секций ту стратегию, которая выбрана сейчас.
+    function syncSectionSelects(id) {
+        var list = document.getElementById("sections-list");
+        if (!list || !id) return;
+
+        var selects = list.querySelectorAll("select[data-section-id]");
+
+        for (var i = 0; i < selects.length; i++) {
+            // Только если такая стратегия в секции есть: без проверки select
+            // молча ставит ПЕРВЫЙ пункт, и карточка врёт о текущем выборе.
+            if (hasOption(selects[i], id)) selects[i].value = id;
         }
     }
 
@@ -1580,6 +1790,11 @@
     }
 
     var strategyItems = [];
+
+    // Последние узкие секции (YouTube / Discord). Хранятся, чтобы пересобрать
+    // карточку при смене языка: её подписи и счётчики строятся в момент
+    // отрисовки, а translateDom переводит только текстовые узлы разметки.
+    var strategySections = [];
 
     // ------------------------------------------------------------ служба
 
@@ -4825,7 +5040,12 @@
 
             case "strategies":
                 strategyItems = msg.items || [];
+                strategySections = msg.sections || [];
                 renderStrategies(strategyItems);
+
+                // Узкие секции (YouTube / Discord) приходят тем же сообщением:
+                // отдельное действие моста ради карточки не нужно.
+                renderSections(strategySections, strategyItems);
                 break;
 
             case "strategy.imported":
@@ -5302,6 +5522,9 @@
         dangerConfirm: dangerConfirm,
         // список стратегий: проверяется «не слетел ли выбор при перестройке»
         renderStrategies: renderStrategies,
+        // узкие секции: проверяется, что при пустом списке карточка скрыта
+        renderSections: renderSections,
+        sectionOf: sectionOf,
         renderState: renderState,
         // Свои стратегии: импорт/экспорт/подбор фейка. Нужны для проверки в браузере:
         // без моста эти ветки иначе не запустить вовсе, и «кнопка молчит» не поймать.

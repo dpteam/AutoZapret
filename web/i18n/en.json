@@ -440,5 +440,11 @@
   "Не больше переключений в час": "At most switches per hour",
   "Защита от «прыгающей» сети. 0 — без потолка": "Protection against a flapping network. 0 — no limit",
   "Целей для вывода, минимум": "Minimum targets for a verdict",
-  "При одной-двух целях «не работает» — это лотерея. Набор добирается встроенными целями до этого числа": "With one or two targets "
+  "При одной-двух целях «не работает» — это лотерея. Набор добирается встроенными целями до этого числа": "With one or two targets ",
+  "YouTube и Discord": "YouTube and Discord",
+  "Это не общий обход, а узкий — только перечисленные домены. Для всего остального используйте общий список": "This is not a general bypass but a narrow one — only the listed domains. Use the general list for everything else",
+  "YouTube и видео": "YouTube and video",
+  "Общий обход": "General bypass",
+  "стратегий: {0}": "strategies: {0}",
+  "Выбрать": "Select"
 }

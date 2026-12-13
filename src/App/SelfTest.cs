@@ -4434,6 +4434,9 @@ namespace AutoZapret.App
             // mods.* — игровые моды peshk0v/Zapret-Mods (Dota, Minecraft, EA,
             // shizapret), ganwo.* — набор DNS GANWO (форк Flowseal с ALT14/ALT15
             // и профилями под Steam). Другая школа, те же флаги winws.
+            // youtube.* — наши собственные узкие профили под googlevideo (QUIC),
+            // которых нет ни в одном чужом наборе; префикс честно говорит, что
+            // это не набор автора, а наша секция.
             //
             // Свои стратегии (custom.*, shared.*) сюда НЕ входят: они живут в
             // том же хранилище и с тем же движком, но их id выбирает человек
@@ -4446,7 +4449,8 @@ namespace AutoZapret.App
                 s.Id.StartsWith("flowseal.", StringComparison.Ordinal) ||
                 s.Id.StartsWith("stressozz.", StringComparison.Ordinal) ||
                 s.Id.StartsWith("mods.", StringComparison.Ordinal) ||
-                s.Id.StartsWith("ganwo.", StringComparison.Ordinal));
+                s.Id.StartsWith("ganwo.", StringComparison.Ordinal) ||
+                s.Id.StartsWith("youtube.", StringComparison.Ordinal));
             bool v2IdsOk = v2Sets.TrueForAll(s => s.Id.StartsWith("zapret2.", StringComparison.Ordinal));
 
             Check("стратегии: id v1 с префиксом автора набора", v1IdsOk, "ok");
@@ -4461,6 +4465,7 @@ namespace AutoZapret.App
                 if (s.Custom &&
                     (s.Id.StartsWith("flowseal.", StringComparison.Ordinal) ||
                      s.Id.StartsWith("stressozz.", StringComparison.Ordinal) ||
+                     s.Id.StartsWith("youtube.", StringComparison.Ordinal) ||
                      s.Id.StartsWith("zapret2.", StringComparison.Ordinal)))
                     impostors++;
 
