@@ -43,7 +43,9 @@ GUI «всё-в-одном» для обхода DPI на Windows:
 ### Конфиги и стратегии
 
 - https://github.com/Flowseal/zapret-discord-youtube — **оба каталога**: 22 стратегии v1
-  (ветка до тега `1.10.4`) и **26 стратегий v2** на `winws2` (ветка `main`, с 2.0.0-rc2)
+  (ветка до тега `1.10.4`) и **27 стратегий v2** на `winws2` (тег `2.0.0`; 24 из них —
+  `.bat` набора, ещё 3 — режимы `youtube_ws` из `service.bat`, которых отдельными
+  файлами нет)
 - https://github.com/SnAnVl/zapret-discord-youtube/tree/zapret2 — старый форк zapret2;
   источником v2 больше не является (отстал от Flowseal и не знает блобов `quic_google2/3`)
 - https://github.com/StressOzz/Zapret-Manager — каталог v1-v10, Yv01-Yv33, Dv1-Dv17, Gv1-Gv4 + автоподбор
