@@ -735,8 +735,14 @@
         }
 
         // стратегия
+        //
+        // hasOption обязателен: присваивание value при отсутствии такого пункта
+        // молча ставит ПЕРВЫЙ. Без проверки выбрана стратегия v1 при движке v2,
+        // которой в списке нет, и список уезжает на первый пункт — «Выбрать»
+        // начинает врать. В renderStrategies эта защита уже была, здесь нет.
         var sel = document.getElementById("strategy-select");
-        if (sel && s.strategyId && sel.value !== s.strategyId) sel.value = s.strategyId;
+        if (sel && s.strategyId && sel.value !== s.strategyId && hasOption(sel, s.strategyId))
+            sel.value = s.strategyId;
 
         // Списки внутри карточек секций показывают то же, что выбрано сейчас:
         // иначе первый пункт секции читается как текущий выбор.
@@ -1725,7 +1731,9 @@
         return String(s)
             .replace(/&/g, "&amp;")
             .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;");
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
     }
 
     function renderLogs() {
@@ -2126,8 +2134,6 @@
             send("relay.test", { relay: value });
         });
 
-        bindSwitch("set-simple-mode", "simpleMode");
-
         var theme = document.getElementById("set-theme");
         if (theme) theme.addEventListener("change", function () {
             // применяем сразу, не дожидаясь ответа ядра: переключение темы —
@@ -2136,11 +2142,22 @@
             queueSave({ theme: theme.value });
         });
 
-        // простой режим должен переключаться сразу, а не после round-trip
+        // Простой режим: один слушатель, а не два.
+        //
+        // Раньше здесь был bindSwitch (он переключает класс «on» и сохраняет)
+        // и ВТОРОЙ слушатель на тот же клик, который звал
+        // applySimpleMode(!contains("on")). Но первый уже переключил класс —
+        // то есть второй применял ПРОТИВОПОЛОЖНОЕ только что установленному:
+        // включил простой режим — все настройки развернулись. До round-trip
+        // (~300 мс) состояние было инвертировано.
         var simple = document.getElementById("set-simple-mode");
         if (simple) simple.addEventListener("click", function () {
-            applySimpleMode(!simple.classList.contains("on"));
+            var next = !simple.classList.contains("on");
+            simple.classList.toggle("on", next);
+            applySimpleMode(next);
+            queueSave({ simpleMode: next });
         });
+
         bindSwitch("set-auto-start", "autoStart");
         bindSwitch("set-reconnect", "reconnectOnStrategy");
         bindSwitch("set-minimize-to-tray", "minimizeToTray");
@@ -2840,10 +2857,10 @@
             div.innerHTML =
                 '<span class="badge ' + (p.active ? "ok" : (p.enabled ? "" : "warn")) + '">' +
                 (p.active ? "ON" : (p.enabled ? "·" : "—")) + '</span>' +
-                '<span class="name">' + p.name + '</span>' +
-                '<span class="verdict">' + (changes.length ? changes.join(", ") : "ничего не меняет") +
+                '<span class="name">' + escapeHtml(p.name) + '</span>' +
+                '<span class="verdict">' + escapeHtml(changes.length ? changes.join(", ") : "ничего не меняет") +
                 (state ? " · " + state : "") + '</span>' +
-                '<span class="detail">' + (p.processes || []).join(", ") + '</span>';
+                '<span class="detail">' + escapeHtml((p.processes || []).join(", ")) + '</span>';
 
             div.style.cursor = "pointer";
             div.title = p.enabled ? "Нажмите, чтобы выключить" : "Нажмите, чтобы включить";
@@ -3206,14 +3223,14 @@
 
             var mark = s.okCount === s.total ? "🟢" : (s.okCount > 0 ? "🟡" : "🔴");
             var failed = (s.failed && s.failed.length > 0)
-                ? '<div class="detail">не прошло: ' + s.failed.join(", ") + "</div>" : "";
+                ? '<div class="detail">не прошло: ' + escapeHtml(s.failed.join(", ")) + "</div>" : "";
             var breakdown = s.breakdown
-                ? '<div class="detail">' + s.breakdown + "</div>" : "";
+                ? '<div class="detail">' + escapeHtml(s.breakdown) + "</div>" : "";
 
             // почему не пробило: таймаут, DNS, TLS, сброс.
             // «0/4» без причины заставляет перебирать стратегии бесконечно.
             var reasons = (s.reasons && s.okCount === 0)
-                ? '<div class="detail">почему: ' + s.reasons + "</div>" : "";
+                ? '<div class="detail">почему: ' + escapeHtml(s.reasons) + "</div>" : "";
 
             // Подтверждение победителя: «проверена ещё раз 2 из 3».
             //
@@ -3239,7 +3256,7 @@
 
             tr.innerHTML =
                 "<td>" + mark + "</td>" +
-                "<td>" + s.name + failed + reasons + breakdown + confirm + "</td>" +
+                "<td>" + escapeHtml(s.name) + failed + reasons + breakdown + confirm + "</td>" +
                 "<td>" + s.okCount + "/" + s.total + "</td>" +
                 "<td>" + (s.okCount > 0 ? s.avgMs + " ms" : "—") + "</td>" +
                 "<td class=\"" + scoreCls + "\"><b>" + (s.score || 0) + "</b></td>";
@@ -3428,9 +3445,9 @@
             div.className = "diag-row";
             var badge = p.valid ? "ok" : "bad";
             div.innerHTML =
-                '<span class="badge ' + badge + '">' + (p.valid ? p.kind : "✕") + '</span>' +
-                '<span class="name">' + p.file + '</span>' +
-                '<span class="verdict">' + (p.valid ? (p.sni || "—") : p.reason) + '</span>' +
+                '<span class="badge ' + badge + '">' + escapeHtml(p.valid ? p.kind : "✕") + '</span>' +
+                '<span class="name">' + escapeHtml(p.file) + '</span>' +
+                '<span class="verdict">' + escapeHtml(p.valid ? (p.sni || "—") : p.reason) + '</span>' +
                 '<span class="detail">' + p.size + " б</span>";
             list.appendChild(div);
         });
@@ -3608,7 +3625,9 @@
             sel.appendChild(opt);
         });
 
-        if (current) sel.value = current;
+        // hasOption: если прежнего id в новом каталоге нет, присваивание
+        // молча поставит ПЕРВЫЙ пункт — та же грабля, что и в списке стратегий.
+        if (current && hasOption(sel, current)) sel.value = current;
         else if (sel.options.length > 0) sel.value = sel.options[0].value;
 
         // в подписи — сколько вшито в поставку: человек должен знать, что
@@ -4240,18 +4259,18 @@
             row.className = "fix-row";
 
             row.innerHTML =
-                '<input type="checkbox" data-fix-id="' + f.id + '"' +
+                '<input type="checkbox" data-fix-id="' + escapeHtml(f.id) + '"' +
                     ' data-careful="' + (f.careful ? "1" : "0") + '"' +
-                    ' data-fix-name="' + String(f.name || "").replace(/"/g, "&quot;") + '">' +
+                    ' data-fix-name="' + escapeHtml(f.name || "") + '">' +
                 '<span class="fix-body">' +
                     '<span class="fix-head">' +
-                        '<span class="fix-name">' + f.name + '</span>' +
-                        '<span class="badge">' + badge + '</span>' +
+                        '<span class="fix-name">' + escapeHtml(f.name) + '</span>' +
+                        '<span class="badge">' + escapeHtml(badge) + '</span>' +
                         ownBadge +
                         count +
                         (f.careful ? '<span class="badge warn">блокировки</span>' : '') +
                     '</span>' +
-                    (f.note ? '<span class="fix-note">' + f.note + '</span>' : '') +
+                    (f.note ? '<span class="fix-note">' + escapeHtml(f.note) + '</span>' : '') +
                 '</span>';
 
             // Свой набор можно удалить прямо здесь: он живёт отдельным файлом,
@@ -5441,6 +5460,22 @@
                     setTuneRunning(false);
                     text("custom-strategies-status", "Подбор прерван ошибкой: " + (msg.message || ""));
                 }
+
+                // Три кнопки, у которых НЕТ своего терминального render:
+                // diag.netcap, diag.explain, own.compare. При исключении в
+                // RunDiag ядро шлёт только этот тост, а их renderNetCap /
+                // renderExplain / renderCompare не вызываются — кнопка навсегда
+                // остаётся disabled («Слушаю…», «Сравниваю…»).
+                setDiagBusy(false, "");
+
+                [
+                    ["btn-diag-netcap", "Слушать 8 с"],
+                    ["btn-diag-explain", "Объяснить выбранную"],
+                    ["btn-own-compare", "Сравнить"]
+                ].forEach(function (pair) {
+                    var el = document.getElementById(pair[0]);
+                    if (el) { el.disabled = false; el.textContent = pair[1]; }
+                });
 
                 // Ошибка должна быть видна, а не только в консоли: у неё не
                 // всегда есть свой блок на странице (например, ответ на

@@ -765,7 +765,7 @@ namespace AutoZapret.Zapret
 
             string all = string.Join(" ", s.Profiles.ConvertAll(p => string.Join(" ", p.Args)).ToArray());
 
-            if (s.Engine == "v2")
+            if (string.Equals(s.Engine, "v2", StringComparison.OrdinalIgnoreCase))
             {
                 // v2: техника спрятана в --lua-desync=func:arg
                 List<string> techniques = new List<string>();

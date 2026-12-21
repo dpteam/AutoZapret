@@ -297,6 +297,13 @@ namespace AutoZapret.Core
             object v;
             if (!map.TryGetValue(key, out v) || v == null) return def;
             if (v is bool) return (bool)v;
+
+            // Числа: правка руками `"autoStart": 1` раньше молча терялась —
+            // возвращалось значение по умолчанию. Ненулевое число = true,
+            // как в любом JSON-подобном конфиге.
+            if (v is long) return (long)v != 0;
+            if (v is double) return (double)v != 0;
+
             string s = v as string;
             if (s != null)
             {

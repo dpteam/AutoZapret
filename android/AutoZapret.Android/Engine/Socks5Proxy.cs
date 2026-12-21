@@ -519,6 +519,34 @@ namespace AutoZapret.Android.Engine
                     return;
                 }
 
+                // TCP к нашему собственному mapdns-адресу — ОТКАЗ СРАЗУ.
+                //
+                // mapdns (`HevTunnel.MapDnsAddress`) отвечает только по UDP 53.
+                // Но этот же адрес отдан системе как DNS-сервер
+                // (`AddDnsServer`), и при «Приватном DNS = automatic» Android
+                // пробует DNS-over-TLS — TCP 853 к тому же адресу, — а при
+                // недоступности UDP и обычный TCP-DNS (53).
+                //
+                // Раньше такой коннект шёл в движок как обычный сайт:
+                // `ConnectUpstream` → byedpi → `connect timed out` и сессия
+                // висела до 30 секунд, а ОС всё это время ждала ответа прежде
+                // чем перейти на UDP 53. В журнале это выглядело так:
+                //   byedpi: connect: Connection timed out (addr=10.10.10.11)
+                //   движок отказал в CONNECT
+                // Воспроизведено на эмуляторе Android 16, но случай общий:
+                // на телефоне с тем же «automatic» будет то же самое.
+                //
+                // Отвечаем «host unreachable» мгновенно: для ОС это сигнал
+                // «DoT тут нет» и она сразу уходит на UDP 53, где mapdns
+                // уже отвечает. Легального TCP-трафика на этот адрес не бывает:
+                // он живёт только внутри нашего же туннеля.
+                if (command == 1 && IsOwnDnsAddress(host))
+                {
+                    Reply(fromClient, 4);   // host unreachable
+                    Say("TCP к DNS-адресу " + host + ":" + port + " — отказ сразу (mapdns слушает только UDP 53)");
+                    return;
+                }
+
                 string connectError = null;
 
                 // Переразбор адреса по SNI (см. блок констант выше).
@@ -1522,6 +1550,26 @@ namespace AutoZapret.Android.Engine
         {
             return port == 443 || port == 8443 || port == 2053 ||
                    port == 2083 || port == 2087 || port == 2096;
+        }
+
+        /// <summary>
+        /// Это адрес, на котором hev отвечает как DNS (`mapdns.address`)?
+        ///
+        /// Нужен, чтобы отказывать мгновенно на любой TCP к нему: mapdns
+        /// слушает только UDP 53, а система вправе попробовать туда DoT
+        /// (TCP 853) или TCP-DNS (53). Синоним `ZapretVpnService.DnsAddress`
+        /// держать здесь нельзя — единственный источник это
+        /// <see cref="HevTunnel.MapDnsAddress"/>.
+        /// </summary>
+        private static bool IsOwnDnsAddress(string host)
+        {
+            IPAddress ip;
+            if (!IPAddress.TryParse(host, out ip)) return false;
+
+            IPAddress dns;
+            if (!IPAddress.TryParse(HevTunnel.MapDnsAddress, out dns)) return false;
+
+            return ip.Equals(dns);
         }
 
         /// <summary>

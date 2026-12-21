@@ -98,8 +98,12 @@ namespace AutoZapret.Orchestrator
         /// <summary>Сэмпл из Beta(a, b) через два Gamma.</summary>
         public double Sample(double alpha, double beta)
         {
-            if (alpha <= 0) alpha = 1;
-            if (beta <= 0) beta = 1;
+            // NaN — не «положительное»: `NaN <= 0` ложно, поэтому раньше NaN
+            // проходил защиту, а `SampleGamma(NaN)` уходил в вечный while с
+            // NaN-условиями. Отсюда — зависший поток автопилота навсегда,
+            // если в scores.json попал NaN (GetDouble разбирает строку "NaN").
+            if (double.IsNaN(alpha) || double.IsInfinity(alpha) || alpha <= 0) alpha = 1;
+            if (double.IsNaN(beta) || double.IsInfinity(beta) || beta <= 0) beta = 1;
 
             double x = SampleGamma(alpha);
             double y = SampleGamma(beta);

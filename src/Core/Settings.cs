@@ -604,6 +604,19 @@ namespace AutoZapret.Core
             HttpProxyPrevHttp = (HttpProxyPrevHttp ?? "").Trim();
             HttpProxyPrevNoProxy = (HttpProxyPrevNoProxy ?? "").Trim();
 
+            // Пороги автопилота. Приходят из старого файла или правки руками,
+            // поэтому в Normalize, а не только при применении в AppHost:
+            // отрицательная пауза превращала бы проверку «прошло N минут» в
+            // всегда-истину, а MinTargets=0 — в «вывод по нулю целей».
+            if (AutoPilotCooldownMinutes < 0) AutoPilotCooldownMinutes = 0;
+            if (AutoPilotCooldownMinutes > 1440) AutoPilotCooldownMinutes = 1440;
+
+            if (AutoPilotMaxPerHour < 0) AutoPilotMaxPerHour = 0;
+            if (AutoPilotMaxPerHour > 60) AutoPilotMaxPerHour = 60;
+
+            if (AutoPilotMinTargets < 1) AutoPilotMinTargets = 1;
+            if (AutoPilotMinTargets > 10) AutoPilotMinTargets = 10;
+
             if (string.IsNullOrEmpty(EngineVersion)) EngineVersion = "";
         }
 

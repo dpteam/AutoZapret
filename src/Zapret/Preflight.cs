@@ -99,6 +99,23 @@ namespace AutoZapret.Zapret
             // ---- 2. файлы, без которых winws не стартует
             string bin = Paths.EngineBinDir;
 
+            // Дотянуть fake-DHT из assets\fakes в engine\bin, если движок без него.
+            //
+            // `BuildArguments` подставляет `${BIN}/dht_find_node.bin` ВСЕГДА и
+            // честно не зависит от диска (так задумано: иначе аргументы
+            // различались бы на машине разработчика и на чистом клоне). Но
+            // «детерминированные аргументы» требуют, чтобы файл появился до
+            // проверки — иначе Preflight бьёт блокером «нет файла фейка» на
+            // каждый Discord-L7-профиль. Раньше `EnsureFakeDht()` звалась
+            // только из selftest, и на свежей установке бандла без файла это
+            // было бы «стратегия есть, а запустить нечем».
+            //
+            // Для v2 файл не нужен: там фейк задаётся блобом.
+            if (kind == EngineKind.V1)
+            {
+                try { L7Filter.EnsureFakeDht(); } catch { }
+            }
+
             string exeName = kind == EngineKind.V2 ? "winws2.exe" : "winws.exe";
             RequireFile(problems, bin, exeName, "нет исполняемого файла движка");
             RequireFile(problems, bin, "WinDivert64.sys", "нет драйвера — обход не сможет перехватывать пакеты");

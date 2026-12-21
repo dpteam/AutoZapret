@@ -160,10 +160,16 @@ namespace AutoZapret.Lists
                     else v6 = true;
                 }
 
-                if (pair.Value.Count > 1) report.DuplicateHosts++;
+                // Дубли считаются по одному семейству: один host с IPv4 и IPv6 —
+                // это двухстек, а не дубль (AGENTS: «IPv4 и IPv6 одного имени —
+                // не конфликт»). Раньше `Count > 1` засчитывал и двухстек, и
+                // счётчик «дублей» в отчёте врал.
+                bool v4Dup = CountFamily(pair.Value, true) > 1;
+                bool v6Dup = CountFamily(pair.Value, false) > 1;
 
-                bool conflict = (v4 && v4 && pair.Value.Count > 1 && CountFamily(pair.Value, true) > 1) ||
-                                (v6 && CountFamily(pair.Value, false) > 1);
+                if (v4Dup || v6Dup) report.DuplicateHosts++;
+
+                bool conflict = (v4 && v4Dup) || (v6 && v6Dup);
 
                 if (!conflict) continue;
 

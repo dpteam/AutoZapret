@@ -178,7 +178,11 @@ namespace AutoZapret.Zapret
                 return 0;
             }
 
-            int idFormat = Json.GetInt(root, "idFormat", IdFormat);
+            // Дефолт 0, как в Load и StrategySections.Load: файл без idFormat —
+            // это файл старого формата, а не «текущий». Раньше дефолт был
+            // IdFormat, и файл без ключа проходил проверку, хотя мог быть от
+            // другой версии парсера.
+            int idFormat = Json.GetInt(root, "idFormat", 0);
 
             if (idFormat != IdFormat)
             {

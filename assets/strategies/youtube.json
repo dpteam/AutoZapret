@@ -6,7 +6,7 @@
     {
       "id": "youtube",
       "title": "YouTube",
-      "note": "46 стратегий каталога имеют цель youtube (stressozz.Yv01–Yv35 и stressozz.gVideo1–gVideo11). В curated отобраны 8 разных техник, у пяти есть перекрытие seq (--dpi-desync-split-seqovl). Узкий список доменов — ${LISTS}/list-youtube.txt.",
+      "note": "50 стратегий каталога имеют цель youtube: 46 stressozz (stressozz.Yv01–Yv35 и stressozz.gVideo1–gVideo11) и 4 своих QUIC-профиля (youtube.quic-*). В curated отобраны 8 разных техник, у пяти есть перекрытие seq (--dpi-desync-split-seqovl). Узкий список доменов — ${LISTS}/list-youtube.txt.",
       "engine": "v1",
       "targets": ["youtube"],
       "include": { "targets": ["youtube"], "excludeTargets": ["games", "general"] },

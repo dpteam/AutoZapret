@@ -137,6 +137,25 @@ namespace AutoZapret.Orchestrator
         private DateTime _lastSwitchAt = DateTime.MinValue;
         private readonly List<DateTime> _switchLog = new List<DateTime>();
 
+        /// <summary>
+        /// Номер запуска потока. Растёт при каждом `Start`.
+        ///
+        /// ЗАЧЕМ. `Stop()` ждёт поток только `Join(3000)`, а проба может идти
+        /// 8–16 секунд (6 целей × таймаут 8 с / 4 потока). Если человека
+        /// выключил обход посреди пробы, старый поток досчитывает её и,
+        /// не проверив ничего, идёт переключать стратегию — `ApplySwitch`
+        /// вызывает `Starter(next)` и **сам заново поднимает движок** через
+        /// 5–10 секунд после выключения, да ещё и переписывает
+        /// `settings.StrategyId`. При быстром повторном `Start` (auto.toggle
+        /// off→on) поверх живого старого потока появлялся второй `Loop`.
+        ///
+        /// Теперь у каждого запуска свой номер и свой `CancellationTokenSource`:
+        /// после отмены поток не регистрирует пробу и не переключает стратегию.
+        /// </summary>
+        private int _runEpoch;
+
+        private CancellationTokenSource _runCts;
+
         /// <summary>Цели последнего цикла — чтобы проверить стратегию сразу после переключения.</summary>
         private List<ProbeTarget> _probeTargets;
 
@@ -225,7 +244,20 @@ namespace AutoZapret.Orchestrator
                 // событие сети сразу после старта выглядело бы как смена сети.
                 _seenGeneration = _net.CurrentGeneration;
 
-                thread = new Thread(Loop)
+                // Новый запуск — новый номер и новый токен. Старый поток (если
+                // он ещё жив после таймаута Join) видит чужой номер и токен и
+                // молча выходит, ничего не трогая.
+                _runEpoch++;
+
+                int epoch = _runEpoch;
+
+                try { if (_runCts != null) _runCts.Dispose(); } catch { }
+
+                _runCts = new CancellationTokenSource();
+
+                CancellationToken token = _runCts.Token;
+
+                thread = new Thread(() => Loop(epoch, token))
                 {
                     IsBackground = true,
                     Name = "auto-pilot"
@@ -249,6 +281,7 @@ namespace AutoZapret.Orchestrator
         public void Stop()
         {
             Thread thread;
+            CancellationTokenSource cts;
 
             lock (_gate)
             {
@@ -256,7 +289,18 @@ namespace AutoZapret.Orchestrator
                 _running = false;
                 thread = _thread;
                 _thread = null;
+                cts = _runCts;
+                _runCts = null;
             }
+
+            // ОТМЕНА ПРОБ — до ожидания потока.
+            //
+            // CheckAll принимает токен, поэтому отмена не даёт потоку
+            // досидеть 8–16 секунд на таймаутах, а после пробы поток обязан
+            // увидеть отмену и не идти переключать стратегию. Раньше он
+            // переживал Join(3000), сам вызывал Starter(next) и поднимал
+            // движок после того, как человек его выключил.
+            try { if (cts != null) cts.Cancel(); } catch { }
 
             // Сначала снимаем подписку: NetworkChange — статическое событие, и
             // обработчик, оставшийся после выключения, будил бы остановленный
@@ -270,10 +314,22 @@ namespace AutoZapret.Orchestrator
             // ThreadStateException. Автопилот зовёт Stop() косвенно: через
             // событие «движок остановлен» при своём переключении. Такой вызов
             // должен быть мгновенным и безобидным.
+            bool joined = true;
+
             if (thread != null && thread != Thread.CurrentThread)
             {
-                try { thread.Join(3000); } catch { }
+                try { joined = thread.Join(3000); } catch { joined = false; }
             }
+
+            if (!joined)
+            {
+                // Не притворяемся, что поток умер: с отменой он выйдет сам, но
+                // если нет — это видно в журнале, а не «остановлен» под тишину.
+                Log.Warn("AUTO", "поток автопилота не завершился за 3 с после отмены — " +
+                                 "досиживает, переключать стратегию он уже не будет");
+            }
+
+            try { if (cts != null) cts.Dispose(); } catch { }
 
             try { _store.Save(); } catch { }
 
@@ -344,12 +400,25 @@ namespace AutoZapret.Orchestrator
 
         // ----------------------------------------------------------------- loop
 
-        private void Loop()
+        /// <summary>
+        /// Пора ли потоку действовать: тот ли запуск и не отменён ли он.
+        ///
+        /// `epoch == 0` — прямой вызов `RunOnce` (CLI-проверка), вне потока:
+        /// там проверять нечего.
+        /// </summary>
+        private bool IsCurrentRun(int epoch, CancellationToken token)
+        {
+            if (epoch == 0) return true;
+
+            return _runEpoch == epoch && !token.IsCancellationRequested;
+        }
+
+        private void Loop(int epoch, CancellationToken token)
         {
             // первая проверка — через минуту после включения, чтобы обход успел подняться
             DateTime next = DateTime.Now.AddMinutes(1);
 
-            while (_running)
+            while (_runEpoch == epoch && !token.IsCancellationRequested)
             {
                 try
                 {
@@ -357,7 +426,7 @@ namespace AutoZapret.Orchestrator
                     // может не работать вовсе, и ждать до двух проверок незачем.
                     if (TakeNetworkChange())
                     {
-                        RepickForNetwork();
+                        RepickForNetwork(epoch, token);
                         next = DateTime.Now.AddMinutes(Math.Max(1, CheckIntervalMinutes));
                         lock (_gate) _status.NextCheck = next;
                         continue;
@@ -371,15 +440,27 @@ namespace AutoZapret.Orchestrator
                         continue;
                     }
 
-                    RunCycle();
+                    RunCycle(epoch, token);
 
                     next = DateTime.Now.AddMinutes(Math.Max(1, CheckIntervalMinutes));
                     lock (_gate) _status.NextCheck = next;
                 }
                 catch (Exception ex)
                 {
+                    // Отмена — это не ошибка цикла, а штатный выход.
+                    if (!IsCurrentRun(epoch, token)) break;
+
                     Log.Exception("AUTO", "цикл автопилота", ex);
-                    Thread.Sleep(5000);
+
+                    // Терминальный статус: иначе крайним остаётся «проверяю
+                    // стратегию…» и в интерфейсе это висит до следующего цикла.
+                    SetStatus(AutoPilotState.Failed,
+                        "ошибка цикла автопилота: " + ex.Message, 0);
+
+                    // Ждём с оглядкой на отмену: Thread.Sleep(5000) не
+                    // просыпается по Stop() и держит поток ещё 5 секунд.
+                    for (int i = 0; i < 5 && IsCurrentRun(epoch, token); i++)
+                        _wake.WaitOne(1000);
                 }
             }
         }
@@ -478,7 +559,7 @@ namespace AutoZapret.Orchestrator
         /// Если данных по сети нет или лучшее уже стоит — обычный цикл (проверить
         /// и, при необходимости, переключиться по бандиту).
         /// </summary>
-        private void RepickForNetwork()
+        private void RepickForNetwork(int epoch, CancellationToken token)
         {
             string strategy;
             string network;
@@ -514,7 +595,7 @@ namespace AutoZapret.Orchestrator
             if (string.IsNullOrEmpty(best))
             {
                 Log.Info("AUTO", "по сети " + network + " статистики нет — обычный цикл");
-                RunCycle();
+                RunCycle(epoch, token);
                 return;
             }
 
@@ -522,9 +603,11 @@ namespace AutoZapret.Orchestrator
             {
                 Log.Info("AUTO", "лучшее известное для сети " + network + " уже стоит: " + best +
                                  " — проверяю");
-                RunCycle();
+                RunCycle(epoch, token);
                 return;
             }
+
+            if (!IsCurrentRun(epoch, token)) return;
 
             SetStatus(AutoPilotState.Switching, "сеть сменилась — ставлю лучшее известное: " + best, 0);
 
@@ -532,14 +615,16 @@ namespace AutoZapret.Orchestrator
             // тратит. Иначе два перехода «Wi-Fi → LTE → Wi-Fi» за час съедали
             // потолок, и переключение по деградации блокировалось на 30 минут,
             // хотя причина была совсем другая.
-            ApplySwitch(network, strategy, best, false);
+            ApplySwitch(network, strategy, best, false, token);
 
             try { _store.Save(); } catch { }
         }
 
         /// <summary>Один цикл: проверить, при необходимости переключить.</summary>
-        private void RunCycle()
+        private void RunCycle(int epoch = 0, CancellationToken token = default(CancellationToken))
         {
+            if (!IsCurrentRun(epoch, token)) return;
+
             string strategy;
             string network;
             lock (_gate)
@@ -628,7 +713,30 @@ namespace AutoZapret.Orchestrator
             _probeNetwork = network;
 
             ConnectivityProbe probe = new ConnectivityProbe();
-            ProbeReport report = probe.CheckAll(targets, 8, 4);
+            ProbeReport report = probe.CheckAll(targets, 8, 4, token);
+
+            // Отменили, пока шла проба (человек выключил автопилот/обход):
+            // ни статистику, ни переключение делать нельзя.
+            if (!IsCurrentRun(epoch, token))
+            {
+                Log.Info("AUTO", "проба отменена — результат выбрасываю");
+                return;
+            }
+
+            // СЕТЬ МОГЛА СМЕНИТЬСЯ ЗА ВРЕМЯ ПРОБЫ (8–16 с).
+            //
+            // Отпечаток снят до пробы, а результат писался в статистику той
+            // сети, которая была ДО. Правило проекта — «сеть сменилась во время
+            // пробы → пробу выбросить» — здесь не применялось: данные сети A
+            // загрязнялись замерами сети B.
+            string afterNetwork = NetworkFingerprint.Hash();
+            if (!string.Equals(afterNetwork, network, StringComparison.OrdinalIgnoreCase))
+            {
+                Log.Info("AUTO", "сеть сменилась во время пробы (" + network + " -> " +
+                                 afterNetwork + ") — пробу выбрасываю");
+                lock (_gate) _network = afterNetwork;
+                return;
+            }
 
             // НЕТ СЕТИ ≠ СТРАТЕГИЯ СЛОМАЛАСЬ.
             //
@@ -640,7 +748,7 @@ namespace AutoZapret.Orchestrator
             // Контрольная цель — сайт, который не блокируют и который zapret
             // никогда не трогает. Открылся без обхода, а наши цели нет — значит
             // дело в стратегии. Не открылся и он — сеть.
-            if (report.OkCount == 0 && !HasInternet())
+            if (report.OkCount == 0 && !HasInternet(token))
             {
                 Log.Warn("AUTO", "не пробило ни одной цели, и контрольный сайт тоже недоступен — " +
                                  "это сеть, а не стратегия; не переключаю");
@@ -698,7 +806,7 @@ namespace AutoZapret.Orchestrator
                 return;
             }
 
-            SwitchToBetter(network, strategy, report);
+            SwitchToBetter(network, strategy, report, epoch, token);
             try { _store.Save(); } catch { }
         }
 
@@ -709,7 +817,7 @@ namespace AutoZapret.Orchestrator
         /// Вызывается ТОЛЬКО когда ни одна цель не пробилась, поэтому лишнего
         /// запроса в обычном цикле не делает.
         /// </summary>
-        private static bool HasInternet()
+        private static bool HasInternet(CancellationToken token)
         {
             try
             {
@@ -721,7 +829,7 @@ namespace AutoZapret.Orchestrator
                     new ProbeTarget("control", "https://example.com")
                 };
 
-                ProbeReport report = probe.CheckAll(control, 6, 1);
+                ProbeReport report = probe.CheckAll(control, 6, 1, token);
 
                 return report.OkCount > 0;
             }
@@ -821,7 +929,8 @@ namespace AutoZapret.Orchestrator
             }
         }
 
-        private void SwitchToBetter(string network, string currentStrategy, ProbeReport report)
+        private void SwitchToBetter(string network, string currentStrategy, ProbeReport report,
+                                    int epoch, CancellationToken token)
         {
             // score, а не OkCount: это поле — процент (0..100), а число целей
             // (0..6) интерфейс показывал как «счёт».
@@ -859,14 +968,15 @@ namespace AutoZapret.Orchestrator
                 return;
             }
 
-            ApplySwitch(network, currentStrategy, next);
+            ApplySwitch(network, currentStrategy, next, true, token);
         }
 
         /// <summary>
         /// Перезапустить движок на другой стратегии. Общий путь для «не пробило N раз»
         /// и для «сеть сменилась»: сам перезапуск одинаковый, различается только выбор.
         /// </summary>
-        private void ApplySwitch(string network, string currentStrategy, string next, bool countsBudget = true)
+        private void ApplySwitch(string network, string currentStrategy, string next,
+                                 bool countsBudget = true, CancellationToken token = default(CancellationToken))
         {
             Log.Info("AUTO", "переключаюсь: " + currentStrategy + " -> " + next);
 
@@ -876,8 +986,20 @@ namespace AutoZapret.Orchestrator
 
             try
             {
+                if (token.IsCancellationRequested) return;
+
                 _zapret.Stop();
                 Thread.Sleep(1200);   // ждём выгрузки WinDivert
+
+                // Пока ждали выгрузку, автопилот могли выключить (или человек
+                // сам нажал «Выключить обход»). Тогда НЕ поднимаем движок
+                // заново: именно из-за этого обход «сам включался» через
+                // 5–10 секунд после выключения.
+                if (token.IsCancellationRequested)
+                {
+                    Log.Info("AUTO", "переключение отменено после остановки движка — не запускаю " + next);
+                    return;
+                }
 
                 // Запуск — через хост, если он его дал: там гейт и ветка «свой
                 // движок». Прямой `_zapret.Start` терял оба слоя.
@@ -944,8 +1066,12 @@ namespace AutoZapret.Orchestrator
                     // провалившейся.
                     Thread.Sleep(1500);
 
+                    if (token.IsCancellationRequested) return;
+
                     ConnectivityProbe probe = new ConnectivityProbe();
-                    ProbeReport check = probe.CheckAll(targets, 8, 4);
+                    ProbeReport check = probe.CheckAll(targets, 8, 4, token);
+
+                    if (token.IsCancellationRequested) return;
 
                     int checkScore = (int)Math.Round(check.SuccessRate * 100);
                     bool checkOk = check.SuccessRate >= SuccessThreshold;
