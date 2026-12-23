@@ -111,10 +111,12 @@ namespace AutoZapret.Android.Engine
         /// откатиться на TCP, где разрез уже действует.
         /// </summary>
         public bool BlockQuic = true;
+        public bool YouTubeRules;
 
         public string Describe()
         {
             if (!Enabled) return "без desync";
+            if (YouTubeRules) return DesyncPreset.YouTube.Name;
 
             if (Fake)
             {
@@ -214,6 +216,7 @@ namespace AutoZapret.Android.Engine
     public sealed class Socks5Proxy : IDisposable
     {
         private readonly object _gate = new object();
+        private readonly HashSet<TcpClient> _sessions = new HashSet<TcpClient>();
         private TcpListener _listener;
         private Thread _accept;
         private volatile bool _running;
@@ -233,9 +236,6 @@ namespace AutoZapret.Android.Engine
 
         /// <summary>Сколько ошибок отдачи клиенту видели. Только для ограничения журнала.</summary>
         private long _downErrors;
-
-        /// <summary>Сколько кусков отдали клиенту. Только для ограничения журнала.</summary>
-        private long _downChunks;
 
         /// <summary>Сколько сессий не получили от сервера ни байта.</summary>
         private long _downEmpty;
@@ -397,7 +397,8 @@ namespace AutoZapret.Android.Engine
                     return ex.Message;
                 }
 
-                _accept = new Thread(AcceptLoop)
+                TcpListener listener = _listener;
+                _accept = new Thread(() => AcceptLoop(listener))
                 {
                     IsBackground = true,
                     Name = "socks-accept"
@@ -414,16 +415,22 @@ namespace AutoZapret.Android.Engine
 
         public void Stop()
         {
+            TcpListener listener;
+            TcpClient[] sessions;
             lock (_gate)
             {
-                if (!_running) return;
-
+                if (!_running && _listener == null) return;
                 _running = false;
-
-                try { if (_listener != null) _listener.Stop(); } catch { }
+                listener = _listener;
                 _listener = null;
+                sessions = new TcpClient[_sessions.Count];
+                _sessions.CopyTo(sessions);
+                _sessions.Clear();
             }
 
+            try { listener?.Stop(); } catch { }
+            foreach (TcpClient session in sessions)
+                try { session.Dispose(); } catch { }
             Say("SOCKS5 остановлен");
         }
 
@@ -434,7 +441,7 @@ namespace AutoZapret.Android.Engine
 
         // ------------------------------------------------------------- accept
 
-        private void AcceptLoop()
+        private void AcceptLoop(TcpListener listener)
         {
             while (_running)
             {
@@ -442,13 +449,21 @@ namespace AutoZapret.Android.Engine
 
                 try
                 {
-                    client = _listener.AcceptTcpClient();
+                    client = listener.AcceptTcpClient();
                 }
-                catch
+                // Stop может успеть снять слушатель до входа в AcceptTcpClient.
+                catch (InvalidOperationException) { return; }
+                catch (SocketException ex)
                 {
-                    // Stop() закрывает listener — это штатный выход
-                    return;
+                    if (!_running || listener != _listener) return;
+                    Say("SOCKS5: ошибка приёма " + ex.SocketErrorCode);
+                    Thread.Sleep(100);
+                    continue;
                 }
+
+                bool accepted;
+                lock (_gate) accepted = _running && listener == _listener && _sessions.Add(client);
+                if (!accepted) { client.Dispose(); return; }
 
                 // Диагностика приёма. Без неё «Chrome не открывает сайт» и
                 // «hev не достучался до прокси» неотличимы: в обоих случаях
@@ -456,13 +471,21 @@ namespace AutoZapret.Android.Engine
                 if (Interlocked.Increment(ref _accepted) <= 40)
                     Say("принято соединение от " + SafeEndPoint(client));
 
-                Thread session = new Thread(delegate () { Session(client); })
+                try
                 {
-                    IsBackground = true,
-                    Name = "socks-session"
-                };
-
-                session.Start();
+                    Thread session = new Thread(delegate () { Session(client); })
+                    {
+                        IsBackground = true,
+                        Name = "socks-session"
+                    };
+                    session.Start();
+                }
+                catch (Exception ex)
+                {
+                    lock (_gate) _sessions.Remove(client);
+                    client.Dispose();
+                    Say("SOCKS5: не удалось начать сессию: " + ex.GetType().Name);
+                }
             }
         }
 
@@ -477,8 +500,8 @@ namespace AutoZapret.Android.Engine
             // отсчёта, а переменные из try там не видны.
             string traceHost = null;
             int tracePort = 0;
-            long up0 = 0;
-            long down0 = 0;
+            long uploaded = 0;
+            long downloaded = 0;
             long started = 0;
 
             try
@@ -540,7 +563,7 @@ namespace AutoZapret.Android.Engine
                 // «DoT тут нет» и она сразу уходит на UDP 53, где mapdns
                 // уже отвечает. Легального TCP-трафика на этот адрес не бывает:
                 // он живёт только внутри нашего же туннеля.
-                if (command == 1 && IsOwnDnsAddress(host))
+                if (command == 1 && ProtectFd != null && (port == 53 || port == 853) && IsOwnDnsAddress(host))
                 {
                     Reply(fromClient, 4);   // host unreachable
                     Say("TCP к DNS-адресу " + host + ":" + port + " — отказ сразу (mapdns слушает только UDP 53)");
@@ -604,15 +627,24 @@ namespace AutoZapret.Android.Engine
                     return;
                 }
 
+                // Stop мог закрыть клиента, пока ожидали DNS или CONNECT.
+                lock (_gate)
+                {
+                    if (!_sessions.Contains(client)) return;
+                    _sessions.Add(upstream);
+                }
                 if (!replied) Reply(fromClient, 0);
+
+                // При mapdns адрес уже известен, но hev может передать первую
+                // TLS-запись несколькими частями. Движку нужна вся запись для SNI.
+                if (!replied && Config.YouTubeRules && IsTlsPort(port))
+                    firstBlock = ReadFirstBlock(client, fromClient, out firstLength, out complete, FirstBlockBudgetMs);
 
                 // Учёт по сессии. Без него снаружи видно только «соединения
                 // есть, страница пустая»: непонятно, сессия не открылась,
                 // открылась и умерла на первом байте, или качала мегабайты.
                 traceHost = host;
                 tracePort = port;
-                up0 = Interlocked.Read(ref _bytesUp);
-                down0 = Interlocked.Read(ref _bytesDown);
                 started = Environment.TickCount64;
 
                 NetworkStream toServer = upstream.GetStream();
@@ -623,13 +655,13 @@ namespace AutoZapret.Android.Engine
                 // `firstBlock` непустой, если мы уже прочитали ClientHello
                 // ради SNI. Отправлять его надо ПЕРВЫМ и ровно один раз:
                 // иначе рукопожатие потеряется, и TLS не поднимется.
-                Thread up = new Thread(delegate () { PumpUp(fromClient, upstream, host, firstBlock, firstLength); })
+                Thread up = new Thread(delegate () { PumpUp(fromClient, upstream, host, firstBlock, firstLength, ref uploaded); })
                 {
                     IsBackground = true,
                     Name = "socks-up"
                 };
 
-                Thread down = new Thread(delegate () { PumpDown(toServer, fromClient); })
+                Thread down = new Thread(delegate () { PumpDown(toServer, fromClient, ref downloaded); })
                 {
                     IsBackground = true,
                     Name = "socks-down"
@@ -647,6 +679,11 @@ namespace AutoZapret.Android.Engine
             }
             finally
             {
+                lock (_gate)
+                {
+                    _sessions.Remove(client);
+                    if (upstream != null) _sessions.Remove(upstream);
+                }
                 try { if (upstream != null) upstream.Close(); } catch { }
                 try { client.Close(); } catch { }
 
@@ -655,8 +692,9 @@ namespace AutoZapret.Android.Engine
                 // тридцати сессий дала ноль, а какая — всё остальное.
                 if (traceHost != null)
                 {
-                    long up = Interlocked.Read(ref _bytesUp) - up0;
-                    long down = Interlocked.Read(ref _bytesDown) - down0;
+                    // Параллельные загрузки не должны попадать в счётчики друг друга.
+                    long up = uploaded;
+                    long down = downloaded;
                     long ms = Environment.TickCount64 - started;
 
                     Say("сессия " + traceHost + ":" + tracePort + " → вверх " + up +
@@ -947,8 +985,8 @@ namespace AutoZapret.Android.Engine
 
                     engineUdp = new EngineUdp(Config.ForwardPort, deliver, Say);
 
-                    Say("UDP пойдёт через движок (порт " + Config.ForwardPort +
-                        ", фейков на датаграмму " + Config.UdpFakeCount + ")");
+                    Say("UDP через движок (порт " + Config.ForwardPort +
+                        (Config.BlockQuic ? ", кроме закрытого UDP 443" : "") + ")");
                 }
                 else if (Config.ForwardPort > 0)
                 {
@@ -1046,16 +1084,8 @@ namespace AutoZapret.Android.Engine
                         }
                     }
 
-                    // QUIC — единственный протокол, где наш desync не работает                    // вовсе: мы отдаём датаграммы как есть. Google-сервисы
-                    // пробуют QUIC первыми, поэтому без этого отказа YouTube
-                    // идёт мимо обхода и «не грузится», хотя TCP-путь исправен.
-                    //
-                    // Но это верно ТОЛЬКО без движка. С движком UDP 443 нужно
-                    // отдавать ему: там есть `--udp-fake`, а отказ от QUIC
-                    // заставляет YouTube идти по TCP, где на мобильной сети
-                    // он медленнее. Проверяем это ДО резолва имени, чтобы не
-                    // платить за DoH на каждый отброшенный QUIC-поток.
-                    if (Config.BlockQuic && targetPort == 443 && engineUdp == null)
+                    // «Закрыть QUIC» действует и при запущенном внешнем движке.
+                    if (Config.BlockQuic && targetPort == 443)
                     {
                         if (!_quicBlockedLogged)
                         {
@@ -1080,21 +1110,6 @@ namespace AutoZapret.Android.Engine
                         engineUdp.TrySend(target, targetPort, datagram, offset, payload))
                     {
                         Interlocked.Add(ref _bytesUp, payload);
-                        continue;
-                    }
-
-                    // Движок не взял (IPv6, умер, не открылась ассоциация).
-                    // QUIC в таком случае по-прежнему не пропускаем: пустить
-                    // его напрямую — значит отдать трафик без обхода и вдобавок
-                    // лишить клиента повода откатиться на рабочий TCP.
-                    if (Config.BlockQuic && targetPort == 443)
-                    {
-                        if (!_quicBlockedLogged)
-                        {
-                            _quicBlockedLogged = true;
-                            Say("QUIC (UDP 443) не пропускаем — движок его не взял, приложения уйдут на TCP");
-                        }
-
                         continue;
                     }
 
@@ -1628,6 +1643,7 @@ namespace AutoZapret.Android.Engine
                     length += n;
 
                     // TLS-запись: 5 байт заголовка, длина лежит в 3-4.
+                    if (length < 5 && buffer[0] == 0x16) continue;
                     if (length >= 5 && buffer[0] == 0x16 && buffer[1] == 0x03)
                     {
                         int need = 5 + ((buffer[3] << 8) | buffer[4]);
@@ -2104,15 +2120,14 @@ namespace AutoZapret.Android.Engine
         }
 
         private void PumpUp(NetworkStream fromClient, TcpClient upstream, string host,
-                            byte[] prefetched, int prefetchedLength)
+                            byte[] prefetched, int prefetchedLength, ref long uploaded)
         {
-            NetworkStream toServer = upstream.GetStream();
             byte[] buffer = new byte[32 * 1024];
             bool first = true;
-            int chunk = 0;
 
             try
             {
+                NetworkStream toServer = upstream.GetStream();
                 // Блок, прочитанный ДО соединения (он понадобился для SNI),
                 // отправляем первым. Через SendFirst — значит desync применяется
                 // к нему так же, как к любому первому куску: разрез, фейк,
@@ -2124,6 +2139,7 @@ namespace AutoZapret.Android.Engine
                     SendFirst(upstream.Client, prefetched, prefetchedLength, host);
                     toServer.Flush();
 
+                    uploaded += prefetchedLength;
                     Interlocked.Add(ref _bytesUp, prefetchedLength);
                 }
 
@@ -2131,23 +2147,6 @@ namespace AutoZapret.Android.Engine
                 {
                     int n = fromClient.Read(buffer, 0, buffer.Length);
                     if (n <= 0) break;
-
-                    // Диагностика размера первого куска.
-                    //
-                    // Через внешний движок desync делает byedpi, и ему нужен
-                    // ЦЕЛЫЙ ClientHello в одном write: он ищет TLS-запись и
-                    // подставляет фейк перед ней. Если hev отдаёт ClientHello
-                    // двумя-тремя кусками, движок видит обрывок, TLS не
-                    // распознаёт, фейка нет — и заблокированный сайт висит до
-                    // таймаута, хотя HTTP (который не блокируют) качается
-                    // мегабайтами. Ровно это и наблюдалось в VPN-режиме.
-                    chunk++;
-
-                    if (chunk <= 3)
-                    {
-                        Say("кусок #" + chunk + ": " + n + " Б" +
-                            (n > 0 ? ", начало " + Hex(data: buffer, offset: 0, count: Math.Min(n, 6)) : ""));
-                    }
 
                     if (first)
                     {
@@ -2160,6 +2159,7 @@ namespace AutoZapret.Android.Engine
                     }
 
                     toServer.Flush();
+                    uploaded += n;
                     Interlocked.Add(ref _bytesUp, n);
                 }
             }
@@ -2184,23 +2184,7 @@ namespace AutoZapret.Android.Engine
             }
         }
 
-        /// <summary>Первые байты в hex — чтобы видеть, начинается ли кусок с TLS.</summary>
-        private static string Hex(byte[] data, int offset, int count)
-        {
-            if (data == null || count <= 0) return "";
-
-            System.Text.StringBuilder sb = new System.Text.StringBuilder(count * 3);
-
-            for (int i = 0; i < count && offset + i < data.Length; i++)
-            {
-                if (i > 0) sb.Append(' ');
-                sb.Append(data[offset + i].ToString("x2"));
-            }
-
-            return sb.ToString();
-        }
-
-        private void PumpDown(NetworkStream fromServer, NetworkStream toClient)
+        private void PumpDown(NetworkStream fromServer, NetworkStream toClient, ref long downloaded)
         {
             byte[] buffer = new byte[32 * 1024];
 
@@ -2214,15 +2198,8 @@ namespace AutoZapret.Android.Engine
                     toClient.Write(buffer, 0, n);
                     toClient.Flush();
 
+                    downloaded += n;
                     Interlocked.Add(ref _bytesDown, n);
-
-                    // Диагностика обратного потока. Без неё «вниз 0 Б» при
-                    // «код=0» неотличимо от трёх разных поломок: сервер
-                    // молчит, мы прочитали и потеряли на записи клиенту,
-                    // или клиент уже закрыт.
-                    if (Interlocked.Increment(ref _downChunks) <= 5)
-                        Say("вниз: кусок " + n + " Б, начало " +
-                            Hex(buffer, 0, Math.Min(n, 6)));
                 }
             }
             catch (Exception ex)
@@ -2235,7 +2212,7 @@ namespace AutoZapret.Android.Engine
             }
             finally
             {
-                if (Interlocked.Read(ref _downChunks) == 0 &&
+                if (downloaded == 0 &&
                     Interlocked.Increment(ref _downEmpty) <= 5)
                     Say("вниз: ни одного байта от сервера");
 

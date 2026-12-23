@@ -378,6 +378,7 @@ namespace AutoZapret.Android
                 switch (technique)
                 {
                     case "off": return "без обхода";
+                    case "youtube": return "YouTube";
                     case "split1": return "разрез";
                     case "split2": return "разрез 2";
                     case "multisplit": return "мультиразрез";

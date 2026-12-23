@@ -586,20 +586,9 @@ namespace AutoZapret.Android
                 if (stats.Length > 0) Say("STATE: hev " + stats);
             }
 
-            // Telegram-прокси: состояние и готовая ссылка.
-            //
-            // Ссылку печатаем здесь же, потому что её надо откуда-то взять:
-            // на телефоне нет консоли, а открывать её в Telegram нужно один раз.
-            // Секрет при этом попадает в logcat — это осознанно: logcat читает
-            // только владелец телефона через adb, а без ссылки функцию не
-            // проверить. В интерфейсе секрет по-прежнему скрыт.
+            // Ссылка содержит секрет, поэтому в журнале только состояние и порт.
             Say("STATE: tgproxy=" + (TgProxyHost.IsRunning ? "on" : "off") +
                 ", порт=" + (TgProxyHost.Port > 0 ? TgProxyHost.Port : 0));
-
-            if (TgProxyHost.IsRunning)
-            {
-                Say("STATE: tgproxy link=" + TgProxyHost.BuildLink(context));
-            }
         }
 
         /// <summary>

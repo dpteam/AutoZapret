@@ -42,6 +42,17 @@ namespace AutoZapret.Android.Engine
         /// <summary>TTL фейка. 8 проверено на живой сети.</summary>
         public int FakeTtl = 8;
 
+        // Правила зависят от имени в TLS. Их поддерживает встроенный ciadpi.
+        public bool YouTubeRules;
+
+        public static readonly DesyncPreset YouTube = new DesyncPreset
+        {
+            Id = "youtube",
+            Name = "YouTube · видео и лента",
+            Hint = "Для приложения и сайта YouTube. Включите VPN и оставьте «Закрыть QUIC» включённым. В режиме «Только выбранные» отметьте YouTube или браузер.",
+            YouTubeRules = true
+        };
+
         public static readonly DesyncPreset Off = new DesyncPreset
         {
             Id = "off",
@@ -158,7 +169,7 @@ namespace AutoZapret.Android.Engine
         /// <summary>Порядок в интерфейсе — от мягкого к жёсткому.</summary>
         public static readonly DesyncPreset[] All = new[]
         {
-            Off, Auto, Split1, Split2, MultiSplit, DisorderPreset, OobPreset, DisorderOobPreset,
+            Off, Auto, YouTube, Split1, Split2, MultiSplit, DisorderPreset, OobPreset, DisorderOobPreset,
             FakeTtl8, FakeSplit, FakeDisorder
         };
 
@@ -181,6 +192,8 @@ namespace AutoZapret.Android.Engine
             if (config == null) return;
 
             config.Enabled = Id != Off.Id;
+            config.YouTubeRules = YouTubeRules;
+            config.PositionHint = "";
             config.Positions = Positions;
             config.Disorder = Disorder;
             config.Oob = Oob;

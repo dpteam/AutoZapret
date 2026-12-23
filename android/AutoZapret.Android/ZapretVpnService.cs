@@ -764,6 +764,12 @@ namespace AutoZapret.Android
             // наш прокси качает мегабайты.
             StartEngineIfAvailable(prefs, port);
 
+            if (_proxy.Config.YouTubeRules && _proxy.Config.ForwardPort == 0)
+            {
+                AbortStart("Для профиля YouTube нужен встроенный движок. Проверьте журнал запуска.");
+                return;
+            }
+
             // Уровень логов hev задаётся настройкой: при разборе поломок нужен
             // debug, в обычной работе — warn, иначе журнал забивается.
             HevTunnel.LogLevel = prefs.GetString("hev_log", "warn");
@@ -861,6 +867,9 @@ namespace AutoZapret.Android
 
             try { if (_proxy != null) _proxy.Stop(); } catch { }
 
+            try { _tun?.Close(); } catch { }
+            _tun = null;
+            Socks5Proxy.ProtectFd = null;
             _proxy = null;
             Running = null;
             IsRunning = false;
@@ -1132,6 +1141,12 @@ namespace AutoZapret.Android
             // покажет, снялось ли ограничение.
             StartEngineIfAvailable(prefs, port);
 
+            if (_proxy.Config.YouTubeRules && _proxy.Config.ForwardPort == 0)
+            {
+                AbortStart("Для профиля YouTube нужен встроенный движок. Проверьте журнал запуска.");
+                return;
+            }
+
             string error = _proxy.Start();
 
             if (error != null)
@@ -1143,7 +1158,9 @@ namespace AutoZapret.Android
             }
 
             Running = _proxy;
-            IsRunning = true;
+            LastStartProblem = "";
+            // Running сообщает о локальном слушателе, IsRunning — о VPN.
+            IsRunning = false;
 
             LogLine("прокси включён: " + _proxy.Config.Describe() + " на 127.0.0.1:" + _proxy.ActualPort);
 
@@ -1246,6 +1263,9 @@ namespace AutoZapret.Android
 
         private void StopProxyMode()
         {
+            // Запоздалый PROXY_STOP не должен закрывать SOCKS5 работающего VPN.
+            if (_tun != null || _running) { NotifyState(); return; }
+
             // Обхода больше нет — Telegram-прокси не должен ходить в мёртвый
             // SOCKS5, иначе каждое соединение будет ждать таймаут.
             TgProxyHost.UpdateUpstreamSocks("");
@@ -1267,16 +1287,6 @@ namespace AutoZapret.Android
 
             if (stale > 0) LogLine("добито остатков движка: " + stale);
 
-            // Если поднят туннель, сервис НЕ останавливаем: он обслуживает
-            // VPN, а прокси здесь был лишь предыдущим режимом. Иначе остановка
-            // прокси убивает работающий VPN.
-            if (_tun != null)
-            {
-                LogLine("прокси выключен (VPN продолжает работать)");
-                NotifyState();
-                return;
-            }
-
             Running = null;
             IsRunning = false;
 
@@ -1291,8 +1301,8 @@ namespace AutoZapret.Android
         /// Выбрать технику и перенести её в конфигурацию прокси.
         ///
         /// ПОРЯДОК ВАЖЕН И ОДИН НА ВСЁ ПРИЛОЖЕНИЕ:
-        ///   1. автоподбор под текущую сеть (если включён режим «авто»);
-        ///   2. профиль zapret, если человек его выбрал;
+        ///   1. профиль zapret, если человек его выбрал;
+        ///   2. автоподбор под текущую сеть (если включён режим «авто»);
         ///   3. ручная техника.
         ///
         /// Почему это отдельный метод. Раньше порядок был скопирован в двух
@@ -1358,6 +1368,14 @@ namespace AutoZapret.Android
         internal static string EngineArgsFor(DesyncConfig config)
         {
             if (config == null || !config.Enabled) return "";
+
+            // Для видео позиция отсчитывается от конца SNI: длина префикса
+            // rr… меняется у каждого CDN. Для API — внутри метки youtubei.
+            // Последняя пустая группа оставляет остальной трафик без изменений.
+            if (config.YouTubeRules)
+                return "-H :googlevideo.com -d -6+se -An " +
+                       "-H :youtube.com -H :youtubei.googleapis.com -H :youtube.googleapis.com " +
+                       "-H :youtu.be -H :youtube-nocookie.com -d 5+s -An";
 
             StringBuilder args = new StringBuilder();
 
@@ -1470,17 +1488,15 @@ namespace AutoZapret.Android
                     return;
                 }
 
-                // Проверяем движок настоящим соединением — но это только
-                // предупреждение, а не приговор.
-                //
-                // Причина: если техника требует fake, наш движок его выполнить
-                // не может вообще. Откат «на свой» гарантирует провал, тогда
-                // как движок может работать — проба ходит на 1.1.1.1, а он
-                // бывает недоступен по причинам, к движку не относящимся.
-                if (!MainActivity.EngineWorksFor(enginePort))
-                    LogLine("ВНИМАНИЕ: проба движка не прошла, но оставляю его — техника требует fake");
-                else
-                    LogLine("движок проверен: соединение проходит");
+                // OnStartCommand выполняется в главном потоке. Готовность
+                // локального процесса не должна зависеть от запроса к 1.1.1.1.
+                if (!_engine.IsRunning || !NetworkTuner.WaitListening(enginePort, CancellationToken.None) ||
+                    !_engine.IsRunning)
+                {
+                    LogLine("движок не начал слушать локальный порт " + enginePort);
+                    _engine.Stop();
+                    return;
+                }
 
                 _proxy.Config.ForwardPort = enginePort;
                 LogLine("обход через byedpi на 127.0.0.1:" + enginePort);
@@ -1507,6 +1523,7 @@ namespace AutoZapret.Android
         /// </summary>
         internal static bool ShouldUseEngine(ISharedPreferences prefs, DesyncConfig config)
         {
+            if (config != null && config.YouTubeRules) return true;
             string mode = prefs.GetString("engine_mode", "auto");
 
             if (mode == "own") return false;
@@ -1822,6 +1839,7 @@ namespace AutoZapret.Android
                     string before = NetworkBinding.DescribeNetworks(this, _underlying);
 
                     _underlying = next;
+                    Engine.Doh.Clear();
 
                     report = "подложная сеть: " + before + " → " +
                              NetworkBinding.DescribeNetworks(this, next);

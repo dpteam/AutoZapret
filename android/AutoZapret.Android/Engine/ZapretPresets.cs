@@ -67,6 +67,7 @@ namespace AutoZapret.Android.Engine
             if (config == null || !Works) return;
 
             config.Enabled = true;
+            config.YouTubeRules = false;
             config.Positions = Positions;
             config.PositionHint = PositionHint;
             config.Disorder = Disorder;

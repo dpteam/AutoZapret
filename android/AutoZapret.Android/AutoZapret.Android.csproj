@@ -96,6 +96,10 @@
       поведение совпадает с отданным людям.
     -->
     <RunAOTCompilation>false</RunAOTCompilation>
+    <!-- В Release без trimming/AOT используем регистрацию JNI при загрузке.
+         На SDK 36.1.118 статический вариант оставлял MainActivity.n_onCreate
+         без реализации на ARMv7 и ARM64. -->
+    <AndroidEnableMarshalMethods>false</AndroidEnableMarshalMethods>
   </PropertyGroup>
 
   <ItemGroup>

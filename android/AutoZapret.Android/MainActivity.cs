@@ -222,6 +222,7 @@ namespace AutoZapret.Android
                 prefs.GetString("technique", ZapretVpnService.DefaultTechnique)).Id;
 
             _zapretPreset = prefs.GetString("zapret_preset", "");
+            _networkMode = NormalizeMode(prefs.GetString("network_mode", NetworkBinding.ModeAuto));
             _delay = prefs.GetInt("delay", 0);
             _blockQuic = prefs.GetBoolean("block_quic", true);
         }
@@ -620,6 +621,7 @@ namespace AutoZapret.Android
         protected override void OnResume()
         {
             base.OnResume();
+            LoadSettings();
 
             // Экран виден — счётчики нужны. Сразу один тик, чтобы после
             // возврата из фона не ждать секунду на устаревших цифрах.
@@ -835,7 +837,7 @@ namespace AutoZapret.Android
                             // соединениям.
                             if (changed && ZapretVpnService.IsRunning)
                                 PushLog("настройки сохранены: перезапустите VPN, чтобы применить");
-                            else if (changed && _proxy != null && _proxy.IsRunning)
+                            else if (changed && ZapretVpnService.Running != null)
                                 PushLog("настройки сохранены: перезапустите обход, чтобы применить");
                             else if (changed)
                                 PushLog("техника: " + DesyncPreset.ById(_technique).Name +
@@ -1776,6 +1778,9 @@ namespace AutoZapret.Android
             state.Put("delay", _delay);
             state.Put("blockQuic", _blockQuic);
             state.Put("appMode", AppSelection.LoadMode(this));
+            state.Put("vpnScope", AppSelection.DescribeMode(vpn ? ZapretVpnService.AppliedAppMode : AppSelection.LoadMode(this)));
+            state.Put("activeTechnique", active?.Config.Describe() ?? "");
+            state.Put("startProblem", ZapretVpnService.LastStartProblem ?? "");
 
             if (running)
             {

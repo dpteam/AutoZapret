@@ -27,7 +27,7 @@ namespace AutoZapret.Android.Engine
     /// `byedpi: connect: Connection timed out (addr=172.217.116.4)`.
     ///
     /// КАК ЭТО РАБОТАЕТ (протокол взят из byedpi, extend.c:840-889).
-    /// ciadpi при `--protect-path <путь>` на каждый новый сокет:
+    /// ciadpi при `--protect-path` на каждый новый сокет:
     ///   1. открывает unix-сокет по этому пути,
     ///   2. шлёт 1 байт '1' + SCM_RIGHTS с дескриптором сокета,
     ///   3. ждёт 1 байт ответа.
@@ -66,13 +66,6 @@ namespace AutoZapret.Android.Engine
 
         [DllImport("libc", EntryPoint = "close", SetLastError = true)]
         private static extern int CloseFd(int fd);
-
-        [DllImport("libc", EntryPoint = "setsockopt", SetLastError = true)]
-        private static extern int SetSockOpt(int sockfd, int level, int optname,
-                                             ref int optval, int optlen);
-
-        private const int SolSocketOpt = 1;
-        private const int SoRcvTimeo = 20;
 
         private Socket _listener;
         private Thread _thread;
@@ -128,7 +121,7 @@ namespace AutoZapret.Android.Engine
 
                 _listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
                 _listener.Bind(new UnixDomainSocketEndPoint(Path));
-                _listener.Listen(8);
+                _listener.Listen(64);
 
                 _running = true;
 
@@ -227,18 +220,13 @@ namespace AutoZapret.Android.Engine
         {
             int fd = (int)client.Handle;
 
-            // Таймаут на приём дескриптора.
-            //
-            // Без него зависший клиент (движок умер между connect и send)
-            // блокировал бы ВЕСЬ protect-сервер: он однопоточный, а очередь
-            // ожидания — 8. Все новые сокеты движка остались бы без protect,
-            // и обход встал бы целиком.
-            try
+            // Единственный читатель. Poll ограничивает ожидание без ручной
+            // сборки struct timeval, размер которой зависит от ABI.
+            if (!client.Poll(500000, SelectMode.SelectRead))
             {
-                int tv = 1;   // struct timeval { tv_sec; tv_usec; } — 1 секунда
-                SetSockOpt(fd, SolSocketOpt, SoRcvTimeo, ref tv, sizeof(int) * 2);
+                Interlocked.Increment(ref _failed);
+                return;
             }
-            catch { }
 
             IntPtr data = IntPtr.Zero;
             IntPtr iov = IntPtr.Zero;
@@ -249,16 +237,18 @@ namespace AutoZapret.Android.Engine
             {
                 data = Marshal.AllocHGlobal(8);
                 iov = Marshal.AllocHGlobal(16);
-                control = Marshal.AllocHGlobal(64);
+                // Место ровно для одного fd. Ядро закроет лишние при усечении.
+                int controlSize = CmsgDataOffset + sizeof(int);
+                control = Marshal.AllocHGlobal(controlSize);
                 msg = Marshal.AllocHGlobal(56);
 
                 // Управляющий буфер обязан быть нулевым: по cmsg_len мы
                 // отличаем «дескриптор пришёл» от «ничего не пришло».
-                for (int i = 0; i < 64; i++) Marshal.WriteByte(control, i, 0);
+                for (int i = 0; i < controlSize; i++) Marshal.WriteByte(control, i, 0);
 
                 // struct iovec { void *base; size_t len; }
                 Marshal.WriteIntPtr(iov, 0, data);
-                Marshal.WriteInt64(iov, Is64 ? 8 : 4, 1);
+                Marshal.WriteIntPtr(iov, IntPtr.Size, (IntPtr)1);
 
                 // struct msghdr. Раскладка РАЗНАЯ на 64- и 32-битной платформе:
                 //
@@ -276,7 +266,7 @@ namespace AutoZapret.Android.Engine
                     Marshal.WriteIntPtr(msg, 16, iov);          // msg_iov
                     Marshal.WriteInt64(msg, 24, 1);             // msg_iovlen
                     Marshal.WriteIntPtr(msg, 32, control);      // msg_control
-                    Marshal.WriteInt64(msg, 40, 64);            // msg_controllen
+                    Marshal.WriteInt64(msg, 40, controlSize);   // msg_controllen
                     Marshal.WriteInt32(msg, 48, 0);             // msg_flags
                 }
                 else
@@ -286,7 +276,7 @@ namespace AutoZapret.Android.Engine
                     Marshal.WriteIntPtr(msg, 8, iov);           // msg_iov
                     Marshal.WriteInt32(msg, 12, 1);             // msg_iovlen
                     Marshal.WriteIntPtr(msg, 16, control);      // msg_control
-                    Marshal.WriteInt32(msg, 20, 64);            // msg_controllen
+                    Marshal.WriteInt32(msg, 20, controlSize);   // msg_controllen
                     Marshal.WriteInt32(msg, 24, 0);             // msg_flags
                 }
 
@@ -310,8 +300,10 @@ namespace AutoZapret.Android.Engine
                     return;
                 }
 
-                int level = Marshal.ReadInt32(control, 8);
-                int type = Marshal.ReadInt32(control, 12);
+                // После size_t идут два int. На ARMv7 это смещения 4 и 8;
+                // по смещению 12 уже лежит сам переданный дескриптор.
+                int level = Marshal.ReadInt32(control, IntPtr.Size);
+                int type = Marshal.ReadInt32(control, IntPtr.Size + sizeof(int));
 
                 if (level != SolSocket || type != ScmRights)
                 {
@@ -322,52 +314,34 @@ namespace AutoZapret.Android.Engine
 
                 int received = Marshal.ReadInt32(control, CmsgDataOffset);
 
-                if (Interlocked.Increment(ref _seen) <= 3)
-                    Note("protect-path: дескриптор получен (fd=" + received + ")");
-
-                Func<int, bool> protect = Socks5Proxy.ProtectFd;
-
                 bool ok = false;
-
-                if (protect != null)
+                try
                 {
-                    try { ok = protect(received); } catch { }
+                    if (Interlocked.Increment(ref _seen) <= 3)
+                        Note("protect-path: дескриптор получен (fd=" + received + ")");
+                    ok = Socks5Proxy.ProtectFd?.Invoke(received) == true;
+                }
+                catch (Exception ex) { Note("protect-path: " + ex.GetType().Name); }
+                finally
+                {
+                    // SCM_RIGHTS передаёт копию. Оригинал остаётся у движка.
+                    CloseFd(received);
                 }
 
                 if (ok && Interlocked.Increment(ref _protected) <= 3)
                     Note("protect-path: сокет выведен из-под VPN");
 
-                // Свою копию дескриптора закрываем ВСЕГДА: у движка остаётся
-                // его собственная, а наша — просто лишняя ссылка. Без close
-                // каждый новый сокет движка оставлял бы fd в нашем процессе,
-                // и через сотню соединений приложение упало бы на EMFILE.
-                try { CloseFd(received); } catch { }
-
-                if (ok)
-                {
-                    // Успех уже отмечен выше (с ограничением журнала).
-                }
-                else
+                if (!ok)
                 {
                     Interlocked.Increment(ref _failed);
 
                     if (Interlocked.CompareExchange(ref _protectWarned, 1, 0) == 0)
-                        Note("protect-path: VpnService.protect() отказал — движок пойдёт без маршрута");
+                        Note("protect-path: VpnService.protect() отказал, соединение отменено");
                 }
 
-                // Ответ — ровно 1 байт, и он ЗАВИСИТ от результата.
-                //
-                // Раньше здесь отправлялся `{1}` всегда, даже когда protect
-                // отказал. Движок получал «сокет защищён» и шёл в мёртвый
-                // маршрут: все соединения таймаутят, а в журнале тишина —
-                // снаружи это неотличимо от блокировки провайдера.
-                //
-                // Теперь при отказе шлём `{0}`: движок увидит неудачу в
-                // `socket_mod` (`extend.c:192-194`) и закроет сокет, а не
-                // будет ждать таймаута. Движок ждёт байт с таймаутом 1 с
-                // (`extend.c:851-853`), поэтому ответ обязателен в любом
-                // случае.
-                try { client.Send(new byte[] { ok ? (byte)1 : (byte)0 }); } catch { }
+                // extend.c проверяет только число принятых байт. Даже нулевой
+                // байт означает успех. При отказе AcceptLoop закроет соединение.
+                if (ok) client.Send(new byte[] { 1 });
             }
             finally
             {

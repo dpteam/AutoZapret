@@ -376,12 +376,13 @@
 <body>
 <div class="wrap">
   <h1>AutoZapret</h1>
-  <p class="sub">Android · SOCKS5 с разрезом TLS-рукопожатия</p>
+  <p class="sub">Android · локальный VPN и SOCKS5</p>
 
   <div class="card">
-    <button class="power" id="power">Включить обход</button>
+    <button class="power" id="power">Включить SOCKS5</button>
 
-    <button class="vpn" id="vpn">VPN-режим: весь телефон</button>
+    <button class="vpn" id="vpn">Включить VPN</button>
+    <div class="hint" id="active-technique" role="status" style="margin-top:10px"></div>
 
     <div class="stats">
       <div class="stat"><div class="v" id="st-conn">0</div><div class="k">соединений</div></div>
@@ -439,7 +440,7 @@
       </div>
     </div>
 
-    <select id="technique" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit;margin-bottom:4px">
+    <select id="technique" aria-label="Техника обхода" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit;margin-bottom:4px">
     </select>
 
     <div class="row" style="display:block">
@@ -505,21 +506,20 @@
   <div class="card">
     <div class="label" style="margin-bottom:8px">Автоподбор под сеть</div>
     <div class="hint" style="margin-bottom:10px">
-      TTL фейка зависит от числа хопов до DPI: на Wi-Fi он один, в мобильной
-      сети другой. Кнопка перебирает техники настоящими соединениями и
-      запоминает победителя отдельно для каждой сети.
+      Проверяем сайт YouTube, API и адрес перенаправления видео. Для Wi-Fi и мобильной сети сохраняются отдельные результаты.
     </div>
 
     <button class="vpn" id="tune-run" style="width:100%">Подобрать для этой сети</button>
 
     <div class="check" id="tune-list"></div>
     <div class="verdict" id="tune-detail"></div>
+    <div class="hint" id="tune-rows" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
 
     <label class="app" style="border:none;padding:10px 0 0">
       <input type="checkbox" id="tune-auto">
       <div>
         <div>Применять автоматически</div>
-        <div class="pkg">подобранный профиль подменяет ручную технику при запуске</div>
+        <div class="pkg">Выберите технику «Авто (по сети)» и перезапустите VPN, чтобы использовать результат.</div>
       </div>
     </label>
   </div>
@@ -661,8 +661,8 @@
   </div>
 
   <div class="note" id="note">
-    «Включить обход» — SOCKS5 для приложений, которые его умеют (Telegram).
-    «VPN-режим» — весь телефон через тот же обход, разрешение система спросит один раз.
+    Для YouTube выберите «YouTube · видео и лента» и включите VPN.
+    SOCKS5 подходит приложениям с собственной настройкой прокси.
   </div>
 </div>
 
@@ -711,11 +711,14 @@
     power.classList.toggle("busy", busy);
     power.disabled = busy;
     power.textContent = busy ? (bypassOn ? "Останавливаю…" : "Включаю…")
-                             : (bypassOn ? "Обход включён" : "Включить обход");
+                             : (bypassOn ? (vpn ? "Выключить обход" : "Выключить SOCKS5") : "Включить SOCKS5");
 
     var vpnBtn = document.getElementById("vpn");
     vpnBtn.classList.toggle("on", vpn);
-    vpnBtn.textContent = vpn ? "VPN включён" : "VPN-режим: весь телефон";
+    vpnBtn.textContent = (vpn ? "VPN включён: " : "Включить VPN: ") + (s.vpnScope || "весь телефон");
+    var actual = document.getElementById("active-technique");
+    actual.textContent = bypassOn ? "Сейчас: " + s.activeTechnique :
+      (s.startProblem || "Для приложения YouTube нужен VPN. В режиме «Только выбранные» отметьте YouTube или браузер.");
 
     text("st-conn", s.connections || 0);
     text("st-active", s.active || 0);
@@ -1058,6 +1061,7 @@
         : "verdict " + (msg.ok ? "ok" : "bad");
 
       detail.textContent = msg.detail || "";
+      document.getElementById("tune-rows").textContent = (msg.rows || []).join("\n");
     }
   }
 
@@ -1880,6 +1884,7 @@
   document.getElementById("network-mode").addEventListener("change", save);
 
   document.getElementById("technique").addEventListener("change", function () {
+    document.getElementById("zapret").value = "";
     selectTechnique(document.getElementById("technique").value);
     save();
   });
