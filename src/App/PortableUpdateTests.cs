@@ -32,14 +32,17 @@ namespace AutoZapret.App
                 Put(local, "AutoZapret.dll", "old dll");
                 Put(local, "AutoZapret.exe", "old exe");
                 Put(local, "a.txt", "old");
+                const string template = "assets/lists/list-general-user.txt";
+                Put(local, template, "\r\n");
                 void Prepare()
                 {
+                    Put(source, template, "example.org");
                     Put(source, "AutoZapret.exe", "new exe");
                     Put(source, "nested/new.txt", "new");
                     Put(source, "a.txt", "new");
                 }
                 bool Restored() => Is("AutoZapret.exe", "old exe") && Is("AutoZapret.dll", "old dll") &&
-                    Is("a.txt", "old") && !File.Exists(Path.Combine(local, "nested/new.txt"));
+                    Is("a.txt", "old") && Is(template, "\r\n") && !File.Exists(Path.Combine(local, "nested/new.txt"));
                 Prepare();
                 bool locked = false;
                 using (File.Open(Path.Combine(local, "AutoZapret.exe"), FileMode.Open, FileAccess.Read, FileShare.None))
@@ -55,6 +58,12 @@ namespace AutoZapret.App
                 Prepare();
                 PortableUpdate.Apply(source, local, Path.Combine(root, "backup3"), () => { });
                 check("Обновление: сохранены данные, списки и свои стратегии", Array.TrueForAll(personal, p => Is(p, "user")));
+                check("Обновление: заменён пустой шаблон поставки", Is(template, "example.org"));
+                Put(source, template, "example.net");
+                Put(local, "engine/lists/list-general-user.txt", "\r\n");
+                PortableUpdate.Apply(source, local, Path.Combine(root, "backup4"), () => { });
+                check("Обновление: сохранены непустой шаблон и пустой личный список",
+                    Is(template, "example.org") && Is("engine/lists/list-general-user.txt", "\r\n"));
                 check("Обновление: переход на single-file", Is("AutoZapret.exe", "new exe") && Is("nested/new.txt", "new") &&
                     !File.Exists(Path.Combine(local, "AutoZapret.dll")));
                 string archive = Path.Combine(root, "package.zip");

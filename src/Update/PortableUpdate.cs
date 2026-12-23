@@ -25,9 +25,13 @@ namespace AutoZapret.Update
             "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll"
         };
 
-        internal static bool Personal(string relative)
+        private static bool Personal(string relative, string existing)
         {
             string path = relative.Replace('\\', '/').ToLowerInvariant();
+            // В старой поставке шаблон состоял из одного CRLF. Рабочий список
+            // в engine/lists сохраняем даже пустым, как и любой изменённый шаблон.
+            if (path == "assets/lists/list-general-user.txt")
+                return new FileInfo(existing).Length > 2 || !string.IsNullOrWhiteSpace(File.ReadAllText(existing));
             return path.StartsWith("data/") || path.StartsWith("exported-strategies/") ||
                 path == "portable.txt" || path == "assets/strategies/strategies.custom.json" ||
                 path == "assets/hosts/fixes.user.json" || path == "assets/presets/processes.json" ||
@@ -142,7 +146,6 @@ namespace AutoZapret.Update
                 {
                     string relative = Path.GetRelativePath(source, file);
                     string dest = Inside(target, relative);
-                    if (File.Exists(dest) && Personal(relative)) continue;
                     string parent = target;
                     foreach (string part in relative.Split(Path.DirectorySeparatorChar).SkipLast(1))
                     {
@@ -154,6 +157,7 @@ namespace AutoZapret.Update
                     if (File.Exists(dest))
                     {
                         RejectLink(dest);
+                        if (Personal(relative, dest)) continue;
                         if (new FileInfo(file).Length == new FileInfo(dest).Length &&
                             Checksums.Sha256File(file) is { Length: 64 } hash && hash == Checksums.Sha256File(dest)) continue;
                         old = Inside(backup, relative);
