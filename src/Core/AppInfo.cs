@@ -21,6 +21,8 @@ namespace AutoZapret.Core
             {
                 try
                 {
+                    string product = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+                    if (!string.IsNullOrWhiteSpace(product)) return product.Split('+')[0];
                     Version v = Assembly.GetExecutingAssembly().GetName().Version;
                     return string.Format(CultureInfo.InvariantCulture, "{0}.{1}.{2}", v.Major, v.Minor, v.Build);
                 }

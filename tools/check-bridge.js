@@ -26,6 +26,7 @@ for (const m of js.matchAll(/send\(\s*"([a-zA-Z0-9._]+)"/g)) sent.add(m[1]);
 // тоже литерал, но send() в этой строке нет. Без этого правила проверка
 // объявляет живой обработчик «неиспользуемым», и настоящая ошибка тонет в шуме.
 for (const m of js.matchAll(/bindAction\(\s*"[^"]+"\s*,\s*"([a-zA-Z0-9._]+)"/g)) sent.add(m[1]);
+for (const m of js.matchAll(/(?:bindUpdate|startUpdate)\(\s*"[^"]+"\s*,\s*"[^"]+"\s*,\s*"([a-zA-Z0-9._]+)"/g)) sent.add(m[1]);
 
 const registered = new Set();
 for (const m of host.matchAll(/bridge\.Register\("([^"]+)"/g)) registered.add(m[1]);

@@ -460,6 +460,7 @@ namespace AutoZapret.Diag
             Update.UpdateCheck check = updater.Check();
             Console.WriteLine("  " + check.Message);
 
+            if (!check.Ok) return 1;
             if (!check.HasUpdate && !HasFlagLocal(args, "--force"))
             {
                 Console.WriteLine();
@@ -468,21 +469,7 @@ namespace AutoZapret.Diag
             }
 
             Console.WriteLine();
-            string error = updater.Install(delegate
-            {
-                // останавливаем чужой winws/winws2, если он есть
-                foreach (string name in new[] { "winws", "winws2" })
-                {
-                    System.Diagnostics.Process[] procs = System.Diagnostics.Process.GetProcessesByName(name);
-                    foreach (System.Diagnostics.Process p in procs)
-                    {
-                        try { p.Kill(); } catch { }
-                        try { p.Dispose(); } catch { }
-                    }
-                }
-                System.Threading.Thread.Sleep(1500);
-                return true;
-            });
+            string error = updater.Install(() => !Zapret.WinwsSupervisor.AnyWinwsRunning());
 
             Console.WriteLine();
             if (error != null)
@@ -519,7 +506,7 @@ namespace AutoZapret.Diag
                                   " → " + engineCheck.LatestVersion +
                                   (engineCheck.HasUpdate ? "  (есть обновление)" : "  (актуально)"));
 
-            Update.SelfUpdater app = new Update.SelfUpdater();
+            Update.SelfUpdater app = new Update.SelfUpdater { Channel = Core.Settings.Current.UpdateChannel };
             app.Progress += line => Console.WriteLine("  " + line);
             Update.UpdateCheck appCheck = app.Check(true);
 
@@ -529,7 +516,7 @@ namespace AutoZapret.Diag
 
             Console.WriteLine();
             Console.WriteLine("версии сравниваются по числам: 1.10.4 > 1.9 (а не как строки)");
-            return 0;
+            return engineCheck.Ok && appCheck.Ok ? 0 : 1;
         }
 
         /// <summary>

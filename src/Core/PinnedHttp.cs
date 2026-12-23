@@ -361,9 +361,10 @@ namespace AutoZapret.Core
                             http.DefaultRequestHeaders.TryAddWithoutValidation(header.Key, header.Value);
                     }
 
+                    using var budget = new CancellationTokenSource(timeoutMs);
                     using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, uri))
                     using (HttpResponseMessage response = await http
-                               .SendAsync(request, HttpCompletionOption.ResponseHeadersRead)
+                               .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token)
                                .ConfigureAwait(false))
                     {
                         result.Status = (int)response.StatusCode;
@@ -378,11 +379,11 @@ namespace AutoZapret.Core
                             return result;
                         }
 
-                        byte[] body = ReadLimited(response, maxBytes, result);
+                        byte[] body = await ReadLimited(response, maxBytes, result, budget.Token).ConfigureAwait(false);
                         if (body == null) return result;
 
                         result.Raw = body;
-                        result.Body = DecodeText(body);
+                        if (!uri.AbsolutePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) result.Body = DecodeText(body);
                         result.Ok = true;
                         return result;
                     }
@@ -476,7 +477,7 @@ namespace AutoZapret.Core
         /// сети, где ответ может подменить кто угодно: без него «обновление
         /// списка» превращается в запись гигабайта на диск.
         /// </summary>
-        private static byte[] ReadLimited(HttpResponseMessage response, int maxBytes, PinnedResult result)
+        private static async Task<byte[]> ReadLimited(HttpResponseMessage response, int maxBytes, PinnedResult result, CancellationToken token)
         {
             try
             {
@@ -486,7 +487,7 @@ namespace AutoZapret.Core
                     byte[] chunk = new byte[16384];
 
                     int read;
-                    while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+                    while ((read = await stream.ReadAsync(chunk.AsMemory(), token).ConfigureAwait(false)) > 0)
                     {
                         if (buffer.Length + read > maxBytes)
                         {
@@ -500,6 +501,7 @@ namespace AutoZapret.Core
                     return buffer.ToArray();
                 }
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 result.Error = "чтение ответа: " + Short(ex.Message);

@@ -2383,26 +2383,63 @@ namespace AutoZapret.App
             });
 
             // ---- обновления
-            bridge.Register("upd.engine.check", msg => RunInBackground("upd-engine", CheckEngineUi));
-            bridge.Register("upd.engine.install", msg => RunInBackground("upd-install", InstallEngineUi));
-            bridge.Register("upd.app.check", msg => RunInBackground("upd-app", CheckAppUi));
-            bridge.Register("upd.app.install", msg => RunInBackground("upd-app-install", InstallAppUi));
+            bridge.Register("upd.engine.check", msg => RunUpdate("upd-engine", msg, CheckEngineUi));
+            bridge.Register("upd.engine.install", msg => RunUpdate("upd-install", msg, InstallEngineUi));
+            bridge.Register("upd.app.check", msg => RunUpdate("upd-app", msg, CheckAppUi));
+            bridge.Register("upd.app.install", msg => RunUpdate("upd-app-install", msg, InstallAppUi));
 
             // ---- первичная установка движка: без git, без консоли
-            bridge.Register("engine.download", msg => RunInBackground("engine-download", DownloadEngineUi));
+            bridge.Register("engine.download", msg => RunUpdate("engine-download", msg, DownloadEngineUi));
         }
 
         // --------------------------------------------------------------- updates
 
-        private void CheckEngineUi()
+        private int _updateBusy;
+        private volatile bool _installingUpdate;
+
+        private void RunUpdate(string action, Dictionary<string, object> msg, Action<int> operation)
+        {
+            int request = Json.GetInt(msg, "requestId", 0);
+            if (Interlocked.CompareExchange(ref _updateBusy, 1, 0) != 0)
+            {
+                _form.Bridge.Send(WebBridge.Msg("error", "action", action, "requestId", request, "message", "Обновление уже выполняется."));
+                return;
+            }
+            RunInBackground(action, () =>
+            {
+                try
+                {
+                    _installingUpdate = action == "upd-install" || action == "upd-app-install" || action == "engine-download";
+                    if (!_exiting) operation(request);
+                }
+                catch (Exception ex)
+                {
+                    Log.Exception("UPD", action, ex);
+                    _form.Bridge.Send(WebBridge.Msg("error", "action", action, "requestId", request, "message", ex.Message));
+                }
+                finally { _installingUpdate = false; Interlocked.Exchange(ref _updateBusy, 0); }
+            });
+        }
+
+        private bool StopForUpdate()
+        {
+            if (_exiting || DiagRunning() || FakeTuneRunning() || Volatile.Read(ref _selectionBusy) != 0 ||
+                WinwsSupervisor.DetectForeignWinws() != null) return false;
+            _autoPilot.Stop();
+            StopOwnEngineNow();
+            return !OwnEngineRunning() && _zapret.Stop() && !WinwsSupervisor.AnyWinwsRunning();
+        }
+
+        private void CheckEngineUi(int request)
         {
             EngineUpdater updater = new EngineUpdater();
-            updater.Progress += line => SendUpdateProgress(line, false, true);
+            updater.Progress += line => SendUpdateProgress(line, false, true, "engine", request);
 
             UpdateCheck check = updater.Check();
 
             _form.Bridge.Send(WebBridge.Msg("upd.state",
                 "target", "engine",
+                "requestId", request,
                 "ok", check.Ok,
                 "hasUpdate", check.HasUpdate,
                 "current", check.CurrentVersion ?? "",
@@ -2410,43 +2447,41 @@ namespace AutoZapret.App
                 "message", check.Message ?? ""));
         }
 
-        private void InstallEngineUi()
+        private void InstallEngineUi(int request)
         {
             EngineUpdater updater = new EngineUpdater();
-            updater.Progress += line => SendUpdateProgress(line, false, true);
+            updater.Progress += line => SendUpdateProgress(line, false, true, "engine", request);
 
             // останавливаем обход перед заменой файлов
-            string error = updater.Install(delegate
-            {
-                _zapret.Stop();
-                return true;
-            });
+            string error = updater.Install(StopForUpdate);
+            _zapret.Engine.Refresh();
+            PushState();
+            PushStrategies();
 
             if (error != null)
             {
-                SendUpdateProgress("ошибка: " + error, true, false);
+                SendUpdateProgress("ошибка: " + error, true, false, "engine", request);
                 _tray.Notify(AppInfo.Name, "Обновление движка не удалось: " + error, ToolTipIcon.Error);
             }
             else
             {
-                SendUpdateProgress("движок обновлён", true, true);
+                SendUpdateProgress("движок обновлён: " + updater.ReadLocalVersion(), true, true, "engine", request);
                 _tray.Notify(AppInfo.Name, "Движок обновлён", ToolTipIcon.Info);
             }
 
-            CheckEngineUi();
         }
 
         /// <summary>
         /// Установка движка из приложения. Прогресс идёт в интерфейс строками:
         /// скачивание занимает до минуты, и молчащая кнопка выглядит как зависание.
         /// </summary>
-        private void DownloadEngineUi()
+        private void DownloadEngineUi(int request)
         {
             EngineInstaller installer = new EngineInstaller();
             installer.Progress += line => _form.Bridge.Send(
-                WebBridge.Msg("engine.progress", "line", line, "done", false));
+                WebBridge.Msg("engine.progress", "requestId", request, "line", line, "done", false));
 
-            EngineInstallResult result = installer.Install();
+            EngineInstallResult result = installer.Install(_shutdown.Token);
 
             if (result.Ok)
             {
@@ -2454,6 +2489,7 @@ namespace AutoZapret.App
                 try { _zapret.Engine.Refresh(); } catch { }
 
                 _form.Bridge.Send(WebBridge.Msg("engine.progress",
+                    "requestId", request,
                     "line", "движок установлен" + (result.Version.Length > 0 ? ", версия " + result.Version : ""),
                     "done", true, "ok", true));
 
@@ -2467,6 +2503,7 @@ namespace AutoZapret.App
             else
             {
                 _form.Bridge.Send(WebBridge.Msg("engine.progress",
+                    "requestId", request,
                     "line", result.Error ?? "не удалось",
                     "done", true, "ok", false, "error", result.Error ?? ""));
 
@@ -2477,15 +2514,16 @@ namespace AutoZapret.App
             }
         }
 
-        private void CheckAppUi()
+        private void CheckAppUi(int request)
         {
             SelfUpdater updater = new SelfUpdater { Channel = _settings.UpdateChannel };
-            updater.Progress += line => SendUpdateProgress(line, false, true);
+            updater.Progress += line => SendUpdateProgress(line, false, true, "app", request);
 
             UpdateCheck check = updater.Check(true);
 
             _form.Bridge.Send(WebBridge.Msg("upd.state",
                 "target", "app",
+                "requestId", request,
                 "ok", check.Ok,
                 "hasUpdate", check.HasUpdate,
                 "current", check.CurrentVersion ?? "",
@@ -2497,46 +2535,36 @@ namespace AutoZapret.App
         /// <summary>
         /// Установка обновления приложения.
         ///
-        /// Обход обязательно выключается заранее: скрипт-заменщик всё равно гасит
-        /// winws, но если тот держит WinDivert в момент копирования, xcopy тихо
-        /// не перезапишет часть файлов. Лучше остановить сами и дождаться.
+        /// Остановка обхода только после проверки полученного пакета.
         /// </summary>
-        private void InstallAppUi()
+        private void InstallAppUi(int request)
         {
             SelfUpdater updater = new SelfUpdater { Channel = _settings.UpdateChannel };
-            updater.Progress += line => SendUpdateProgress(line, false, true);
+            updater.Progress += line => SendUpdateProgress(line, false, true, "app", request);
 
             UpdateCheck check = updater.Check(true);
 
             if (!check.Ok || !check.HasUpdate)
             {
-                SendUpdateProgress("обновлять нечего", true, true);
+                SendUpdateProgress(check.Message, true, check.Ok, "app", request);
                 return;
             }
 
-            if (_zapret.State == ProtectionState.Running || _zapret.State == ProtectionState.Starting)
-            {
-                SendUpdateProgress("останавливаю обход…", false, false);
-                try { _zapret.Stop(); } catch { }
-                Thread.Sleep(1500);
-            }
-
-            string error = updater.Install(check.LatestVersion,
-                SelfUpdater.PortableZipUrl(check.LatestVersion));
+            string error = updater.Install(check.LatestVersion, StopForUpdate, _shutdown.Token);
 
             if (error != null)
             {
-                SendUpdateProgress("ошибка: " + error, true, false);
+                SendUpdateProgress("ошибка: " + error, true, false, "app", request);
                 _tray.Notify(AppInfo.Name, "Обновление не удалось: " + error, ToolTipIcon.Error);
                 return;
             }
 
-            SendUpdateProgress("обновление запущено, перезапускаюсь…", true, true);
+            SendUpdateProgress("обновление запущено, перезапускаюсь…", true, true, "app", request);
             _tray.Notify(AppInfo.Name, "Обновление " + check.LatestVersion + " устанавливается",
                 ToolTipIcon.Info);
 
             // заменщик ждёт именно нашего завершения
-            RequestExit();
+            _form.BeginInvoke(new Action(RequestExit));
         }
 
         /// <summary>
@@ -2583,9 +2611,10 @@ namespace AutoZapret.App
             });
         }
 
-        private void SendUpdateProgress(string line, bool done, bool ok)
+        private void SendUpdateProgress(string line, bool done, bool ok, string target = "other", int request = 0)
         {
             _form.Bridge.Send(WebBridge.Msg("upd.progress",
+                "target", target, "requestId", request,
                 "line", line ?? "",
                 "done", done,
                 "ok", ok));
@@ -6550,6 +6579,12 @@ namespace AutoZapret.App
         // не запустил второй цикл остановки и запуска поверх первого.
         private void ChangeSelection(string operation, Action change)
         {
+            if (_installingUpdate)
+            {
+                _form.Bridge.Send(WebBridge.Msg("notice", "text", "Дождитесь окончания обновления."));
+                PushState();
+                return;
+            }
             if (Interlocked.CompareExchange(ref _selectionBusy, 1, 0) != 0) { PushState(); return; }
             RunInBackground(operation, () =>
             {

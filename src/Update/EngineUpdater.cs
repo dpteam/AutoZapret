@@ -31,22 +31,30 @@ namespace AutoZapret.Update
             {
                 if (string.IsNullOrEmpty(LatestVersion) || string.IsNullOrEmpty(CurrentVersion)) return false;
 
-                int compare = CompareVersions(LatestVersion, CurrentVersion);
-                if (compare > 0) return true;
-
-                // 1.3.0-beta1 -> 1.3.0: численно равно, но финальный релиз новее.
-                // Без этой ветки бета-пользователь никогда не получит стабильную версию.
-                if (compare == 0 && IsPrerelease(CurrentVersion) && !IsPrerelease(LatestVersion)) return true;
-
-                return false;
+                return CompareReleases(LatestVersion, CurrentVersion) > 0;
             }
         }
 
-        /// <summary>Есть ли в версии суффикс -beta / -rc / +build.</summary>
+        /// <summary>Метаданные сборки после плюса не влияют на порядок релизов.</summary>
         public static bool IsPrerelease(string version)
         {
             if (string.IsNullOrEmpty(version)) return false;
-            return version.IndexOfAny(new[] { '-', '+' }) > 0;
+            return version.Split('+')[0].IndexOf('-') > 0;
+        }
+
+        internal static int CompareReleases(string a, string b)
+        {
+            int numeric = CompareVersions(a, b);
+            if (numeric != 0) return numeric;
+            static (int, int) Rank(string version)
+            {
+                if (!IsPrerelease(version)) return (4, 0);
+                Match m = Regex.Match(version, @"-(alpha|beta|pre|rc)\.?([0-9]*)", RegexOptions.IgnoreCase);
+                int rank = Array.IndexOf(new[] { "alpha", "beta", "pre", "rc" }, m.Groups[1].Value.ToLowerInvariant());
+                int.TryParse(m.Groups[2].Value, out int number);
+                return (rank, number);
+            }
+            return Rank(a).CompareTo(Rank(b));
         }
 
         /// <summary>Сравнение версий вида «1.10.4» / «1.9» / «v1.2.3».</summary>
@@ -100,8 +108,8 @@ namespace AutoZapret.Update
     /// Обновление движка zapret (winws + списки + фейки).
     ///
     /// Порядок важен и выстрадан (см. AGENTS.md):
-    ///   1) скачать во временный каталог и проверить, что это действительно архив;
-    ///   2) остановить обход и ДОЖДАТЬСЯ выгрузки WinDivert (иначе файлы заняты);
+    ///   1) получить тег Flowseal и проверить комплект v2;
+    ///   2) остановить обход и дождаться завершения winws;
     ///   3) сохранить резервную копию;
     ///   4) применить, НЕ перезаписывая пользовательские списки;
     ///   5) при любой ошибке — откатить.
@@ -111,8 +119,10 @@ namespace AutoZapret.Update
     /// </summary>
     public sealed class EngineUpdater
     {
-        public const string VersionUrl =
-            "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt";
+        // Меняется вместе с fetch-engine.ps1, EngineInstaller и каталогом стратегий.
+        internal const string FlowsealTag = "2.0.0";
+        private const string FlowsealCommit = "7c8937de28e0cf6534e565f2ee3820450018e7f0";
+        public const string VersionUrl = "https://github.com/Flowseal/zapret-discord-youtube/releases/tag/" + FlowsealTag;
 
         /// <summary>
         /// Апстрим движка: bol-van/zapret.
@@ -129,21 +139,19 @@ namespace AutoZapret.Update
         private readonly string _engineDir;
         private readonly string _backupDir;
 
-        /// <summary>
-        /// Причина последнего отказа загрузки: «нет сети» и «адрес подменён»
-        /// требуют разных советов, а оба выглядят как null из Download.
-        /// </summary>
-        private static string LastError;
+        private static int _installing;
 
-        public EngineUpdater()
+        public EngineUpdater() : this(Paths.EngineDir, Path.Combine(Paths.DataDir, "engine-backup")) { }
+
+        internal EngineUpdater(string engineDir, string backupDir)
         {
-            _engineDir = Paths.EngineDir;
-            _backupDir = Path.Combine(Paths.DataDir, "engine-backup");
+            _engineDir = engineDir;
+            _backupDir = backupDir;
         }
 
         public event Action<string> Progress;
 
-        /// <summary>Узнаёт последнюю версию в апстриме. Ничего не меняет.</summary>
+        /// <summary>Сравнивает локальный комплект с поддерживаемым тегом Flowseal.</summary>
         public UpdateCheck Check()
         {
             UpdateCheck check = new UpdateCheck();
@@ -151,30 +159,11 @@ namespace AutoZapret.Update
             string current = ReadLocalVersion();
             check.CurrentVersion = current;
 
-            Report("проверяю версию в апстриме…");
-
-            LastError = null;
-
-            string latest = Download(VersionUrl);
-            if (latest == null)
-            {
-                check.Message = "не удалось получить версию: " +
-                                (string.IsNullOrEmpty(LastError) ? "нет сети?" : LastError);
-                Log.Warn("UPD", check.Message);
-                return check;
-            }
-
-            latest = latest.Trim();
-            if (latest.Length == 0 || latest.Length > 40)
-            {
-                check.Message = "апстрим вернул странную версию: " + latest;
-                Log.Warn("UPD", check.Message);
-                return check;
-            }
-
+            string latest = FlowsealTag;
+            string display = current == "0.0.0" ? "неизвестна" : current;
             check.Ok = true;
             check.LatestVersion = latest;
-            check.Url = "https://github.com/Flowseal/zapret-discord-youtube";
+            check.Url = VersionUrl;
 
             // Апстрим bol-van — отдельной строкой. Нумерация другая, поэтому
             // это сведение, а не повод обновляться (см. комментарий у
@@ -182,8 +171,8 @@ namespace AutoZapret.Update
             string upstream = UpstreamVersion();
 
             string message = check.HasUpdate
-                ? "доступна версия " + latest + " (сейчас " + (current.Length > 0 ? current : "нет") + ")"
-                : "установлена последняя версия";
+                ? "доступна версия Flowseal " + latest + " (сейчас " + display + ")"
+                : "установлена версия " + current + ", поддерживаемая версия Flowseal: " + latest;
 
             if (upstream.Length > 0) message += " · апстрим zapret: " + upstream;
 
@@ -232,156 +221,115 @@ namespace AutoZapret.Update
         /// </summary>
         public string Install(Func<bool> stopEngine)
         {
-            string temp = Path.Combine(Path.GetTempPath(), "az-engine-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            if (stopEngine == null) return "не задана остановка движка";
+            if (Interlocked.Exchange(ref _installing, 1) != 0) return "обновление движка уже идёт";
+            string temp = null;
 
             try
             {
-                Directory.CreateDirectory(temp);
+                temp = Directory.CreateTempSubdirectory("az-engine-").FullName;
 
                 // 1) скачать
                 Report("скачиваю движок…");
                 string repoDir = Path.Combine(temp, "src");
                 string cloneError = GitClone("https://github.com/Flowseal/zapret-discord-youtube.git",
-                                             repoDir, "main");
+                                             repoDir, FlowsealTag);
                 if (cloneError != null)
                 {
                     return "не удалось скачать: " + cloneError;
                 }
 
-                // 2) проверить, что скачалось то, что нужно
-                if (!File.Exists(Path.Combine(repoDir, "service.bat")))
-                {
-                    return "скачанное не похоже на zapret-discord-youtube";
-                }
-
-                string newVersion = ReadVersionFrom(repoDir);
-                Report("получена версия " + (newVersion.Length > 0 ? newVersion : "?"));
-
-                // 3) остановить обход
-                if (stopEngine != null)
-                {
-                    Report("останавливаю обход…");
-                    try { stopEngine(); }
-                    catch (Exception ex) { Log.Warn("UPD", "остановка: " + ex.Message); }
-
-                    if (!WaitForWinwsGone(15000))
-                        return "winws не завершился — закройте его и повторите";
-                }
-
-                // 4) резервная копия
-                Report("сохраняю резервную копию…");
-                string backupError = Backup();
-                if (backupError != null) Log.Warn("UPD", "резервная копия: " + backupError);
-
-                // 5) применить
-                Report("применяю обновление…");
-                string applyError = Apply(repoDir);
-                if (applyError != null)
-                {
-                    Report("ошибка, откатываю…");
-                    Restore();
-                    return applyError;
-                }
-
-                // 6) записать версию
-                if (newVersion.Length > 0)
-                {
-                    try { File.WriteAllText(Path.Combine(_engineDir, "version.txt"), newVersion); }
-                    catch { }
-                }
-
-                Report("готово: версия " + (newVersion.Length > 0 ? newVersion : "?"));
-                Log.Info("UPD", "движок обновлён до " + newVersion);
-                return null;
+                string head = File.ReadAllText(Path.Combine(repoDir, ".git", "HEAD")).Trim();
+                if (!string.Equals(head, FlowsealCommit, StringComparison.OrdinalIgnoreCase))
+                    return "Загруженный комплект не совпадает с проверенным тегом Flowseal " + FlowsealTag;
+                return InstallFromDirectory(repoDir, stopEngine, () => WaitForWinwsGone(15000));
             }
             catch (Exception ex)
             {
-                Log.Exception("UPD", "обновление движка", ex);
-                return ex.Message;
+                return "не удалось подготовить обновление: " + ex.GetType().Name;
             }
             finally
             {
-                try { Directory.Delete(temp, true); } catch { }
+                try { if (temp != null) Directory.Delete(temp, true); } catch { }
+                Interlocked.Exchange(ref _installing, 0);
             }
         }
 
-        // ------------------------------------------------------------------ apply
-
-        /// <summary>
-        /// Копирует bin/ и lists/ в engine. Пользовательские списки НЕ перезаписываются —
-        /// иначе обновление стирает то, что человек настроил руками.
-        /// </summary>
-        private string Apply(string sourceDir)
+        internal string InstallFromDirectory(string source, Func<bool> stopEngine, Func<bool> waitForExit)
         {
-            string srcBin = Path.Combine(sourceDir, "bin");
-            string srcLists = Path.Combine(sourceDir, "lists");
-            string srcUtils = Path.Combine(sourceDir, "utils");
-
-            string dstBin = Path.Combine(_engineDir, "bin");
-            string dstLists = Path.Combine(_engineDir, "lists");
-            string dstUtils = Path.Combine(_engineDir, "utils");
-
-            Directory.CreateDirectory(dstBin);
-            Directory.CreateDirectory(dstLists);
-            Directory.CreateDirectory(dstUtils);
-
-            string error = CopyDirectory(srcBin, dstBin, null);
-            if (error != null) return "bin: " + error;
-
-            // пользовательские файлы, которые нельзя трогать
-            HashSet<string> protectedLists = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "list-general-user.txt",
-                "list-exclude-user.txt",
-                "ipset-exclude-user.txt",
-                "ipset-all.txt"          // обновляется отдельно, из другого источника
-            };
-
-            if (Directory.Exists(srcLists))
-            {
-                error = CopyDirectory(srcLists, dstLists, protectedLists);
-                if (error != null) return "lists: " + error;
-            }
-
-            if (Directory.Exists(srcUtils))
-            {
-                error = CopyDirectory(srcUtils, dstUtils, null);
-                if (error != null) return "utils: " + error;
-            }
-
-            return null;
-        }
-
-        private static string CopyDirectory(string source, string target, HashSet<string> skip)
-        {
-            if (!Directory.Exists(source)) return null;
-
+            string stage = "проверка комплекта Flowseal", file = "";
+            var written = new Stack<string>();
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                foreach (string file in Directory.GetFiles(source))
-                {
-                    string name = Path.GetFileName(file);
-                    if (skip != null && skip.Contains(name)) continue;
+                List<string> files = CollectFiles(source);
+                string sourceVersion = Path.Combine(source, ".service", "version.txt");
+                if (!File.Exists(sourceVersion) || File.ReadAllText(sourceVersion).Trim().TrimStart('v') != FlowsealTag)
+                    return "Неверная версия комплекта Flowseal";
+                if (UpdateCheck.CompareVersions(ReadLocalVersion(), FlowsealTag) > 0)
+                    return "установлена более новая версия Flowseal";
+                stage = "остановка движка";
+                Report("останавливаю обход…");
+                if (stopEngine == null || !stopEngine()) return "не удалось остановить обход";
+                if (!waitForExit()) return "winws или winws2 не завершился — закройте его и повторите";
 
-                    string dest = Path.Combine(target, name);
-                    if (!CopyWithRetry(file, dest))
-                        return "не удалось скопировать " + name;
+                stage = "резервная копия";
+                Report("сохраняю резервную копию…");
+                string pending = _backupDir + "." + Guid.NewGuid().ToString("N");
+                try
+                {
+                    Directory.CreateDirectory(pending);
+                    foreach (string relative in files)
+                    {
+                        file = relative;
+                        string target = CheckedPath(_engineDir, relative);
+                        if (!File.Exists(target)) continue;
+                        string backup = Path.Combine(pending, relative);
+                        Directory.CreateDirectory(Path.GetDirectoryName(backup));
+                        File.Copy(target, backup);
+                        existing.Add(relative);
+                    }
+                    file = "";
+                    if (Directory.Exists(_backupDir)) Directory.Delete(_backupDir, true);
+                    Directory.Move(pending, _backupDir);
+                }
+                finally
+                {
+                    try { if (Directory.Exists(pending)) Directory.Delete(pending, true); } catch { }
                 }
 
-                foreach (string dir in Directory.GetDirectories(source))
+                stage = "применение обновления";
+                Report("применяю обновление…");
+                foreach (string relative in files)
                 {
-                    string dest = Path.Combine(target, Path.GetFileName(dir));
-                    Directory.CreateDirectory(dest);
-
-                    string error = CopyDirectory(dir, dest, null);
-                    if (error != null) return error;
+                    file = relative;
+                    string target = CheckedPath(_engineDir, relative);
+                    string input = relative == "version2.txt"
+                        ? null : Path.Combine(source, relative);
+                    ReplaceFile(input, target, existing.Contains(relative));
+                    written.Push(relative);
                 }
-
+                Report("готово: версия " + FlowsealTag);
                 return null;
             }
             catch (Exception ex)
             {
-                return ex.Message;
+                string error = stage + (file.Length == 0 ? "" : ": " + file) + " (" + ex.GetType().Name + ")";
+                if (ex is InvalidDataException && stage == "проверка комплекта Flowseal") error += ": " + ex.Message;
+                if (written.Count == 0) return error;
+                Report("ошибка, откатываю…");
+                var failed = new List<string>();
+                foreach (string relative in written)
+                {
+                    try
+                    {
+                        string target = CheckedPath(_engineDir, relative);
+                        if (existing.Contains(relative)) ReplaceFile(Path.Combine(_backupDir, relative), target, true);
+                        else File.Delete(target);
+                    }
+                    catch { failed.Add(relative); }
+                }
+                return error + (failed.Count == 0 ? "; изменения отменены" : "; не удалось восстановить: " + string.Join(", ", failed));
             }
         }
 
@@ -389,143 +337,101 @@ namespace AutoZapret.Update
         /// Копирование с ретраями: файлы движка могут быть заняты ещё секунду-две
         /// после остановки процесса (антивирус, индексатор, сам Windows).
         /// </summary>
-        private static bool CopyWithRetry(string source, string target, int attempts = 12)
+        private static void ReplaceFile(string source, string target, bool overwrite)
         {
-            for (int i = 0; i < attempts; i++)
-            {
-                try
-                {
-                    File.Copy(source, target, true);
-                    return true;
-                }
-                catch (IOException)
-                {
-                    Thread.Sleep(250);
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    Thread.Sleep(250);
-                }
-            }
-
-            // последняя попытка через временный файл: иногда помогает, когда
-            // целевой файл заблокирован, а переименование разрешено
+            if (Directory.Exists(target)) throw new IOException("вместо файла найден каталог");
+            Directory.CreateDirectory(Path.GetDirectoryName(target));
+            string temp = target + "." + Guid.NewGuid().ToString("N") + ".upd";
             try
             {
-                string temp = target + ".upd";
-                File.Copy(source, temp, true);
-                if (File.Exists(target)) File.Delete(target);
-                File.Move(temp, target);
-                return true;
+                if (source == null) File.WriteAllText(temp, FlowsealTag, new UTF8Encoding(false));
+                else File.Copy(source, temp);
+                for (int attempt = 0; ; attempt++)
+                {
+                    try { File.Move(temp, target, overwrite); return; }
+                    catch (Exception ex) when (attempt < 11 && (ex is IOException || ex is UnauthorizedAccessException))
+                    { Thread.Sleep(250); }
+                }
             }
-            catch
-            {
-                return false;
-            }
+            finally { try { File.Delete(temp); } catch { } }
         }
 
-        // --------------------------------------------------------------- backup
-
-        private string Backup()
+        private static string CheckedPath(string root, string relative)
         {
-            try
+            string path = root;
+            if (Directory.Exists(root) && (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("каталог движка является ссылкой");
+            foreach (string part in relative.Split(Path.DirectorySeparatorChar))
             {
-                if (Directory.Exists(_backupDir)) Directory.Delete(_backupDir, true);
-                Directory.CreateDirectory(_backupDir);
-
-                foreach (string sub in new[] { "bin", "lists", "utils" })
-                {
-                    string src = Path.Combine(_engineDir, sub);
-                    if (!Directory.Exists(src)) continue;
-
-                    string dst = Path.Combine(_backupDir, sub);
-                    Directory.CreateDirectory(dst);
-
-                    foreach (string file in Directory.GetFiles(src))
-                    {
-                        try { File.Copy(file, Path.Combine(dst, Path.GetFileName(file)), true); }
-                        catch { }
-                    }
-                }
-
-                string versionFile = Path.Combine(_engineDir, "version.txt");
-                if (File.Exists(versionFile))
-                    File.Copy(versionFile, Path.Combine(_backupDir, "version.txt"), true);
-
-                Log.Info("UPD", "резервная копия: " + _backupDir);
-                return null;
+                path = Path.Combine(path, part);
+                if ((Directory.Exists(path) || File.Exists(path)) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("ссылка в каталоге: " + relative);
             }
-            catch (Exception ex)
-            {
-                return ex.Message;
-            }
+            return path;
         }
 
-        private void Restore()
+        private static List<string> CollectFiles(string source)
         {
-            try
+            var files = new List<string>();
+            foreach (string folder in new[] { "bin", "lua", "lists", "utils" })
             {
-                if (!Directory.Exists(_backupDir)) return;
-
-                foreach (string sub in new[] { "bin", "lists", "utils" })
+                string directory = CheckedPath(source, folder);
+                if (!Directory.Exists(directory)) continue;
+                var options = new EnumerationOptions { RecurseSubdirectories = folder == "lua",
+                    AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
+                foreach (string path in Directory.EnumerateFiles(directory, "*", options))
                 {
-                    string src = Path.Combine(_backupDir, sub);
-                    if (!Directory.Exists(src)) continue;
-
-                    string dst = Path.Combine(_engineDir, sub);
-                    Directory.CreateDirectory(dst);
-
-                    foreach (string file in Directory.GetFiles(src))
-                    {
-                        try { File.Copy(file, Path.Combine(dst, Path.GetFileName(file)), true); }
-                        catch { }
-                    }
+                    string name = Path.GetFileName(path).ToLowerInvariant();
+                    if (folder == "bin" && name != "winws2.exe" && name != "cygwin1.dll" && name != "windivert.dll" &&
+                        name != "windivert64.sys" && !name.EndsWith(".bin", StringComparison.Ordinal)) continue;
+                    if (folder == "lists" && (!name.EndsWith(".txt", StringComparison.Ordinal) ||
+                        name.EndsWith("-user.txt", StringComparison.Ordinal) || name == "ipset-all.txt")) continue;
+                    if (folder == "utils" && name != "targets.txt") continue;
+                    files.Add(Path.GetRelativePath(source, path));
                 }
+            }
 
-                Log.Info("UPD", "откат выполнен");
-            }
-            catch (Exception ex)
+            void Require(string folder, string name)
             {
-                Log.Error("UPD", "откат не удался: " + ex.Message);
+                string relative = Path.Combine(folder, name);
+                var info = new FileInfo(CheckedPath(source, relative));
+                if (!info.Exists || info.Length == 0 || info.Length > 64 * 1024 * 1024)
+                    throw new InvalidDataException("нет файла или неверный размер: " + relative);
             }
+            foreach (string name in new[] { "winws2.exe", "cygwin1.dll", "WinDivert.dll", "WinDivert64.sys" })
+            {
+                Require("bin", name);
+                using var stream = File.OpenRead(Path.Combine(source, "bin", name));
+                if (stream.ReadByte() != 'M' || stream.ReadByte() != 'Z' || (name == "winws2.exe" && stream.Length < 102400))
+                    throw new InvalidDataException("неверный формат: " + name);
+            }
+            foreach (string name in new[] { "blobs.lua", "zapret-lib.lua", "zapret-antidpi.lua",
+                "quic-upgrade.lua", "wssize-compensate.lua", "wssize-retry.lua" }) Require("lua", name);
+            Require("lists", "list-general.txt");
+            string blobs = File.ReadAllText(Path.Combine(source, "lua", "blobs.lua"));
+            MatchCollection names = Regex.Matches(blobs, "[\"']([A-Za-z0-9_.-]+\\.bin)[\"']");
+            if (names.Count == 0) throw new InvalidDataException("в blobs.lua нет ссылок на файлы");
+            foreach (Match match in names) Require("bin", match.Groups[1].Value);
+            files.Add("version2.txt");
+            return files;
         }
 
         // -------------------------------------------------------------- helpers
 
-        private string ReadLocalVersion()
+        internal string ReadLocalVersion()
         {
-            try
+            foreach (string name in new[] { "version2.txt", "version.txt" })
             {
-                string path = Path.Combine(_engineDir, "version.txt");
-                if (File.Exists(path)) return File.ReadAllText(path).Trim();
-            }
-            catch { }
-            return "";
-        }
-
-        private static string ReadVersionFrom(string repoDir)
-        {
-            try
-            {
-                string path = Path.Combine(repoDir, ".service", "version.txt");
-                if (File.Exists(path)) return File.ReadAllText(path).Trim();
-
-                string service = Path.Combine(repoDir, "service.bat");
-                if (File.Exists(service))
+                try
                 {
-                    foreach (string line in File.ReadAllLines(service))
-                    {
-                        int idx = line.IndexOf("LOCAL_VERSION=", StringComparison.OrdinalIgnoreCase);
-                        if (idx < 0) continue;
-
-                        string rest = line.Substring(idx + "LOCAL_VERSION=".Length).Trim().Trim('"');
-                        int end = rest.IndexOfAny(new[] { ' ', '"' });
-                        return end < 0 ? rest : rest.Substring(0, end);
-                    }
+                    string path = Path.Combine(_engineDir, name);
+                    if (!File.Exists(path)) continue;
+                    string value = File.ReadAllText(path).Trim();
+                    if (Regex.IsMatch(value, @"^v?\d+\.\d+\.\d+([-+][\w.-]+)?$")) return value;
                 }
+                catch { }
             }
-            catch { }
-            return "";
+            return "0.0.0";
         }
 
         private static bool WaitForWinwsGone(int timeoutMs)
@@ -558,12 +464,12 @@ namespace AutoZapret.Update
 
                 using (Process p = Process.Start(psi))
                 {
-                    p.StandardError.ReadToEnd();
-                    p.StandardOutput.ReadToEnd();
+                    p.BeginErrorReadLine();
+                    p.BeginOutputReadLine();
 
                     if (!p.WaitForExit(180000))
                     {
-                        try { p.Kill(); } catch { }
+                        try { p.Kill(true); p.WaitForExit(1500); } catch { }
                         return "таймаут git clone";
                     }
 
@@ -571,27 +477,8 @@ namespace AutoZapret.Update
                     return null;
                 }
             }
-            catch (Exception ex)
-            {
-                return ex.Message;
-            }
-        }
-
-        private static string Download(string url)
-        {
-            // Транспорт — PinnedHttp: имя разрешается через DoH, если системный
-            // DNS отдал чужой адрес. Формат ответа и его проверка не меняются:
-            // вызывающий по-прежнему получает текст или null.
-            PinnedResult result = PinnedHttp.GetWithFallback(url, 15000, 4 * 1024 * 1024);
-
-            if (!result.Ok)
-            {
-                LastError = result.Error;
-                Log.Warn("UPD", "скачивание " + url + ": " + result.Error);
-                return null;
-            }
-
-            return result.Body;
+            catch (System.ComponentModel.Win32Exception) { return "не удалось запустить Git; проверьте установку и PATH"; }
+            catch (Exception ex) { return "ошибка Git: " + ex.GetType().Name; }
         }
 
         private void Report(string message)

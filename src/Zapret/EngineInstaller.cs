@@ -490,18 +490,8 @@ namespace AutoZapret.Zapret
                     string dir = Path.GetDirectoryName(destination);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-                    // Один файл может не записаться (антивирус держит .sys, файл занят
-                    // прошлым запуском). Это не повод валить всю установку: остальные
-                    // нужны, а недостачу поймает проверка обязательных файлов.
-                    try
-                    {
-                        entry.ExtractToFile(destination, true);
-                        count++;
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn("ENGINE", "не распакован " + relative + ": " + ex.Message);
-                    }
+                    entry.ExtractToFile(destination, true);
+                    count++;
                 }
             }
 
@@ -584,8 +574,11 @@ namespace AutoZapret.Zapret
 
             foreach (string file in Directory.GetFiles(source))
             {
-                try { File.Copy(file, Path.Combine(target, Path.GetFileName(file)), true); }
-                catch (Exception ex) { Log.Warn("ENGINE", "не скопирован " + Path.GetFileName(file) + ": " + ex.Message); }
+                string name = Path.GetFileName(file);
+                string dest = Path.Combine(target, name);
+                if (File.Exists(dest) && (name.EndsWith("-user.txt", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("ipset-all.txt", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".enabled", StringComparison.OrdinalIgnoreCase))) continue;
+                File.Copy(file, dest, true);
             }
 
             foreach (string dir in Directory.GetDirectories(source))

@@ -1543,22 +1543,22 @@ setx HTTP_PROXY "http://127.0.0.1:12334"</pre>
         <div class="row">
           <div>
             <div class="row-label">Движок zapret</div>
-            <div class="row-hint" id="upd-engine-state">проверка не выполнялась</div>
+            <div class="row-hint" id="upd-engine-state" role="status">проверка не выполнялась</div>
           </div>
           <div style="display:flex;gap:8px">
             <button class="btn" id="btn-upd-engine-check">Проверить</button>
-            <button class="btn primary" id="btn-upd-engine-install" style="display:none">Обновить</button>
+            <button class="btn primary" id="btn-upd-engine-install" disabled style="display:none">Обновить</button>
           </div>
         </div>
 
         <div class="row">
           <div>
             <div class="row-label">Приложение</div>
-            <div class="row-hint" id="upd-app-state">проверка не выполнялась</div>
+            <div class="row-hint" id="upd-app-state" role="status">проверка не выполнялась</div>
           </div>
           <div style="display:flex;gap:8px">
             <button class="btn" id="btn-upd-app-check">Проверить</button>
-            <button class="btn primary" id="btn-upd-app-install" style="display:none">Обновить</button>
+            <button class="btn primary" id="btn-upd-app-install" disabled style="display:none">Обновить</button>
           </div>
         </div>
 
@@ -1573,7 +1573,7 @@ setx HTTP_PROXY "http://127.0.0.1:12334"</pre>
           </select>
         </div>
 
-        <div id="upd-progress" class="row-hint" style="margin-top:10px;display:none"></div>
+        <div id="upd-progress" class="row-hint" role="status" style="margin-top:10px;display:none"></div>
       </div>
 
       <div class="card">

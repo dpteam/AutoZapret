@@ -1,9 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
 using AutoZapret.App;
@@ -11,18 +8,7 @@ using AutoZapret.Core;
 
 namespace AutoZapret.Update
 {
-    /// <summary>
-    /// Самообновление приложения.
-    ///
-    /// Заменять запущенный exe нельзя — Windows не даст. Поэтому схема такая:
-    ///   1) скачать новый архив во временный каталог;
-    ///   2) сгенерировать .bat, который ждёт завершения нашего PID,
-    ///      копирует файлы и запускает новую версию;
-    ///   3) запустить .bat отдельно (без окна) и выйти.
-    ///
-    /// GitHub API без токена даёт 60 запросов в час на IP, поэтому при 403
-    /// переключаемся на Atom-ленту релизов — она без лимитов.
-    /// </summary>
+    /// <summary>Проверяет релиз, подготавливает пакет и передаёт замену отдельному процессу.</summary>
     public sealed class SelfUpdater
     {
         public const string Owner = "dpteam";
@@ -30,15 +16,15 @@ namespace AutoZapret.Update
 
         private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(1);
 
-        private static DateTime _lastCheck = DateTime.MinValue;
-        private static UpdateCheck _lastResult;
+        private static readonly object CacheGate = new object();
+        private static readonly Dictionary<string, (DateTime At, UpdateCheck Result)> Cache = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Последняя причина отказа загрузки. Живёт отдельным полем, потому что
         /// GetJson отдаёт null и по «нет сети», и по «сервер ответил 404» —
         /// а человеку нужны разные советы.
         /// </summary>
-        private static string LastError;
+        private string LastError;
 
         /// <summary>Канал обновлений: `stable` или `beta`. Ставится из настроек перед Check().</summary>
         public string Channel = "stable";
@@ -53,15 +39,11 @@ namespace AutoZapret.Update
         /// <summary>Проверяет наличие новой версии (с кэшем на час).</summary>
         public UpdateCheck Check(bool force = false)
         {
-            if (!force && _lastResult != null && DateTime.UtcNow - _lastCheck < CacheTtl
-                && !string.Equals(_lastResult.Channel, Channel, StringComparison.OrdinalIgnoreCase))
+            lock (CacheGate)
             {
-                // канал сменился — кэш от другого канала не годится
-                force = true;
+                if (!force && Cache.TryGetValue(Channel, out var cached) && DateTime.UtcNow - cached.At < CacheTtl)
+                    return cached.Result;
             }
-
-            if (!force && _lastResult != null && DateTime.UtcNow - _lastCheck < CacheTtl)
-                return _lastResult;
 
             UpdateCheck check = new UpdateCheck { CurrentVersion = AppInfo.Version, Channel = Channel };
 
@@ -96,7 +78,8 @@ namespace AutoZapret.Update
             if (tag == null)
             {
                 Report("лента релизов недоступна, пробую API…");
-                tag = IsBeta ? TryApiList() : TryApi();
+                tag = TryApiList();
+                if (tag == null && !IsBeta) tag = TryApi();
             }
 
             if (tag == null)
@@ -107,21 +90,18 @@ namespace AutoZapret.Update
                 // и зеркало.
                 check.Message = "не удалось проверить: " +
                                 (string.IsNullOrEmpty(LastError) ? "нет сети или репозиторий недоступен" : LastError);
-                _lastResult = check;
-                _lastCheck = DateTime.UtcNow;
                 return check;
             }
 
             check.Ok = true;
             check.LatestVersion = tag;
             check.Prerelease = UpdateCheck.IsPrerelease(tag);
-            check.Url = "https://github.com/" + Owner + "/" + Repo + "/releases/latest";
+            check.Url = "https://github.com/" + Owner + "/" + Repo + "/releases/tag/v" + tag;
             check.Message = check.HasUpdate
                 ? "доступна версия " + tag + " (сейчас " + AppInfo.Version + ")"
                 : "установлена последняя версия";
 
-            _lastResult = check;
-            _lastCheck = DateTime.UtcNow;
+            lock (CacheGate) Cache[Channel] = (DateTime.UtcNow, check);
 
             Log.Info("UPD", "приложение: " + check.Message);
             return check;
@@ -150,7 +130,7 @@ namespace AutoZapret.Update
         }
 
         /// <summary>
-        /// Канал beta: списком релизов, включая пре-релизы.
+        /// Список релизов доступен и когда все выпуски 0.x помечены prerelease.
         /// `/releases/latest` пре-релизы не отдаёт вообще, поэтому нужен отдельный путь.
         /// Берём не «первый в списке» (порядок — по дате создания, а не по версии),
         /// а максимальную версию.
@@ -177,10 +157,10 @@ namespace AutoZapret.Update
 
                     if (Json.GetBool(release, "draft", false)) continue;
 
-                    string tag = SanitizeTag(Json.GetString(release, "tag_name", ""), true);
+                    string tag = SanitizeTag(Json.GetString(release, "tag_name", ""), IsBeta);
                     if (tag == null) continue;
 
-                    if (best == null || UpdateCheck.CompareVersions(tag, best) > 0) best = tag;
+                    if (best == null || UpdateCheck.CompareReleases(tag, best) > 0) best = tag;
                 }
 
                 return best;
@@ -201,18 +181,12 @@ namespace AutoZapret.Update
         /// отвечает вовсе, а через DoH то же имя разрешалось в настоящий
         /// 140.82.121.5. Раньше это выглядело как «нет сети».
         /// </summary>
-        private static string GetJson(string url)
+        private string GetJson(string url)
         {
             Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            headers["Accept"] = "application/vnd.github+json";
+            headers["Accept"] = url.EndsWith(".atom", StringComparison.Ordinal) ? "application/atom+xml" : "application/vnd.github+json";
 
-            // Токен поднимает лимит GitHub API с 60 запросов в час до 5000.
-            // Он нужен только разработчику; обычный пользователь идёт без него,
-            // и путь доставки от этого не меняется.
-            string token = Environment.GetEnvironmentVariable("GH_TOKEN");
-            if (string.IsNullOrEmpty(token)) token = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
-            if (!string.IsNullOrEmpty(token)) headers["Authorization"] = "Bearer " + token;
-
+            // Публичные релизы доступны анонимно. Не передаём окружение разработчика в запросы обновления.
             PinnedResult result = PinnedHttp.GetWithFallback(url, 12000, 8 * 1024 * 1024, headers);
 
             if (!result.Ok)
@@ -254,7 +228,7 @@ namespace AutoZapret.Update
                     string tag = SanitizeTag(match.Groups[1].Value, IsBeta);
                     if (tag == null) continue;
 
-                    if (best == null || UpdateCheck.CompareVersions(tag, best) > 0) best = tag;
+                    if (best == null || UpdateCheck.CompareReleases(tag, best) > 0) best = tag;
                 }
 
                 return best;
@@ -278,250 +252,79 @@ namespace AutoZapret.Update
         /// </summary>
         public static string SanitizeTag(string tag, bool allowPrerelease)
         {
-            if (string.IsNullOrEmpty(tag)) return null;
-
-            string value = tag.Trim();
-
-            if (value.IndexOf("fork", StringComparison.OrdinalIgnoreCase) >= 0) return null;
-            if (value.IndexOf("custom", StringComparison.OrdinalIgnoreCase) >= 0) return null;
-
-            string digits = value.TrimStart('v', 'V');
-            if (digits.Length == 0) return null;
-            if (!char.IsDigit(digits[0])) return null;
-
-            int cut = digits.IndexOfAny(new[] { '-', '+' });
-
-            if (cut < 0) return digits;             // обычный релиз
-
-            if (!allowPrerelease) return null;      // стабильный канал пре-релизы не видит
-
-            string suffix = digits.Substring(cut + 1).ToLowerInvariant();
-            if (suffix.Length == 0) return null;
-
-            // пускаем только осмысленные метки: beta / rc / alpha / pre
-            bool known =
-                suffix.StartsWith("beta", StringComparison.Ordinal) ||
-                suffix.StartsWith("rc", StringComparison.Ordinal) ||
-                suffix.StartsWith("alpha", StringComparison.Ordinal) ||
-                suffix.StartsWith("pre", StringComparison.Ordinal);
-
-            return known ? digits : null;
+            if (string.IsNullOrWhiteSpace(tag)) return null;
+            Match m = Regex.Match(tag.Trim(), @"^[vV]?([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})(-(?:alpha|beta|pre|rc)(?:\.?[0-9]{1,6})?)?$",
+                RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+            if (!m.Success || (!allowPrerelease && m.Groups[2].Success)) return null;
+            return m.Groups[1].Value + m.Groups[2].Value;
         }
 
-        // ---------------------------------------------------------------- install
-
-        /// <summary>
-        /// Скачивает и применяет обновление. Возвращает null при успехе.
-        /// После успеха приложение должно выйти — заменщик сам запустит новую версию.
-        /// </summary>
-        public string Install(string version, string zipUrl)
+        /// <summary>Успех означает, что проверенный пакет передан заменщику.</summary>
+        public string Install(string version, Func<bool> stopEngine, System.Threading.CancellationToken token)
         {
+            if (SanitizeTag(version, IsBeta) != version || string.IsNullOrEmpty(version) ||
+                UpdateCheck.CompareReleases(version, AppInfo.Version) <= 0) return "Версия обновления не подходит.";
+            if (!Paths.BaseDirWritable()) return "Нет прав на запись в каталог программы.";
+            string work = Path.Combine(Paths.BaseDir, ".az-update-" + Guid.NewGuid().ToString("N"));
+            bool stopped = false, launched = false;
             try
             {
-                string temp = Path.Combine(Path.GetTempPath(), "az-app-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-                Directory.CreateDirectory(temp);
-
-                string archive = Path.Combine(temp, "update.zip");
-
+                Directory.CreateDirectory(work);
+                string archive = Path.Combine(work, "update.zip");
                 Report("скачиваю " + version + "…");
-                string downloadError = DownloadFile(zipUrl, archive);
-                if (downloadError != null) return downloadError;
+                string error = DownloadFile(PortableZipUrl(version), archive);
+                if (error != null) return error;
+                token.ThrowIfCancellationRequested();
+                Report("проверяю SHA-256 и содержимое архива…");
+                error = VerifyArchive(archive, version, out string digest);
+                if (error != null) return error;
+                string preview = Path.Combine(work, "preview");
+                PortableUpdate.Extract(archive, preview, version, token);
+                Directory.Delete(preview, true);
+                token.ThrowIfCancellationRequested();
 
-                long size = new FileInfo(archive).Length;
-                if (size < 100 * 1024)
-                    return "архив подозрительно мал (" + size + " байт)";
-
-                // ---- проверка целостности. ОБЯЗАТЕЛЬНА, без «нет хеша — пропускаем»:
-                //      иначе достаточно не отдать checksums.txt, и защиты нет.
-                Report("проверяю SHA-256…");
-                string integrityError = VerifyArchive(archive, version);
-                if (integrityError != null) return integrityError;
-
-                Report("распаковываю…");
-                string extract = Path.Combine(temp, "new");
-                Directory.CreateDirectory(extract);
-
-                string unzipError = ExtractZip(archive, extract);
-                if (unzipError != null) return unzipError;
-
-                if (!File.Exists(Path.Combine(extract, "AutoZapret.exe")))
-                    return "в архиве нет AutoZapret.exe";
-
-                // ---- служба держит наш exe
-                //
-                // Если служба работает, то AutoZapret.exe занят ЕЁ процессом
-                // (--service), и xcopy не сможет его перезаписать. Хуже того,
-                // при падении служба перезапускается сама и будет драться с
-                // заменщиком за файл. Поэтому останавливаем её ДО замены и
-                // поднимаем после — это и есть «обновление при службе».
-                Report("проверяю службу…");
-                bool serviceWasRunning = StopServiceForUpdate();
-
-                Report("готовлю замену…");
-                string batPath = WriteReplacer(temp, extract, serviceWasRunning);
-                if (batPath == null)
+                var service = ServiceManager.Query();
+                if (service.StartPending || service.StopPending) return "Дождитесь завершения операции со службой.";
+                if (service.Running && PortableUpdate.IsServiceFor(ServiceManager.ExePath))
                 {
-                    if (serviceWasRunning) StartServiceAfterUpdate();
-                    return "не удалось создать скрипт замены";
+                    Report("останавливаю службу…");
+                    var result = ServiceManager.Stop();
+                    if (!result.Ok) return "Не удалось остановить службу: " + result.Message;
+                    stopped = true;
                 }
-
-                Report("перезапускаюсь…");
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = "/c \"" + batPath + "\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                });
-
-                Log.Info("UPD", "обновление до " + version + " запущено, выходим");
+                Report("готовлю замену файлов…");
+                if (!stopEngine()) return "Не удалось освободить файлы движка. Обновление отменено.";
+                token.ThrowIfCancellationRequested();
+                PortableUpdate.Launch(work, version, digest, stopped);
+                launched = true;
                 return null;
             }
             catch (Exception ex)
             {
                 Log.Exception("UPD", "установка приложения", ex);
-                return ex.Message;
+                return ex is InvalidDataException ? ex.Message : "Сбой подготовки обновления: " + ex.GetType().Name;
             }
-        }
-
-        /// <summary>
-        /// Остановить службу перед заменой файлов. true — она работала и её
-        /// надо вернуть после обновления.
-        ///
-        /// Не через ServiceManager напрямую: там проверка прав, а обновление
-        /// может идти и без админа (тогда службы точно нет). Ошибку глушим —
-        /// если службу остановить не удалось, обновление всё равно попробуем,
-        /// но предупредим: файл может оказаться занят.
-        /// </summary>
-        private static bool StopServiceForUpdate()
-        {
-            try
+            finally
             {
-                ServiceStatus status = ServiceManager.Query();
-
-                if (!status.Installed || (!status.Running && !status.StartPending))
-                    return false;
-
-                Log.Info("UPD", "служба работает — останавливаю её на время обновления");
-
-                ServiceResult result = ServiceManager.Stop();
-
-                if (!result.Ok)
+                if (!launched)
                 {
-                    Log.Warn("UPD", "служба не остановилась: " + result.Message +
-                                    " — замена файлов может не пройти");
+                    if (stopped)
+                    {
+                        var restored = ServiceManager.Start();
+                        if (!restored.Ok) Report("Не удалось вернуть службу: " + restored.Message);
+                    }
+                    try { Directory.Delete(work, true); } catch { }
                 }
-
-                return true;
             }
-            catch (Exception ex)
-            {
-                Log.Warn("UPD", "проверка службы: " + ex.Message);
-                return false;
-            }
-        }
-
-        /// <summary>Вернуть службу после неудачной подготовки обновления.</summary>
-        private static void StartServiceAfterUpdate()
-        {
-            try
-            {
-                ServiceResult result = ServiceManager.Start();
-
-                if (!result.Ok)
-                    Log.Warn("UPD", "служба не поднялась обратно: " + result.Message);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("UPD", "запуск службы: " + ex.Message);
-            }
-        }
-
-        /// <summary>
-        /// Скрипт-заменщик. Ждёт нашего PID, потом копирует.
-        /// Без ожидания Windows не даст перезаписать запущенный exe.
-        /// </summary>
-        private static string WriteReplacer(string tempDir, string extractDir, bool restartService = false)
-        {
-            try
-            {
-                string targetDir = Paths.BaseDir.TrimEnd('\\');
-                int pid = Process.GetCurrentProcess().Id;
-                string exePath = Application_ExecutablePath();
-
-                string batPath = Path.Combine(tempDir, "replace.bat");
-
-                StringBuilder bat = new StringBuilder();
-                bat.AppendLine("@echo off");
-                bat.AppendLine("chcp 65001 >nul");
-                bat.AppendLine("setlocal");
-                bat.AppendLine("title AutoZapret update");
-                bat.AppendLine();
-                bat.AppendLine("rem ждём, пока наш процесс завершится");
-                bat.AppendLine(":wait");
-                bat.AppendLine("tasklist /FI \"PID eq " + pid + "\" 2>nul | find \"" + pid + "\" >nul");
-                bat.AppendLine("if not errorlevel 1 (");
-                bat.AppendLine("  ping -n 2 127.0.0.1 >nul");
-                bat.AppendLine("  goto wait");
-                bat.AppendLine(")");
-                bat.AppendLine();
-                bat.AppendLine("rem на всякий случай гасим движок");
-                bat.AppendLine("taskkill /IM winws.exe /F >nul 2>&1");
-                bat.AppendLine("taskkill /IM winws2.exe /F >nul 2>&1");
-                bat.AppendLine("ping -n 2 127.0.0.1 >nul");
-                bat.AppendLine();
-
-                // Служба запускает ТОТ ЖЕ exe, который мы сейчас заменяем.
-                // Если её не остановить, xcopy упрётся в занятый файл, а
-                // восстановление после «падения» начнёт драться с нами за
-                // этот же файл — обновление будет циклически ломаться.
-                if (restartService)
-                {
-                    bat.AppendLine("rem служба держала обновляемый exe — останавливаем");
-                    bat.AppendLine("sc stop \"" + ServiceManager.Name + "\" >nul 2>&1");
-                    bat.AppendLine("ping -n 4 127.0.0.1 >nul");
-                }
-
-                bat.AppendLine("rem копируем поверх");
-                bat.AppendLine("xcopy \"" + extractDir + "\\*\" \"" + targetDir + "\\\" /E /Y /I /Q >nul");
-                bat.AppendLine();
-
-                if (restartService)
-                {
-                    bat.AppendLine("rem возвращаем службу — она уже на новой версии");
-                    bat.AppendLine("sc start \"" + ServiceManager.Name + "\" >nul 2>&1");
-                    bat.AppendLine("ping -n 2 127.0.0.1 >nul");
-                }
-
-                bat.AppendLine("rem запускаем новую версию");
-                bat.AppendLine("start \"\" \"" + exePath + "\"");
-                bat.AppendLine();
-                bat.AppendLine("rem убираем за собой");
-                bat.AppendLine("del \"%~f0\"");
-
-                File.WriteAllText(batPath, bat.ToString(), new UTF8Encoding(false));
-                return batPath;
-            }
-            catch (Exception ex)
-            {
-                Log.Error("UPD", "скрипт замены: " + ex.Message);
-                return null;
-            }
-        }
-
-        private static string Application_ExecutablePath()
-        {
-            try { return System.Windows.Forms.Application.ExecutablePath; }
-            catch { return Process.GetCurrentProcess().MainModule.FileName; }
         }
 
         /// <summary>
         /// Скачивает checksums.txt релиза и сверяет хеш архива.
         /// Возвращает null при успехе или текстовую причину отказа.
         /// </summary>
-        private string VerifyArchive(string archive, string version)
+        private string VerifyArchive(string archive, string version, out string digest)
         {
+            digest = null;
             string checksumsPath = Path.Combine(Path.GetDirectoryName(archive), "checksums.txt");
 
             string downloadError = DownloadFile(ChecksumsUrl(version), checksumsPath);
@@ -554,6 +357,7 @@ namespace AutoZapret.Update
                 return "проверка целостности не прошла: " + result.Text();
             }
 
+            digest = result.Actual;
             Log.Info("UPD", "SHA-256 архива совпал: " + result.Actual.Substring(0, 16) + "…");
             return null;
         }
@@ -563,7 +367,8 @@ namespace AutoZapret.Update
             // Архив и контрольные суммы — байты, а не текст: пишем Raw,
             // иначе перекодировка в UTF-8 испортит zip и SHA-256 не сойдётся
             // (и виноватой будет «подмена архива»).
-            PinnedResult result = PinnedHttp.GetWithFallback(url, 30000, 64 * 1024 * 1024);
+            bool archive = url.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+            PinnedResult result = PinnedHttp.GetWithFallback(url, archive ? 90000 : 15000, archive ? 128 * 1024 * 1024 : 256 * 1024);
 
             if (!result.Ok)
                 return "скачивание: " + result.Error;
@@ -576,34 +381,6 @@ namespace AutoZapret.Update
             catch (Exception ex)
             {
                 return "запись файла: " + ex.Message;
-            }
-        }
-
-        private static string ExtractZip(string archive, string target)
-        {
-            try
-            {
-                using (System.IO.Compression.ZipArchive zip =
-                       System.IO.Compression.ZipFile.OpenRead(archive))
-                {
-                    foreach (System.IO.Compression.ZipArchiveEntry entry in zip.Entries)
-                    {
-                        if (string.IsNullOrEmpty(entry.Name)) continue;   // это каталог
-
-                        string dest = Path.Combine(target, entry.FullName.Replace('/', '\\'));
-                        string dir = Path.GetDirectoryName(dest);
-                        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-
-                        try { entry.ExtractToFile(dest, true); }
-                        catch (Exception ex) { Log.Warn("UPD", "распаковка " + entry.Name + ": " + ex.Message); }
-                    }
-                }
-
-                return null;
-            }
-            catch (Exception ex)
-            {
-                return "распаковка: " + ex.Message;
             }
         }
 

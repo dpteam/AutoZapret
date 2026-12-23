@@ -21,6 +21,13 @@ namespace AutoZapret.App
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "--apply-update") return Update.PortableUpdate.Run(args);
+            // Проверка установленного EXE не должна создавать data или менять журнал пользователя.
+            if (HasFlag(args, "--version") && !HasFlag(args, "--service"))
+            {
+                Console.WriteLine(AppInfo.Name + " " + AppInfo.Version);
+                return 0;
+            }
             Paths.EnsureDirectories();
             Log.MinLevel = LogLevel.Info;
             Log.Info("APP", AppInfo.Summary());
@@ -66,11 +73,6 @@ namespace AutoZapret.App
                 return ServiceManager.RunCli(args);
             }
 
-            if (HasFlag(args, "--version"))
-            {
-                Console.WriteLine(AppInfo.Name + " " + AppInfo.Version);
-                return 0;
-            }
             if (HasFlag(args, "--probe")) return Diag.DiagCommand.RunProbe(args);
             if (HasFlag(args, "--dns-check")) return Diag.DnsCheckCommand.Run(args);
             if (HasFlag(args, "--strategies")) return Diag.DiagCommand.RunStrategies(args);

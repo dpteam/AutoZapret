@@ -299,6 +299,8 @@ namespace AutoZapret.App
 
                 Section("каналы обновлений");
                 TestUpdateChannels();
+                EngineUpdateTests.Run((name, ok) => Check(name, ok, "локальная проверка"));
+                PortableUpdateTests.Run((name, ok) => Check(name, ok, "локальная проверка"));
 
                 Section("счётчики трафика");
                 TestNetStats();

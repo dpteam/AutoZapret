@@ -833,7 +833,10 @@
         setSwitch("set-update-lists", s.updateLists);
 
         var channel = document.getElementById("set-update-channel");
-        if (channel && s.updateChannel) channel.value = s.updateChannel;
+        if (channel && s.updateChannel && channel.value !== s.updateChannel) {
+            channel.value = s.updateChannel;
+            invalidateAppUpdate();
+        }
 
         if (pendingSettings.reconnectOnStrategy === undefined) setSwitch("set-reconnect", s.reconnectOnStrategy !== false);
 
@@ -3427,27 +3430,25 @@
 
             if (!target.closest("#btn-engine-download")) return;
 
-            var button = target.closest("#btn-engine-download");
-            button.disabled = true;
-            button.textContent = t("Скачиваю…");
+            if (activeUpdate) return;
 
             var status = document.getElementById("engine-download-status");
             if (status) { status.textContent = ""; status.className = "row-hint"; }
 
-            send("engine.download");
+            startUpdate("engine", "download", "engine.download", "engine-download");
         });
     }
 
     function renderEngineProgress(msg) {
+        if (!currentUpdate(msg) || activeUpdate.mode !== "download") return;
+        if (msg.done) finishUpdate();
+        else armUpdateTimeout();
         var status = document.getElementById("engine-download-status");
         if (!status) return;
 
         status.textContent = msg.line || "";
 
         if (msg.done) {
-            var button = document.getElementById("btn-engine-download");
-            if (button) { button.disabled = false; button.textContent = t("Скачать движок"); }
-
             status.className = "row-hint " + (msg.ok ? "diag-ok" : "diag-bad");
             if (!msg.ok) status.textContent = t("Не удалось:") + " " + (msg.error || "?");
         }
@@ -4997,28 +4998,118 @@
         });
     }
 
+    var activeUpdate = null;
+    var updateAvailable = { app: false, engine: false };
+    var updateSerial = 0;
+    var progressTarget = null;
+
+    function currentUpdate(msg) {
+        return activeUpdate && (msg.requestId === undefined || msg.requestId === activeUpdate.requestId);
+    }
+
+    var updateControls = {
+        app: { check: "btn-upd-app-check", install: "btn-upd-app-install" },
+        engine: { check: "btn-upd-engine-check", install: "btn-upd-engine-install" }
+    };
+
+    function refreshUpdateButtons() {
+        ["app", "engine"].forEach(function (target) {
+            var mode = activeUpdate && activeUpdate.target === target && activeUpdate.mode;
+            var check = document.getElementById(updateControls[target].check);
+            var install = document.getElementById(updateControls[target].install);
+            check.disabled = !!activeUpdate;
+            check.textContent = t(mode === "check" ? "Проверяю…" : "Проверить");
+            install.disabled = !!activeUpdate || !updateAvailable[target];
+            install.style.display = updateAvailable[target] || mode === "install" ? "" : "none";
+            install.textContent = t(mode === "install" ? "Обновляю…" : "Обновить");
+        });
+        var download = document.getElementById("btn-engine-download");
+        download.disabled = !!activeUpdate;
+        download.textContent = t(activeUpdate && activeUpdate.mode === "download" ? "Скачиваю…" : "Скачать движок");
+        document.getElementById("set-update-channel").disabled = !!activeUpdate;
+    }
+
+    function updateHint(target, message, style) {
+        var el = document.getElementById("upd-" + target + "-state");
+        el.textContent = message;
+        el.className = "row-hint " + (style || "");
+    }
+
+    function updateProgress(target, line, style) {
+        progressTarget = target;
+        var el = document.getElementById("upd-progress");
+        el.textContent = line || "";
+        el.style.display = line ? "" : "none";
+        el.className = "row-hint " + (style || "");
+    }
+
+    function invalidateAppUpdate() {
+        if (activeUpdate && activeUpdate.target === "app") activeUpdate.stale = true;
+        updateAvailable.app = false;
+        updateHint("app", t("проверка не выполнялась"));
+        if (progressTarget === "app") updateProgress(null, "");
+        refreshUpdateButtons();
+    }
+
+    function armUpdateTimeout() {
+        var op = activeUpdate;
+        clearTimeout(op.timer);
+        op.timer = setTimeout(function () {
+            if (activeUpdate === op) failUpdate(t("Время ожидания ответа истекло. Проверьте обновления ещё раз."), true);
+        }, op.mode === "check" ? 60000 : 300000);
+    }
+
+    function finishUpdate() {
+        clearTimeout(activeUpdate.timer);
+        activeUpdate = null;
+        refreshUpdateButtons();
+    }
+
+    function failUpdate(message, timeout) {
+        var op = activeUpdate;
+        if (op.mode === "download") {
+            renderEngineProgress({ done: true, ok: false, error: message });
+            return;
+        }
+        if (timeout) updateAvailable[op.target] = false;
+        if (!op.stale) {
+            updateHint(op.target, message, "diag-bad");
+            updateProgress(op.target, op.mode === "install" ? message : "", "diag-bad");
+        }
+        finishUpdate();
+    }
+
+    function startUpdate(target, mode, action, errorAction) {
+        if (activeUpdate || (mode === "install" && !updateAvailable[target])) return;
+        if (target === "app" && mode === "install" &&
+            !confirm(t("Программа закроется, обновится и запустится снова. Продолжить?"))) return;
+        activeUpdate = { target: target, mode: mode, errorAction: errorAction, requestId: ++updateSerial };
+        if (mode !== "install") updateAvailable[target] = false;
+        updateProgress(null, "");
+        updateHint(target, t(mode === "check" ? "Проверяю…" : mode === "install" ? "Обновляю…" : "проверка не выполнялась"));
+        refreshUpdateButtons();
+        armUpdateTimeout();
+        send(action, {requestId: activeUpdate.requestId});
+    }
+
     function initUpdates() {
-        bindAction("btn-upd-engine-check", "upd.engine.check", "Проверяю…");
-        bindAction("btn-upd-app-check", "upd.app.check", "Проверяю…");
-
-        var install = document.getElementById("btn-upd-engine-install");
-        if (install) install.addEventListener("click", function () {
-            install.disabled = true;
-            install.textContent = "Обновляю…";
-            send("upd.engine.install");
-        });
-
-        var appInstall = document.getElementById("btn-upd-app-install");
-        if (appInstall) appInstall.addEventListener("click", function () {
-            if (!confirm("Программа закроется, обновится и запустится снова. Продолжить?")) return;
-            appInstall.disabled = true;
-            appInstall.textContent = "Обновляю…";
-            send("upd.app.install");
-        });
+        refreshUpdateButtons();
+        function bindUpdate(target, mode, action, errorAction) {
+            document.getElementById(updateControls[target][mode]).addEventListener("click", function () {
+                startUpdate(target, mode, action, errorAction);
+            });
+        }
+        bindUpdate("app", "check", "upd.app.check", "upd-app");
+        bindUpdate("app", "install", "upd.app.install", "upd-app-install");
+        bindUpdate("engine", "check", "upd.engine.check", "upd-engine");
+        bindUpdate("engine", "install", "upd.engine.install", "upd-install");
 
         var channel = document.getElementById("set-update-channel");
         if (channel) channel.addEventListener("change", function () {
+            invalidateAppUpdate();
             queueSave({ updateChannel: channel.value });
+            clearTimeout(saveTimer);
+            flushSave();
         });
 
         var language = document.getElementById("set-language");
@@ -5028,29 +5119,31 @@
     }
 
     function renderUpdateState(msg) {
-        var el = document.getElementById("upd-" + msg.target + "-state");
-        if (!el) return;
-
-        el.textContent = msg.message || "";
-        el.className = "row-hint " + (msg.ok ? (msg.hasUpdate ? "diag-warn" : "diag-ok") : "diag-bad");
-
-        var install = document.getElementById("btn-upd-" + msg.target + "-install");
-        if (install) {
-            install.style.display = msg.hasUpdate ? "" : "none";
-            install.disabled = false;
-            install.textContent = "Обновить";
-        }
+        if (!currentUpdate(msg) || activeUpdate.mode !== "check" || activeUpdate.target !== msg.target) return;
+        if (activeUpdate.stale) { finishUpdate(); return; }
+        updateAvailable[msg.target] = !!(msg.ok && msg.hasUpdate);
+        updateHint(msg.target, msg.message || (msg.ok ? "" : t("Ошибка")),
+            msg.ok ? (msg.hasUpdate ? "diag-warn" : "diag-ok") : "diag-bad");
+        updateProgress(null, "");
+        finishUpdate();
     }
 
     function renderUpdateProgress(msg) {
-        var el = document.getElementById("upd-progress");
-        if (!el) return;
-
-        el.textContent = msg.line || "";
-        el.style.display = msg.line ? "" : "none";
-        if (msg.done) {
-            el.className = "row-hint " + (msg.ok ? "diag-ok" : "diag-bad");
+        var op = activeUpdate;
+        if (!currentUpdate(msg) || op.mode === "download" || (msg.target && msg.target !== op.target)) return;
+        if (!msg.done) {
+            armUpdateTimeout();
+            if (!op.stale) updateProgress(op.target, msg.line);
+            return;
         }
+        if (op.mode === "check" && msg.ok) return;
+        if (!msg.ok) { failUpdate(msg.line || t("Ошибка")); return; }
+        updateAvailable[op.target] = false;
+        if (!op.stale) {
+            updateHint(op.target, msg.line || t("Обновление завершено"), "diag-ok");
+            updateProgress(op.target, msg.line, "diag-ok");
+        }
+        finishUpdate();
     }
 
     function renderAuto(msg) {
@@ -5534,6 +5627,12 @@
 
             case "error":
                 console.warn("ошибка от ядра:", msg.message);
+                if (msg.requestId !== undefined && !currentUpdate(msg)) break;
+                if (activeUpdate && msg.action === activeUpdate.errorAction) {
+                    failUpdate(msg.message || t("Ошибка"));
+                    showToast(msg.message || t("Ошибка"));
+                    break;
+                }
                 if (msg.action === "proxy-test") renderProxyTest({ advice: msg.message || t("Ошибка") });
                 if (msg.action === "proxy-toggle") document.getElementById("proxy-toggle").disabled = false;
                 if (msg.action === "secret.show") hideSecret();
