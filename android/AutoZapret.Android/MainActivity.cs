@@ -26,6 +26,7 @@ namespace AutoZapret.Android
     /// </summary>
     [Activity(Label = "AutoZapret", MainLauncher = true,
               Theme = "@android:style/Theme.Material.NoActionBar")]
+    [IntentFilter(new[] { Intent.ActionMain }, Categories = new[] { Intent.CategoryLeanbackLauncher })]
     public sealed partial class MainActivity : Activity
     {
         private WebView _web;
@@ -81,7 +82,9 @@ namespace AutoZapret.Android
 
             SetContentView(_web);
 
-            _web.LoadUrl("file:///android_asset/mobile.html");
+            _television = TvMode.IsTelevision(this);
+            if (_television) PrepareTv();
+            _web.LoadUrl("file:///android_asset/mobile.html" + (_television ? "#tv" : ""));
 
             // Раз в секунду — свежие счётчики. UI-поток не трогаем: Deliver
             // сам переходит в него через RunOnUiThread.
@@ -430,6 +433,10 @@ namespace AutoZapret.Android
 
                 switch (action)
                 {
+                    case "tv.exit":
+                        if (_television) RunOnUiThread(Finish);
+                        break;
+
                     case "ready":
                         SendTechniques();
                         PushState();
@@ -939,11 +946,9 @@ namespace AutoZapret.Android
             Deliver(msg.ToString());
         }
 
-        private static string ModeLabel(string mode)
+        private string ModeLabel(string mode)
         {
-            if (mode == AppSelection.ModeOnly) return "только выбранные";
-            if (mode == AppSelection.ModeExcept) return "все, кроме выбранных";
-            return "весь телефон";
+            return _television && mode == AppSelection.ModeAll ? "все приложения" : AppSelection.DescribeMode(mode);
         }
 
         /// <summary>Список техник — из движка, а не из разметки.</summary>
@@ -1538,6 +1543,9 @@ namespace AutoZapret.Android
 
             bool running = active != null;
             bool vpn = ZapretVpnService.IsRunning;
+            string appMode = AppSelection.LoadMode(this);
+            bool appsChanged = vpn && (appMode != ZapretVpnService.AppliedAppMode ||
+                (appMode != AppSelection.ModeAll && !AppSelection.LoadApps(this).SetEquals(ZapretVpnService.AppliedAppList)));
 
             Org.Json.JSONObject state = new Org.Json.JSONObject();
             state.Put("type", "state");
@@ -1550,7 +1558,7 @@ namespace AutoZapret.Android
             state.Put("engineMode", _engineMode);
             state.Put("requiresByeDpi", _requiresByeDpi);
             state.Put("activeEngine", ZapretVpnService.ActiveEngineName);
-            state.Put("restartRequired", running &&
+            state.Put("restartRequired", appsChanged || running &&
                 (active.Config.TechniqueId != _technique || active.Config.ZapretPresetId != _zapretPreset ||
                  active.Config.RequiresByeDpi != _requiresByeDpi ||
                  (!active.Config.RequiresByeDpi && active.Config.EngineMode != _engineMode) ||
@@ -1558,8 +1566,8 @@ namespace AutoZapret.Android
             state.Put("networkMode", _networkMode);
             state.Put("delay", _delay);
             state.Put("blockQuic", _blockQuic);
-            state.Put("appMode", AppSelection.LoadMode(this));
-            state.Put("vpnScope", AppSelection.DescribeMode(vpn ? ZapretVpnService.AppliedAppMode : AppSelection.LoadMode(this)));
+            state.Put("appMode", appMode);
+            state.Put("vpnScope", ModeLabel(vpn ? ZapretVpnService.AppliedAppMode : appMode));
             state.Put("activeTechnique", active?.Config.Describe() ?? "");
             state.Put("startProblem", ZapretVpnService.LastStartProblem ?? "");
 
@@ -1781,6 +1789,7 @@ namespace AutoZapret.Android
 
         protected override void OnDestroy()
         {
+            _removeTvBack?.Invoke();
             // Снимаем ВСЁ, что держит статическую ссылку на эту активность.
             //
             // Раньше здесь обнулялись только два поля из четырёх, и

@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
+  <uses-feature android:name="android.software.leanback" android:required="false" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
   <!--
     allowBackup="false" — не «на всякий случай», а требование.
 
@@ -13,7 +16,7 @@
 
     dataExtractionRules не нужен: при allowBackup="false" правила не читаются.
   -->
-  <application android:allowBackup="false" android:icon="@mipmap/appicon" android:label="@string/app_name" android:roundIcon="@mipmap/appicon_round" android:supportsRtl="true">
+  <application android:allowBackup="false" android:banner="@drawable/tv_banner" android:icon="@mipmap/appicon" android:label="@string/app_name" android:roundIcon="@mipmap/appicon_round" android:supportsRtl="true">
     <!--
       Плитка в шторке (Quick Settings tile) объявлена НЕ здесь, а атрибутами
       на классе: android/AutoZapret.Android/TileService.cs

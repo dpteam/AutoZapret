@@ -139,6 +139,7 @@
     <AndroidAsset Include="Assets\mobile.html">
       <Link>Assets/mobile.html</Link>
     </AndroidAsset>
+    <AndroidAsset Include="Assets\tv.css;Assets\tv.js" />
 
     <!--
       Наборы стратегий — те же файлы, что у десктопа, подключены ссылкой, а не

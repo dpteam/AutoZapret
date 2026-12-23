@@ -372,6 +372,7 @@
 
   .diag-line:first-child { margin-top: 0; }
 </style>
+<link rel="stylesheet" href="tv.css">
 </head>
 <body>
 <div class="wrap">
@@ -677,9 +678,11 @@
   </div>
 </div>
 
+<script src="tv.js"></script>
 <script>
 (function () {
   var bridge = window.Android || null;
+  var tv = location.hash === "#tv" && window.setupTv ? window.setupTv(send) : null;
   var running = false;
   var vpn = false;
   var busy = false;
@@ -736,6 +739,7 @@
     text("st-active", s.active || 0);
     text("st-up", fmtBytes(s.bytesUp));
     text("st-down", fmtBytes(s.bytesDown));
+    if (tv) tv.update(s);
 
     if (!busy) {
       if (document.activeElement !== document.getElementById("port") && s.port)
@@ -834,7 +838,7 @@
     log.appendChild(div);
 
     while (log.childNodes.length > 200) log.removeChild(log.firstChild);
-    log.scrollTop = log.scrollHeight;
+    if (!tv || document.activeElement !== log) log.scrollTop = log.scrollHeight;
   }
 
   // Точка входа из Java: одна функция, как и в десктопной версии
@@ -1180,6 +1184,7 @@
       return;
     }
 
+    if (tv) tv.sortApps(items);
     items.forEach(function (item) {
       var row = document.createElement("label");
       row.className = "app";

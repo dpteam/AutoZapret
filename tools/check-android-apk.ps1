@@ -59,4 +59,8 @@ try {
             if ($file -eq 'libciadpi.so') { Test-Ciadpi $entry $abi.Class $abi.Machine }
         }
     }
+    foreach ($asset in 'assets/mobile.html', 'assets/tv.css', 'assets/tv.js') {
+        if (!$zip.GetEntry($asset).Length) { throw "Missing or empty: $asset" }
+    }
+    Write-Host '  Android UI: mobile.html, tv.css, tv.js OK'
 } finally { $zip.Dispose() }

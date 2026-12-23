@@ -151,6 +151,9 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
     $code = Invoke-Step 'node' @('tools\check-httpproxy-browser.js')
     Record 'HTTP-прокси: кнопки в браузере' ($code -eq 0) ''
 
+    $code = Invoke-Step 'node' @('tools\check-android-tv.js')
+    Record 'Android TV: навигация с пульта и мобильный экран' ($code -eq 0) ''
+
     # Каждая опция из каталога обязана существовать в winws.exe.
     #
     # Это не замена --dry-run (он проверяет и значения), а дешёвая проверка

@@ -551,6 +551,8 @@ CI качает движок (`tools\fetch-engine.ps1`) и запускает `-
 | Debug работает, Release падает в `MainActivity.n_onCreate` | При выключенных trimming и AOT с SDK 36.1.118 используем `AndroidEnableMarshalMethods=false`. В сгенерированном `MainActivity.java` должна быть регистрация `mono.android.Runtime.register`. Проверять холодный старт упакованного Release и кнопку VPN на устройстве. |
 | У приложения только SOCKS5, интерфейс показывает VPN | `Running` хранит работающий прокси, `IsRunning` означает поднятый VPN. При проверке видео фиксировать продвижение плеера после перемотки: три HTTP-ответа тюнера подтверждают только доступность узлов. |
 | Локальный APK работает, в APK из Actions ByeDPI падает до открытия порта | На X6531B у всех трёх ABI исходного APK была нулевая точка входа. После упаковки запускать `tools/check-android-apk.ps1 -Apk <файл>`: он проверяет архитектуру, тип ELF, точку входа и `PT_INTERP` прямо в архиве. |
+| На Salute TV YouTube отсутствует в списке приложений | У `ru.sberdevices.startube` нет активностей `MAIN/LAUNCHER` и `MAIN/LEANBACK_LAUNCHER`. Для `VIEW` ссылки YouTube флаг `MatchDefaultOnly` оставлял один браузер. `MatchAll` с `ResolvedFilter` позволяет выбрать обработчики с указанным доменом. |
+| На Salute TV VPN работает, StarTube сообщает об ошибке сети | Проверить выбранный клиентом SOCKS5. На 2.20.0 он обращался к `127.0.0.1:11081`. Счётчики `tun0` не видят loopback. Для проверки перемотки используйте `STUBE/EXO` (`mediaPos`, `isPlaying`), так как `media_session` показывал только системный проигрыватель. |
 
 ## Definition of done
 

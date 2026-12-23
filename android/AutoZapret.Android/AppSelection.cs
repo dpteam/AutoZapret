@@ -185,33 +185,60 @@ namespace AutoZapret.Android
             {
                 PackageManager manager = context.PackageManager;
 
-                // Не GetInstalledApplications, а явный запрос MAIN/LAUNCHER:
-                // так в списке только то, что человек видит в лончере, а не
-                // сотня служебных пакетов. Заодно это работает и без
-                // QUERY_ALL_PACKAGES (см. комментарий в манифесте).
-                Intent launcher = new Intent(Intent.ActionMain);
-                launcher.AddCategory(Intent.CategoryLauncher);
+                HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+                string ownPackage = context.PackageName;
 
-                IList<ResolveInfo> activities = manager.QueryIntentActivities(launcher, PackageInfoFlags.MetaData);
-
-                if (activities != null)
+                void AddApp(ApplicationInfo info)
                 {
-                    foreach (ResolveInfo resolve in activities)
+                    string package = info?.PackageName;
+                    if (string.IsNullOrEmpty(package) || package == ownPackage || !seen.Add(package)) return;
+                    result.Add(new AppEntry(package, LabelOf(manager, info)));
+                }
+
+                void AddLauncher(string category)
+                {
+                    try
                     {
-                        ActivityInfo activity = resolve == null ? null : resolve.ActivityInfo;
-                        ApplicationInfo info = activity == null ? null : activity.ApplicationInfo;
+                        using Intent launcher = new Intent(Intent.ActionMain);
+                        launcher.AddCategory(category);
+                        IList<ResolveInfo> activities = manager.QueryIntentActivities(launcher, PackageInfoFlags.MetaData);
+                        if (activities == null) return;
+                        foreach (ResolveInfo resolve in activities) AddApp(resolve?.ActivityInfo?.ApplicationInfo);
+                    }
+                    catch
+                    {
+                        // Ошибка одной категории не должна скрыть приложения другой.
+                    }
+                }
 
-                        if (info == null || string.IsNullOrEmpty(info.PackageName)) continue;
-                        if (info.PackageName == context.PackageName) continue;
+                // Две категории в одном Intent потребовали бы от приложения сразу обе.
+                AddLauncher(Intent.CategoryLauncher);
+                if (TvMode.IsTelevision(context))
+                {
+                    AddLauncher(Intent.CategoryLeanbackLauncher);
 
-                        result.Add(new AppEntry(info.PackageName, LabelOf(manager, info)));
+                    // В Salute TV у StarTube вообще нет MAIN: его открывает ссылка на видео.
+                    // Запрос локальный, не открывает браузер и не обращается к сети.
+                    using Intent video = new Intent(Intent.ActionView,
+                        global::Android.Net.Uri.Parse("https://www.youtube.com/watch"));
+                    // MATCH_DEFAULT_ONLY на Salute TV 13 оставляет один браузер.
+                    var handlers = manager.QueryIntentActivities(video, PackageInfoFlags.MatchAll | PackageInfoFlags.ResolvedFilter);
+                    if (handlers != null)
+                        foreach (ResolveInfo handler in handlers)
+                            if (handler?.ActivityInfo != null && handler.Filter?.CountDataAuthorities() > 0)
+                                AddApp(handler.ActivityInfo.ApplicationInfo);
+
+                    const string youtubeTv = "com.google.android.youtube.tv";
+                    if (!seen.Contains(youtubeTv))
+                    {
+                        ApplicationInfo info = manager.GetApplicationInfo(youtubeTv, 0);
+                        if (info != null && info.Enabled) AddApp(info);
                     }
                 }
             }
             catch
             {
-                // без QUERY_ALL_PACKAGES система покажет только «свои» — это не
-                // повод падать, просто список будет короче
+                // Пакет отсутствует или недоступен: сохраняем уже найденные приложения.
             }
 
             result.Sort(delegate (AppEntry a, AppEntry b)
