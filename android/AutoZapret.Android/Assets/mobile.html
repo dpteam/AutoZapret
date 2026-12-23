@@ -444,6 +444,17 @@
     </select>
 
     <div class="row" style="display:block">
+      <label class="label" for="engine-mode">Движок обхода</label>
+      <select id="engine-mode" aria-describedby="engine-info engine-lock" style="width:100%;padding:11px;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;font-family:inherit;margin:8px 0 4px">
+        <option value="auto">Авто</option>
+        <option value="own">Свой (C#)</option>
+        <option value="byedpi">ByeDPI</option>
+      </select>
+      <div class="hint" id="engine-lock" role="status"></div>
+      <div class="hint" id="engine-info">В режиме «Авто» приложение выбирает движок по технике. Для YouTube и техник с фейком используется встроенный ByeDPI.</div>
+    </div>
+
+    <div class="row" style="display:block">
       <div style="margin-bottom:8px">
         <div class="label">Или профиль из zapret</div>
         <div class="hint" id="zapret-hint">переведённые стратегии winws — что выражается через сокеты</div>
@@ -717,7 +728,8 @@
     vpnBtn.classList.toggle("on", vpn);
     vpnBtn.textContent = (vpn ? "VPN включён: " : "Включить VPN: ") + (s.vpnScope || "весь телефон");
     var actual = document.getElementById("active-technique");
-    actual.textContent = bypassOn ? "Сейчас: " + s.activeTechnique :
+    actual.textContent = bypassOn ? "Сейчас: " + [s.activeEngine, s.activeTechnique].filter(Boolean).join(" · ") +
+      (s.restartRequired ? " Настройки изменены. Перезапустите " + (vpn ? "VPN" : "SOCKS5") + ", чтобы применить их." : "") :
       (s.startProblem || "Для приложения YouTube нужен VPN. В режиме «Только выбранные» отметьте YouTube или браузер.");
 
     text("st-conn", s.connections || 0);
@@ -735,6 +747,15 @@
       if (quic && typeof s.blockQuic === "boolean") quic.checked = s.blockQuic;
 
       if (s.technique) selectTechnique(s.technique);
+
+      var engine = document.getElementById("engine-mode");
+      engine.disabled = !!s.requiresByeDpi;
+      var preferred = hasOption(engine, s.engineMode) ? s.engineMode : "auto";
+      engine.value = engine.disabled ? "byedpi" : preferred;
+      document.getElementById("engine-info").hidden = engine.disabled;
+      text("engine-lock", engine.disabled ?
+        "Для этой техники ByeDPI включается автоматически. Он уже в APK. Для остальных техник сохранено: «" +
+        engine.querySelector('option[value="' + preferred + '"]').textContent + "»." : "");
 
       var zapret = document.getElementById("zapret");
       if (zapret && typeof s.zapretPreset === "string" && zapret.value !== s.zapretPreset) {
@@ -1882,6 +1903,9 @@
   document.getElementById("delay").addEventListener("change", save);
   document.getElementById("block-quic").addEventListener("change", save);
   document.getElementById("network-mode").addEventListener("change", save);
+  document.getElementById("engine-mode").addEventListener("change", function () {
+    send("settings.set", { engineMode: this.value });
+  });
 
   document.getElementById("technique").addEventListener("change", function () {
     document.getElementById("zapret").value = "";

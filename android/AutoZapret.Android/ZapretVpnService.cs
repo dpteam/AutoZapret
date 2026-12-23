@@ -25,7 +25,9 @@ namespace AutoZapret.Android
     /// (приложения ходят в SOCKS сами), и в режиме VPN.
     /// </summary>
     [Service(Exported = false, Permission = "android.permission.BIND_VPN_SERVICE",
-             ForegroundServiceType = ForegroundService.TypeSystemExempted)]
+             ForegroundServiceType = ForegroundService.TypeSystemExempted | ForegroundService.TypeSpecialUse)]
+    [Property("android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
+              Value = "User-started local SOCKS5 or Telegram proxy for other apps, active until stopped by the user")]
     [IntentFilter(new[] { "android.net.VpnService" })]
     public sealed class ZapretVpnService : VpnService
     {
@@ -180,6 +182,19 @@ namespace AutoZapret.Android
         /// <summary>Прокси, который поднят внутри сервиса — чтобы UI видел счётчики.</summary>
         public static Socks5Proxy Running { get; private set; }
 
+        internal static bool EngineStopped => Running?.Config.ForwardPort > 0 && Current?._engine.IsRunning != true;
+
+        internal static string ActiveEngineName
+        {
+            get
+            {
+                DesyncConfig config = Running?.Config;
+                if (config == null) return "";
+                if (config.ForwardPort == 0) return "Свой (C#)";
+                return EngineStopped ? "ByeDPI остановлен" : "ByeDPI";
+            }
+        }
+
         // ------------------------------------ что ФАКТИЧЕСКИ применено к туннелю
 
         /// <summary>
@@ -250,6 +265,30 @@ namespace AutoZapret.Android
             Current = this;
         }
 
+        // На Android 14+ только VPN после согласия пользователя имеет право
+        // на systemExempted. Локальный прокси запускается независимо от VPN.
+        private bool EnterForeground(bool vpn, string message)
+        {
+            try
+            {
+                Notification notification = BuildNotification(message);
+                if (OperatingSystem.IsAndroidVersionAtLeast(34))
+                    StartForeground(NotificationId, notification, vpn ? ForegroundService.TypeSystemExempted : ForegroundService.TypeSpecialUse);
+                else
+                    StartForeground(NotificationId, notification);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LastStartProblem = "Android не разрешил запустить фоновую службу " +
+                    (vpn ? "VPN" : "прокси") + " (" + ex.GetType().Name + ").";
+                LogLine(LastStartProblem);
+                NotifyState();
+                if (_proxy == null && !TgProxyHost.IsRunning) StopSelf();
+                return false;
+            }
+        }
+
         public override StartCommandResult OnStartCommand(Intent intent, StartCommandFlags flags, int startId)
         {
             string action = intent == null ? ActionStart : intent.Action;
@@ -281,14 +320,8 @@ namespace AutoZapret.Android
                 // Свой foreground-режим: Telegram-прокси должен жить, даже если
                 // VPN и SOCKS5 не включены. Без этого система прибьёт сервис,
                 // и Telegram будет видеть «соединение…» до таймаута.
-                try
-                {
-                    StartForeground(NotificationId, BuildNotification("Telegram-прокси включён"));
-                }
-                catch (Exception ex)
-                {
-                    LogLine("StartForeground (tg): " + ex.GetType().Name + ": " + ex.Message);
-                }
+                if (!EnterForeground(_running, _running ? "VPN включён" : "Запуск Telegram-прокси"))
+                    return StartCommandResult.NotSticky;
 
                 try
                 {
@@ -298,6 +331,16 @@ namespace AutoZapret.Android
                 catch (Exception ex)
                 {
                     LogLine("запуск Telegram-прокси: " + ex.GetType().Name + ": " + ex.Message);
+                }
+
+                if (_proxy != null)
+                    EnterForeground(_running, (_running ? "VPN включён · " : "SOCKS5 включён · ") + ActiveEngineName);
+                else if (TgProxyHost.IsRunning)
+                    EnterForeground(false, "Telegram-прокси включён");
+                else
+                {
+                    StopForeground(StopForegroundFlags.Remove);
+                    StopSelf();
                 }
 
                 return StartCommandResult.NotSticky;
@@ -311,14 +354,8 @@ namespace AutoZapret.Android
 
             if (action == ActionProxyStart)
             {
-                try
-                {
-                    StartForeground(NotificationId, BuildNotification("Обход включён (прокси)"));
-                }
-                catch (Exception ex)
-                {
-                    LogLine("StartForeground: " + ex.GetType().Name + ": " + ex.Message);
-                }
+                if (_proxy != null) { NotifyState(); return StartCommandResult.NotSticky; }
+                if (!EnterForeground(false, "Запуск SOCKS5")) return StartCommandResult.NotSticky;
 
                 try
                 {
@@ -326,24 +363,14 @@ namespace AutoZapret.Android
                 }
                 catch (Exception ex)
                 {
-                    LogLine("запуск прокси: " + ex.GetType().Name + ": " + ex.Message);
+                    AbortStart("Ошибка запуска SOCKS5: " + ex.GetType().Name, false);
                 }
 
                 return StartCommandResult.NotSticky;
             }
 
-            // StartForeground может бросить SecurityException (тип сервиса,
-            // разрешения, политика прошивки). Раньше это убивало процесс
-            // целиком и выглядело как «приложение вылетело». Теперь — в лог и
-            // всё равно пытаемся поднять туннель.
-            try
-            {
-                StartForeground(NotificationId, BuildNotification());
-            }
-            catch (Exception ex)
-            {
-                LogLine("StartForeground: " + ex.GetType().Name + ": " + ex.Message);
-            }
+            if (_running) { NotifyState(); return StartCommandResult.NotSticky; }
+            if (!EnterForeground(true, "Запуск VPN")) return StartCommandResult.NotSticky;
 
             try
             {
@@ -351,7 +378,7 @@ namespace AutoZapret.Android
             }
             catch (Exception ex)
             {
-                LogLine("запуск VPN: " + ex.GetType().Name + ": " + ex.Message);
+                AbortStart("Ошибка запуска VPN: " + ex.GetType().Name);
             }
 
             return StartCommandResult.NotSticky;
@@ -762,11 +789,10 @@ namespace AutoZapret.Android
             // маршруте и после установки VPN уходят в никуда: `connect:
             // Connection timed out` на настоящий адрес, хотя тот же UID через
             // наш прокси качает мегабайты.
-            StartEngineIfAvailable(prefs, port);
-
-            if (_proxy.Config.YouTubeRules && _proxy.Config.ForwardPort == 0)
+            string engineError = StartSelectedEngine(port);
+            if (engineError != null)
             {
-                AbortStart("Для профиля YouTube нужен встроенный движок. Проверьте журнал запуска.");
+                AbortStart(engineError);
                 return;
             }
 
@@ -830,6 +856,7 @@ namespace AutoZapret.Android
 
             StartTgProxy(prefs);
 
+            EnterForeground(true, "VPN включён · " + ActiveEngineName);
             NotifyState();
         }
 
@@ -846,7 +873,7 @@ namespace AutoZapret.Android
         /// «Обход включён» при выключенном обходе), но причину всё равно надо
         /// показать — поэтому уведомление одно, с честным текстом.
         /// </summary>
-        private void AbortStart(string reason)
+        private void AbortStart(string reason, bool vpn = true)
         {
             LastStartProblem = reason;
 
@@ -854,7 +881,7 @@ namespace AutoZapret.Android
             AppliedAppMode = "";
             AppliedAppList = new string[0];
 
-            LogLine("VPN не включён: " + reason);
+            LogLine((vpn ? "VPN" : "SOCKS5") + " не включён: " + reason);
 
             try
             {
@@ -877,19 +904,14 @@ namespace AutoZapret.Android
 
             try { _engine.Stop(); } catch { }
 
-            // Уведомление «VPN не включён: <причина>» — на одну строку, потому
-            // что в шторке видно только начало текста: причина идёт первой.
-            try
-            {
-                StartForeground(NotificationId, BuildNotification("Не включён: " + reason));
-            }
-            catch (Exception ex)
-            {
-                LogLine("уведомление об отказе: " + ex.GetType().Name);
-            }
-
             NotifyState();
-
+            if (TgProxyHost.IsRunning)
+            {
+                TgProxyHost.UpdateUpstreamSocks("");
+                EnterForeground(false, "Telegram-прокси включён");
+                return;
+            }
+            StopForeground(StopForegroundFlags.Remove);
             StopSelf();
         }
 
@@ -1139,11 +1161,10 @@ namespace AutoZapret.Android
             // без foreground-сервиса система резала фоновый трафик
             // (effective=APP_BACKGROUND). Теперь сервис есть, и проверка
             // покажет, снялось ли ограничение.
-            StartEngineIfAvailable(prefs, port);
-
-            if (_proxy.Config.YouTubeRules && _proxy.Config.ForwardPort == 0)
+            string engineError = StartSelectedEngine(port);
+            if (engineError != null)
             {
-                AbortStart("Для профиля YouTube нужен встроенный движок. Проверьте журнал запуска.");
+                AbortStart(engineError, false);
                 return;
             }
 
@@ -1151,9 +1172,7 @@ namespace AutoZapret.Android
 
             if (error != null)
             {
-                LogLine("SOCKS5 не запустился: " + error);
-                _proxy = null;
-                StopProxyMode();
+                AbortStart(error, false);
                 return;
             }
 
@@ -1174,6 +1193,7 @@ namespace AutoZapret.Android
             // своего релея или публичного пула CfProxy.
             StartTgProxy(prefs);
 
+            EnterForeground(false, "SOCKS5 включён · " + ActiveEngineName);
             NotifyState();
         }
 
@@ -1313,7 +1333,25 @@ namespace AutoZapret.Android
         /// </summary>
         private void ApplyTechnique(ISharedPreferences prefs, DesyncConfig config)
         {
+            ResolveTechnique(this, prefs, config);
+            LogLine("техника: " + config.Describe() + ", выбор движка: " + config.EngineMode);
+        }
+
+        internal static string NormalizeEngineMode(string mode) =>
+            mode == "own" || mode == "byedpi" ? mode : "auto";
+
+        internal static bool RequiresByeDpi(Context context, ISharedPreferences prefs)
+        {
+            var config = new DesyncConfig();
+            ResolveTechnique(context, prefs, config);
+            return config.RequiresByeDpi;
+        }
+
+        private static void ResolveTechnique(Context context, ISharedPreferences prefs, DesyncConfig config)
+        {
             string technique = prefs.GetString("technique", DefaultTechnique);
+            config.TechniqueId = technique;
+            config.EngineMode = NormalizeEngineMode(prefs.GetString("engine_mode", "auto"));
 
             // Явный выбор профиля ВАЖНЕЕ автоподбора.
             //
@@ -1322,38 +1360,41 @@ namespace AutoZapret.Android
             // игнорировался: человек выбирал набор, а работал старый
             // автоподбор. Снаружи — «выбор не действует».
             string presetId = prefs.GetString("zapret_preset", "");
+            config.ZapretPresetId = presetId;
 
             if (!string.IsNullOrEmpty(presetId))
             {
-                ZapretPreset preset = ZapretPresets.ById(this, presetId);
+                ZapretPreset preset = ZapretPresets.ById(context, presetId);
 
                 if (preset != null && preset.Works)
                 {
                     preset.ApplyTo(config);
-                    LogLine("техника: профиль zapret «" + preset.Describe() + "»");
+                    config.TechniqueName = preset.Describe();
                     return;
                 }
 
-                if (preset != null)
-                    LogLine("профиль «" + preset.Name + "» не переносится: " + preset.Unsupported);
+                config.TechniqueName = "Профиль недоступен. Выберите технику или другой профиль.";
+                config.Enabled = false;
+                return;
             }
 
             if (technique == "auto")
             {
-                TuneProfile tuned = NetworkTuner.ForCurrent(this);
+                TuneProfile tuned = NetworkTuner.ForCurrent(context);
 
                 if (tuned != null)
                 {
                     tuned.ApplyTo(config);
-                    LogLine("техника: авто, профиль сети — " + tuned.Describe());
+                    config.TechniqueName = "Авто: " + tuned.Describe();
                     return;
                 }
+                technique = DefaultTechnique;
             }
 
             DesyncPreset chosen = DesyncPreset.ById(technique);
 
             chosen.ApplyTo(config);
-            LogLine("техника: " + chosen.Name);
+            config.TechniqueName = chosen.Name;
         }
 
         /// <summary>
@@ -1453,59 +1494,22 @@ namespace AutoZapret.Android
             return "";
         }
 
-        private void StartEngineIfAvailable(ISharedPreferences prefs, int userPort)
+        private string StartSelectedEngine(int userPort)
         {
-            try
+            DesyncConfig config = _proxy.Config;
+            if (!config.Enabled && config.ZapretPresetId.Length != 0) return config.TechniqueName;
+            if (!ShouldUseEngine(config.EngineMode, config))
             {
-                // Движок не должен занять пользовательский порт.
-                int enginePort = userPort == 1081 ? 1082 : 1081;
-
-                string args = EngineArgsFor(_proxy.Config);
-
-                // byedpi ВСЕГДА запускается с 0.0.0.0, без привязки к адресу
-                // конкретной сети.
-                //
-                // Проверено на телефоне: с `-I 192.168.1.155` (адрес Wi-Fi)
-                // движок стартует и не соединяется вообще — проверка движка
-                // падает, и приложение откатывается на свой. С `-I 0.0.0.0`
-                // тот же бинарь с теми же флагами работает.
-                //
-                // Причина та же, что у привязки сокета к локальному IP: пакет
-                // с source-адресом одной сети попадает в таблицу маршрутов
-                // другой и отбрасывается. Выбор сети поэтому делаем только
-                // через BindProcessToNetwork для своего процесса, а движку
-                // оставляем свободу.
-                args = (args + " -I 0.0.0.0").Trim();
-
-                if (!ShouldUseEngine(prefs, _proxy.Config)) return;
-
-                string error = _engine.Start(this, enginePort, args, LogLine);
-
-                if (error != null)
-                {
-                    LogLine("движок недоступен, работаю своим: " + error);
-                    _proxy.Config.ForwardPort = 0;
-                    return;
-                }
-
-                // OnStartCommand выполняется в главном потоке. Готовность
-                // локального процесса не должна зависеть от запроса к 1.1.1.1.
-                if (!_engine.IsRunning || !NetworkTuner.WaitListening(enginePort, CancellationToken.None) ||
-                    !_engine.IsRunning)
-                {
-                    LogLine("движок не начал слушать локальный порт " + enginePort);
-                    _engine.Stop();
-                    return;
-                }
-
-                _proxy.Config.ForwardPort = enginePort;
-                LogLine("обход через byedpi на 127.0.0.1:" + enginePort);
+                LogLine("движок: Свой (C#)");
+                return null;
             }
-            catch (Exception ex)
-            {
-                LogLine("движок: " + ex.GetType().Name + " — работаю своим");
-                _proxy.Config.ForwardPort = 0;
-            }
+
+            string args = (EngineArgsFor(config) + " -I 0.0.0.0").Trim();
+            int port = userPort == 1081 ? 1082 : 1081;
+            string error = _engine.Start(this, port, args, LogLine);
+            if (error != null) return error;
+            config.ForwardPort = _engine.Port;
+            return null;
         }
 
         /// <summary>
@@ -1521,24 +1525,18 @@ namespace AutoZapret.Android
         /// свой, fake в нём ломал TLS, и снаружи это выглядело как «обход
         /// перестал работать».
         /// </summary>
-        internal static bool ShouldUseEngine(ISharedPreferences prefs, DesyncConfig config)
+        internal static bool ShouldUseEngine(string mode, DesyncConfig config)
         {
-            if (config != null && config.YouTubeRules) return true;
-            string mode = prefs.GetString("engine_mode", "auto");
-
-            if (mode == "own") return false;
-            if (mode == "byedpi") return true;
-
-            // auto
-            return config != null && config.Fake;
+            return config != null && config.Enabled &&
+                   (config.RequiresByeDpi || NormalizeEngineMode(mode) == "byedpi");
         }
 
 
         /// <summary>
         /// Чем на самом деле идёт обход — для отчёта.
         ///
-        /// Порядок тот же, что в `ApplyTechnique`: автоподбор под сеть, затем
-        /// профиль zapret, затем ручная техника. Раньше отчёт смотрел ТОЛЬКО
+        /// Порядок тот же, что в `ApplyTechnique`: профиль zapret, затем
+        /// автоподбор под сеть, затем ручная техника. Раньше отчёт смотрел ТОЛЬКО
         /// `technique` из настроек, и при выбранном профиле `general (EXP)`
         /// печатал «Без обхода» — то есть отчёт врал о том, чем идёт обход.
         /// Это тот же класс ошибки, что три разных дефолта техники: человек
@@ -1546,28 +1544,9 @@ namespace AutoZapret.Android
         /// </summary>
         public static string DescribeTechnique(Context context, ISharedPreferences prefs)
         {
-            string technique = prefs.GetString("technique", DefaultTechnique);
-
-            // Порядок тот же, что в ApplyTechnique: явный профиль важнее
-            // автоподбора. Иначе отчёт называет не то, чем идёт обход.
-            string presetId = prefs.GetString("zapret_preset", "");
-
-            if (!string.IsNullOrEmpty(presetId))
-            {
-                ZapretPreset preset = ZapretPresets.ById(context ?? Current, presetId);
-
-                if (preset != null)
-                {
-                    return preset.Works
-                        ? "профиль " + preset.Describe()
-                        : "профиль " + preset.Name + " (не переносится: " + preset.Unsupported + ")";
-                }
-            }
-
-            if (technique == "auto")
-                return "авто (профиль сети)";
-
-            return DesyncPreset.ById(technique).Name;
+            var config = new DesyncConfig();
+            ResolveTechnique(context ?? Current, prefs, config);
+            return config.Describe();
         }
 
         /// <summary>
@@ -1695,7 +1674,7 @@ namespace AutoZapret.Android
                 // сказать правду: иначе в шторке висит «обход включён» при
                 // выключенном обходе — ровно та ложь, из-за которой человек
                 // ищет причину в стратегии.
-                try { StartForeground(NotificationId, BuildNotification("Telegram-прокси включён")); } catch { }
+                EnterForeground(false, "Telegram-прокси включён");
 
                 LogLine("Telegram-прокси оставлен включённым");
                 LogLine("VPN выключен");
@@ -1961,11 +1940,6 @@ namespace AutoZapret.Android
         }
 
         // ------------------------------------------------------------ уведомление
-
-        private Notification BuildNotification()
-        {
-            return BuildNotification("Обход включён");
-        }
 
         private Notification BuildNotification(string text)
         {

@@ -112,7 +112,10 @@ if ($LASTEXITCODE -ne 0) { Fail "apksigner завершился с кодом $L
 Write-Host ""
 Write-Host "== проверка =="
 
-$verify = & $apksigner verify --verbose $out 2>&1
+# При minSdk 29 apksigner выбирает v3 и пропускает v1/v2 даже при их наличии.
+# Запрашиваем проверку всех обещанных схем, не меняя minSdk самого APK.
+$verify = & $apksigner verify --verbose --min-sdk-version 23 $out 2>&1
+if ($LASTEXITCODE -ne 0) { Fail "apksigner verify: $LASTEXITCODE" }
 $text = $verify -join "`n"
 
 if ($text -notmatch "Verifies") { Fail "APK не проходит проверку подписи" }
@@ -121,7 +124,7 @@ foreach ($scheme in @("v1", "v2", "v3")) {
     if ($text -match "Verified using $scheme scheme.*: true") {
         Write-Host "  $scheme : ok"
     } else {
-        Write-Host "  $scheme : НЕТ" -ForegroundColor Yellow
+        Fail "Нет подписи $scheme"
     }
 }
 
@@ -129,25 +132,14 @@ $aapt = Find-BuildTool "aapt2.exe"
 $badging = (& $aapt dump badging $out 2>&1) -join "`n"
 
 $native = "?"
-if ($badging -match "native-code: '([^']*)'") { $native = $Matches[1] }
+if ($badging -match "(?m)^native-code:\s*(.+)$") { $native = $Matches[1].Trim().Replace("'", "") }
 $minSdk = "?"
 if ($badging -match "minSdkVersion:'(\d+)'") { $minSdk = $Matches[1] }
 
 Write-Host "  ABI      : $native"
 Write-Host "  minSdk   : $minSdk"
 
-# Проверяем, что нативная библиотека реально внутри: без неё VPN падает
-# на первом вызове hev, и это выглядит как «приложение вылетело».
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [System.IO.Compression.ZipFile]::OpenRead($out)
-try {
-    $libs = @($zip.Entries | Where-Object { $_.FullName -like "*libhev-socks5-tunnel.so" })
-
-    if ($libs.Count -eq 0) { Fail "libhev-socks5-tunnel.so отсутствует внутри APK" }
-
-    $abis = $libs | ForEach-Object { ($_.FullName -split '/')[1] } | Sort-Object -Unique
-    Write-Host "  hev      : $($abis -join ', ')"
-} finally { $zip.Dispose() }
+& (Join-Path $PSScriptRoot 'check-android-apk.ps1') -Apk $out
 
 # ------------------------------------------------------------------ хеш
 

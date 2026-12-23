@@ -112,9 +112,16 @@ namespace AutoZapret.Android.Engine
         /// </summary>
         public bool BlockQuic = true;
         public bool YouTubeRules;
+        public bool RequiresByeDpi => Enabled && (YouTubeRules || Fake);
+        // Выбор при старте. ForwardPort показывает фактический путь трафика.
+        public string EngineMode = "auto";
+        public string TechniqueId = "";
+        public string ZapretPresetId = "";
+        public string TechniqueName = "";
 
         public string Describe()
         {
+            if (TechniqueName.Length != 0) return TechniqueName;
             if (!Enabled) return "без desync";
             if (YouTubeRules) return DesyncPreset.YouTube.Name;
 

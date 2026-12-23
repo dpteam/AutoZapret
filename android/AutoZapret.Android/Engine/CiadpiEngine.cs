@@ -1,8 +1,10 @@
 using System;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 using Android.Content;
-using Android.Content.PM;
 
 namespace AutoZapret.Android.Engine
 {
@@ -73,27 +75,36 @@ namespace AutoZapret.Android.Engine
         /// <summary>Порт, на котором слушает ciadpi (127.0.0.1).</summary>
         public int Port { get { return _port; } }
 
-        /// <summary>
-        /// Распаковать бинарник под текущую ABI и запустить.
-        ///
-        /// Возвращает null при успехе, иначе текст ошибки. Бинарник лежит в
-        /// assets (в APK), а запускать можно только файл в filesDir — поэтому
-        /// копируем при первом запуске.
-        /// </summary>
-        public string Start(Context context, int port, string extraArgs, Action<string> log)
+        /// <summary>Запустить из nativeLibraryDir. Успех — процесс жив и слушает порт.</summary>
+        public string Start(Context context, int port, string extraArgs, Action<string> log,
+                            CancellationToken token = default)
         {
             // Всегда останавливаем предыдущий экземпляр: второй процесс на том
             // же порту падает с "accept: Invalid argument", и снаружи это
             // выглядит как «движок не работает».
             Stop();
 
-            Thread.Sleep(200);
+            if (IsRunning) return "Предыдущий процесс ByeDPI ещё не завершился.";
+            if (token.IsCancellationRequested) return "Запуск ByeDPI отменён.";
 
             try
             {
-                string path = EnginePath(context);
+                string error = CheckExecutable(context, out string path, out _);
+                if (error != null) return error;
 
-                if (path == null) return "движок libciadpi.so не найден в каталоге библиотек";
+                // Не принять чужой слушатель на 1081 за только что запущенный
+                // экземпляр. ОС выберет запасной порт при конфликте.
+                try
+                {
+                    using var check = new TcpListener(IPAddress.Loopback, port);
+                    check.Start();
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+                {
+                    using var fallback = new TcpListener(IPAddress.Loopback, 0);
+                    fallback.Start();
+                    port = ((IPEndPoint)fallback.LocalEndpoint).Port;
+                }
 
                 // Аргументы — только латиница: cmd-строка процесса не должна
                 // зависеть от локали. Техника задаётся флагами byedpi.
@@ -161,15 +172,19 @@ namespace AutoZapret.Android.Engine
                 _process = builder.Start();
                 _port = port;
 
-                if (log != null)
-                {
-                    log("движок byedpi запущен на 127.0.0.1:" + port + " " + (extraArgs ?? "") +
-                        (protectPath != null ? " · сокеты выводятся из-под VPN" : ""));
-                }
-
                 // Читаем stdout в фоне, чтобы процесс не встал на заполненном
                 // буфере. Логи движка полезны при разборе.
                 StartReader(log);
+
+                error = WaitListening(token);
+                if (error != null)
+                {
+                    Stop();
+                    return error;
+                }
+
+                log?.Invoke("движок ByeDPI запущен на 127.0.0.1:" + port + " " + extraArgs +
+                            (protectPath != null ? " · сокеты выводятся из-под VPN" : ""));
 
                 return null;
             }
@@ -178,17 +193,42 @@ namespace AutoZapret.Android.Engine
                 // Protect-сервер уже поднят, а процесс не запустился: гасим
                 // его, иначе до следующего Stop() висит поток и слушающий
                 // unix-сокет, а при повторных неудачах они накапливаются.
-                StopProtect();
-
-                return "ciadpi: " + ex.GetType().Name + ": " + ex.Message;
+                Stop();
+                return "Не удалось запустить ByeDPI (" + ex.GetType().Name + "). Проверьте сборку APK.";
             }
+        }
+
+        private string WaitListening(CancellationToken token)
+        {
+            long deadline = Environment.TickCount64 + 1500;
+            while (Environment.TickCount64 < deadline && !token.IsCancellationRequested)
+            {
+                if (!IsRunning) break;
+                try
+                {
+                    using var client = new TcpClient(AddressFamily.InterNetwork);
+                    if (client.ConnectAsync(IPAddress.Loopback, _port).Wait(100, token) && IsRunning)
+                        return null;
+                }
+                catch (AggregateException) { /* порт ещё не открыт */ }
+                catch (OperationCanceledException) { break; }
+                if (token.WaitHandle.WaitOne(50)) break;
+            }
+            if (token.IsCancellationRequested) return "Запуск ByeDPI отменён.";
+            if (!IsRunning)
+            {
+                int code = _process.ExitValue();
+                return "ByeDPI завершился при запуске (код " + code + "). " +
+                       (code == 139 ? "Проверьте сборку APK для этого устройства." : "Проверьте журнал запуска.");
+            }
+            return "ByeDPI не открыл локальный порт " + _port + " за 1,5 с.";
         }
 
         private void StartReader(Action<string> log)
         {
             Java.Lang.Process process = _process;
 
-            if (process == null || log == null) return;
+            if (process == null) return;
 
             Thread thread = new Thread(delegate ()
             {
@@ -199,7 +239,7 @@ namespace AutoZapret.Android.Engine
                     {
                         string line;
 
-                        while ((line = reader.ReadLine()) != null) log("byedpi: " + line);
+                        while ((line = reader.ReadLine()) != null) log?.Invoke("ByeDPI: " + line);
                     }
                 }
                 catch
@@ -403,17 +443,7 @@ namespace AutoZapret.Android.Engine
 
         private static bool IsAlive(Java.Lang.Process process)
         {
-            try
-            {
-                // exitValue бросает, пока процесс жив — это и есть проверка.
-                process.ExitValue();
-
-                return false;
-            }
-            catch
-            {
-                return true;
-            }
+            return process.IsAlive;
         }
 
         /// <summary>
@@ -424,22 +454,50 @@ namespace AutoZapret.Android.Engine
         /// даёт "error=13, Permission denied". Каталог lib — read-only и
         /// исполняемый, поэтому движок лежит там как libciadpi.so.
         /// </summary>
-        private static string EnginePath(Context context)
+        internal static string CheckExecutable(Context context, out string path, out string arch)
         {
+            path = null;
+            arch = RuntimeInformation.ProcessArchitecture.ToString();
             try
             {
                 string dir = context.ApplicationInfo.NativeLibraryDir;
-
-                if (string.IsNullOrEmpty(dir)) return null;
-
-                string path = Path.Combine(dir, "libciadpi.so");
-
-                return File.Exists(path) ? path : null;
+                if (!string.IsNullOrEmpty(dir)) path = Path.Combine(dir, "libciadpi.so");
+                if (!File.Exists(path)) return "В APK отсутствует ByeDPI для " + arch + ". Установите полную сборку.";
+                using var reader = new BinaryReader(File.OpenRead(path));
+                return ValidateExecutable(reader, RuntimeInformation.ProcessArchitecture);
             }
-            catch
+            catch (Exception ex)
             {
-                return null;
+                return "Не удалось прочитать ByeDPI (" + ex.GetType().Name + "). Проверьте APK.";
             }
+        }
+
+        // Android извлекает файл с именем .so, но ProcessBuilder нужен ELF PIE.
+        // Обычная библиотека тоже ET_DYN; у неё нет точки входа или PT_INTERP.
+        internal static string ValidateExecutable(BinaryReader reader, Architecture arch)
+        {
+            const string invalid = "ByeDPI в этом APK собран неправильно. Установите исправленную сборку AutoZapret.";
+            bool wide = arch == Architecture.Arm64 || arch == Architecture.X64;
+            int machine = arch switch { Architecture.Arm => 40, Architecture.Arm64 => 183, Architecture.X64 => 62, _ => -1 };
+            var stream = reader.BaseStream;
+            if (stream.Length < (wide ? 64 : 52) || reader.ReadUInt32() != 0x464c457f ||
+                reader.ReadByte() != (wide ? 2 : 1) || reader.ReadByte() != 1) return invalid;
+            stream.Position = 16;
+            if (reader.ReadUInt16() != 3 || reader.ReadUInt16() != machine) return invalid;
+            stream.Position = 24;
+            ulong entry = wide ? reader.ReadUInt64() : reader.ReadUInt32();
+            ulong offset = wide ? reader.ReadUInt64() : reader.ReadUInt32();
+            stream.Position = wide ? 54 : 42;
+            int stride = reader.ReadUInt16(), count = reader.ReadUInt16();
+            if (entry == 0 || stride != (wide ? 56 : 32) || count > 256 ||
+                offset < (wide ? 64UL : 52UL) || offset > (ulong)stream.Length ||
+                stream.Length - (long)offset < stride * count) return invalid;
+            for (int i = 0; i < count; i++)
+            {
+                stream.Position = (long)offset + i * stride;
+                if (reader.ReadUInt32() == 3) return null; // PT_INTERP
+            }
+            return invalid;
         }
     }
 }

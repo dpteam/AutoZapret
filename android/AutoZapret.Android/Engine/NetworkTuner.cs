@@ -650,7 +650,8 @@ namespace AutoZapret.Android.Engine
 
                 if (!config.Enabled) return "без обхода";
 
-                return ZapretVpnService.ShouldUseEngine(Prefs(context), config) ? "через byedpi" : "свой разрез";
+                return ZapretVpnService.ShouldUseEngine(Prefs(context).GetString("engine_mode", "auto"), config)
+                    ? "ByeDPI" : "Свой (C#)";
             }
             catch
             {
@@ -924,7 +925,7 @@ namespace AutoZapret.Android.Engine
                 // просто пересылает трафик, то есть мерил бы сеть, а не обход.
                 string engineArgs = ZapretVpnService.EngineArgsFor(proxy.Config);
 
-                if (engineArgs.Length > 0 && ZapretVpnService.ShouldUseEngine(Prefs(context), proxy.Config))
+                if (ZapretVpnService.ShouldUseEngine(Prefs(context).GetString("engine_mode", "auto"), proxy.Config))
                 {
                     int enginePort = FreePort();
 
@@ -942,7 +943,7 @@ namespace AutoZapret.Android.Engine
                     // снаружи это «движок запущен и молчит».
                     string engineError = engine.Start(context, enginePort,
                                                       (engineArgs + " -I 0.0.0.0").Trim(),
-                                                      delegate { });
+                                                      delegate { }, token);
 
                     // Причина ОТДЕЛЬНО от «техника не подошла».
                     //
@@ -955,14 +956,7 @@ namespace AutoZapret.Android.Engine
                         return VerifyResult.EngineFailed;
                     }
 
-                    if (!WaitListening(enginePort, token))
-                    {
-                        detail = "движок не начал слушать порт " + enginePort +
-                                       " за отведённое время";
-                        return VerifyResult.EngineFailed;
-                    }
-
-                    proxy.Config.ForwardPort = enginePort;
+                    proxy.Config.ForwardPort = engine.Port;
                 }
 
                 string error = proxy.Start();
@@ -1053,51 +1047,6 @@ namespace AutoZapret.Android.Engine
             {
                 try { if (listener != null) listener.Stop(); } catch { }
             }
-        }
-
-        /// <summary>
-        /// Дождаться, что движок начал слушать порт.
-        ///
-        /// `CiadpiEngine.Start` возвращается сразу после `ProcessBuilder.Start`,
-        /// то есть до того, как ciadpi открыл сокет. Без ожидания первая же
-        /// проба получила бы «connection refused» и объявила технику мёртвой —
-        /// это ровно класс ошибки «мерили не тогда».
-        /// </summary>
-        internal static bool WaitListening(int port, CancellationToken token)
-        {
-            long deadline = Environment.TickCount64 + 1500;
-            while (Environment.TickCount64 < deadline)
-            {
-                if (token.IsCancellationRequested) return false;
-
-                TcpClient probe = null;
-
-                try
-                {
-                    probe = new TcpClient();
-
-                    IAsyncResult ar = probe.BeginConnect(IPAddress.Loopback, port, null, null);
-
-                    if (ar.AsyncWaitHandle.WaitOne(100))
-                    {
-                        probe.EndConnect(ar);
-
-                        return true;
-                    }
-                }
-                catch
-                {
-                    // ещё не слушает
-                }
-                finally
-                {
-                    CloseQuietly(probe);
-                }
-
-                if (token.WaitHandle.WaitOne(50)) return false;
-            }
-
-            return false;
         }
 
         /// <summary>Один проход: SOCKS5 CONNECT + TLS.</summary>

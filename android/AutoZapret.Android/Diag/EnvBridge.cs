@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -273,41 +272,15 @@ namespace AutoZapret.Android.Diag
         }
 
         /// <summary>
-        /// Пункт «движок». Факт: файл `libciadpi.so` в каталоге нативных
-        /// библиотек, его размер и архитектура из ELF-заголовка (e_machine).
-        /// «Движок есть» и «движок не той архитектуры» — разные поломки, и
-        /// по имени файла их не различить.
+        /// Та же проверка ELF, что перед запуском. Состояние процесса отдельно.
         /// </summary>
         private static JSONObject EngineItem(MainActivity owner)
         {
-            string dir = "";
-            string path = "";
-            bool exists = false;
-            long size = 0;
-            string arch = "?";
-
-            try
-            {
-                dir = owner.ApplicationInfo.NativeLibraryDir;
-                path = Path.Combine(dir ?? "", "libciadpi.so");
-                exists = File.Exists(path);
-
-                if (exists)
-                {
-                    size = new FileInfo(path).Length;
-                    arch = ElfMachine(path);
-                }
-            }
-            catch (Exception ex)
-            {
-                return NewItem("engine", false, "Движок ciadpi", "не удалось прочитать: " + ex.GetType().Name);
-            }
-
-            string detail = exists
-                ? "libciadpi.so " + size + " Б, " + arch
-                : "не найден в " + (dir ?? "?");
-
-            return NewItem("engine", exists, "Движок ciadpi", detail);
+            string error = CiadpiEngine.CheckExecutable(owner, out _, out string arch);
+            string active = ZapretVpnService.ActiveEngineName;
+            string detail = error ?? ("Исполняемый файл для " + arch + " проверен. " +
+                (active.Length == 0 ? "Обход выключен." : "Сейчас: " + active));
+            return NewItem("engine", error == null && !ZapretVpnService.EngineStopped, "Движок ByeDPI", detail);
         }
 
         /// <summary>
@@ -401,50 +374,6 @@ namespace AutoZapret.Android.Diag
             catch { }
 
             return NewItem("abi", abi != "?", "Архитектура", abi);
-        }
-
-        /// <summary>
-        /// Определить архитектуру ELF по заголовку.
-        ///
-        /// `e_machine` лежит по смещению 18, но порядок байт зависит от
-        /// `EI_DATA` (смещение 5): 1 — little-endian, 2 — big-endian. Читаем
-        /// оба, иначе на редком big-endian устройстве получим не то число.
-        /// </summary>
-        private static string ElfMachine(string path)
-        {
-            using (FileStream stream = File.OpenRead(path))
-            {
-                byte[] header = new byte[20];
-                int read = 0;
-
-                while (read < header.Length)
-                {
-                    int n = stream.Read(header, read, header.Length - read);
-
-                    if (n <= 0) return "файл короче ELF-заголовка";
-
-                    read += n;
-                }
-
-                if (header[0] != 0x7F || header[1] != (byte)'E' ||
-                    header[2] != (byte)'L' || header[3] != (byte)'F')
-                {
-                    return "не ELF";
-                }
-
-                int machine = header[5] == 2
-                    ? (header[18] << 8) | header[19]   // big-endian
-                    : header[18] | (header[19] << 8);  // little-endian
-
-                switch (machine)
-                {
-                    case 183: return "arm64-v8a";     // EM_AARCH64
-                    case 40: return "armeabi-v7a";    // EM_ARM
-                    case 62: return "x86_64";         // EM_X86_64
-                    case 3: return "x86";             // EM_386
-                    default: return "ELF e_machine=" + machine;
-                }
-            }
         }
 
         private static JSONObject NewItem(string id, bool ok, string title, string detail)

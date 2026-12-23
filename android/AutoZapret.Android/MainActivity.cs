@@ -29,8 +29,8 @@ namespace AutoZapret.Android
     public sealed partial class MainActivity : Activity
     {
         private WebView _web;
-        private Socks5Proxy _proxy;
-        private readonly CiadpiEngine _engine = new CiadpiEngine();
+        private string _engineMode = "auto";
+        private bool _requiresByeDpi;
         private System.Threading.Timer _timer;
 
         private int _port = 1080;
@@ -139,6 +139,11 @@ namespace AutoZapret.Android
                         else StopProxy();
                     }
                     else if (action == CommandReceiver.ActionTune) RunTune();
+                    else if (action == CommandReceiver.ActionSet)
+                    {
+                        LoadSettings();
+                        PushState();
+                    }
 
                     PushLog("headless: " + action);
                 });
@@ -222,6 +227,8 @@ namespace AutoZapret.Android
                 prefs.GetString("technique", ZapretVpnService.DefaultTechnique)).Id;
 
             _zapretPreset = prefs.GetString("zapret_preset", "");
+            _engineMode = ZapretVpnService.NormalizeEngineMode(prefs.GetString("engine_mode", "auto"));
+            _requiresByeDpi = ZapretVpnService.RequiresByeDpi(this, prefs);
             _networkMode = NormalizeMode(prefs.GetString("network_mode", NetworkBinding.ModeAuto));
             _delay = prefs.GetInt("delay", 0);
             _blockQuic = prefs.GetBoolean("block_quic", true);
@@ -236,16 +243,18 @@ namespace AutoZapret.Android
                 editor.PutInt("port", _port);
                 editor.PutString("technique", _technique);
                 editor.PutString("zapret_preset", _zapretPreset);
+                editor.PutString("engine_mode", _engineMode);
                 editor.PutString("network_mode", _networkMode);
                 editor.PutInt("delay", _delay);
                 editor.PutBoolean("block_quic", _blockQuic);
                 editor.Apply();
             }
+            _requiresByeDpi = ZapretVpnService.RequiresByeDpi(this, prefs);
         }
 
         private void StartProxy()
         {
-            if (_proxy != null && _proxy.IsRunning) return;
+            if (ZapretVpnService.Running != null) return;
 
             _busy = true;
             PushState();
@@ -273,236 +282,6 @@ namespace AutoZapret.Android
             return NetworkBinding.ModeAuto;
         }
 
-        /// <summary>Перенести выбранную технику в конфигурацию прокси.</summary>
-        private void ApplyTechnique(Socks5Proxy proxy)
-        {
-            // Настройки читаем из SharedPreferences, а не из полей в памяти.
-            // Иначе headless-команда SET (adb) меняет файл, но запущенный
-            // прокси продолжает работать со старым значением из поля — и в
-            // логе видно «фейк TTL 8» в настройках и «разрез 1» в работе.
-            ISharedPreferences prefs = GetSharedPreferences("autozapret", FileCreationMode.Private);
-
-            _port = prefs.GetInt("port", _port);
-            _technique = DesyncPreset.ById(prefs.GetString("technique", _technique)).Id;
-            _zapretPreset = prefs.GetString("zapret_preset", _zapretPreset);
-            _networkMode = NormalizeMode(prefs.GetString("network_mode", _networkMode));
-            _delay = prefs.GetInt("delay", _delay);
-            _blockQuic = prefs.GetBoolean("block_quic", _blockQuic);
-
-            proxy.Config.Port = _port;
-            proxy.Config.DelayMs = _delay;
-            proxy.Config.BlockQuic = _blockQuic;
-
-            // При двух активных сетях (Wi-Fi + мобильная) маршрут выбирает
-            // система, и не всегда тот, что нужен. Привязываем процесс.
-            string bindResult = NetworkBinding.BindProcess(this, _networkMode);
-
-            PushLog("сеть: " + bindResult +
-                    " · доступно: " + string.Join(", ", NetworkBinding.Describe(this).ToArray()));
-
-            // Порядок важности:
-            //   1. профиль zapret, если выбран — это ЯВНЫЙ выбор человека;
-            //   2. профиль, подобранный под ЭТУ сеть — только если техника
-            //      явно «auto»;
-            //   3. ручная техника.
-            //
-            // Раньше автошный профиль стоял первым и молча перекрывал выбор:
-            // человек выбирал `general (EXP)`, а работал старый автоподбор —
-            // снаружи «выбор не действует».
-            if (!string.IsNullOrEmpty(_zapretPreset))
-            {
-                ZapretPreset preset = ZapretPresets.ById(this, _zapretPreset);
-
-                if (preset != null && preset.Works)
-                {
-                    preset.ApplyTo(proxy.Config);
-                    PushLog("техника: профиль zapret «" + preset.Describe() + "»");
-                    return;
-                }
-            }
-
-            if (_technique == "auto")
-            {
-                TuneProfile tuned = NetworkTuner.ForCurrent(this);
-
-                if (tuned != null)
-                {
-                    tuned.ApplyTo(proxy.Config);
-                    PushLog("техника: авто, профиль сети «" +
-                            NetworkTuner.NameOf(NetworkTuner.CurrentKey(this)) + "» — " + tuned.Describe());
-                    return;
-                }
-            }
-            DesyncPreset chosen = DesyncPreset.ById(_technique);
-
-            chosen.ApplyTo(proxy.Config);
-            PushLog("техника: " + chosen.Name);
-        }
-
-        /// <summary>Поднять движок byedpi и направить в него прокси.</summary>
-        private void StartEngine(Socks5Proxy proxy)
-        {
-            try
-            {
-                ISharedPreferences prefs = GetSharedPreferences("autozapret", FileCreationMode.Private);
-
-                if (!ZapretVpnService.ShouldUseEngine(prefs, proxy.Config))
-                {
-                    PushLog("движок: свой");
-                    return;
-                }
-
-                int enginePort = _port == 1081 ? 1082 : 1081;
-
-                // Флаги строим из РАЗОБРАННОЙ конфигурации: профиль zapret
-                // задаёт fake/позиции напрямую, а имя техники может при этом
-                // остаться «Без обхода» — и движок получал пустой набор флагов.
-                string args = ZapretVpnService.EngineArgsFor(proxy.Config);
-
-                // Всегда 0.0.0.0: привязка к адресу конкретной сети ломает
-                // byedpi — движок стартует и не соединяется вообще. Подробности
-                // в ZapretVpnService.StartEngineIfAvailable.
-                args = (args + " -I 0.0.0.0").Trim();
-
-                string error = _engine.Start(this, enginePort, args, PushLog);
-
-                if (error != null)
-                {
-                    PushLog("движок недоступен, работаю своим: " + error);
-                    return;
-                }
-
-                // Проба — предупреждение, а не приговор: если техника требует
-                // fake, откат на свой движок гарантирует провал, потому что
-                // fake в нём невозможен.
-                EngineProbe probe = EngineWorks(enginePort);
-
-                if (probe == EngineProbe.NotResponding)
-                    PushLog("ВНИМАНИЕ: движок не отвечает на SOCKS5, но оставляю его — техника требует fake");
-                else if (probe == EngineProbe.NoRoute)
-                    PushLog("движок отвечает, но тестовое соединение не прошло — это сеть или DPI, а не движок");
-                else
-                    PushLog("движок проверен: соединение проходит");
-
-                proxy.Config.ForwardPort = enginePort;
-                PushLog("обход через byedpi на 127.0.0.1:" + enginePort);
-            }
-            catch (Exception ex)
-            {
-                PushLog("движок: " + ex.GetType().Name + " — работаю своим");
-            }
-        }
-
-        /// <summary>Проверка движка — общая для активности и сервиса.</summary>
-        /// <summary>Чем закончилась проба движка.</summary>
-        internal enum EngineProbe
-        {
-            /// <summary>Полный успех: SOCKS5 отвечает и тестовое соединение проходит.</summary>
-            Works,
-
-            /// <summary>
-            /// Движок жив, но тестовое соединение не установилось.
-            ///
-            /// Это НЕ признак поломки движка: тест идёт на 1.1.1.1:443, а дойти
-            /// туда может помешать сеть, DPI или ещё не поднятый туннель.
-            /// Раньше оба случая сливались в один bool, и в лог попадало
-            /// «проба движка не прошла» при полностью рабочем движке — а такое
-            /// предупреждение приучает не читать предупреждения.
-            /// </summary>
-            NoRoute,
-
-            /// <summary>Движок не отвечает: порт закрыт или рукопожатие не разобрано.</summary>
-            NotResponding
-        }
-
-        internal static bool EngineWorksFor(int port)
-        {
-            return EngineWorks(port) == EngineProbe.Works;
-        }
-
-        /// <summary>Прочитать ровно count байт. null — соединение закрылось.</summary>
-        private static byte[] ReadExact(System.Net.Sockets.NetworkStream stream, int count)
-        {
-            byte[] buffer = new byte[count];
-            int read = 0;
-
-            try
-            {
-                while (read < count)
-                {
-                    int n = stream.Read(buffer, read, count - read);
-                    if (n <= 0) return null;
-
-                    read += n;
-                }
-
-                return buffer;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        /// <summary>
-        /// Проверить, что движок действительно соединяется.
-        ///
-        /// Берём 1.1.1.1:443 — он доступен почти всегда и не зависит от
-        /// блокировок. Если движок не может до него достучаться, он не годится
-        /// для трафика вообще.
-        /// </summary>
-        private static EngineProbe EngineWorks(int port)
-        {
-            System.Net.Sockets.TcpClient client = null;
-
-            try
-            {
-                client = new System.Net.Sockets.TcpClient();
-                client.NoDelay = true;
-
-                IAsyncResult ar = client.BeginConnect(System.Net.IPAddress.Loopback, port, null, null);
-
-                if (!ar.AsyncWaitHandle.WaitOne(2000)) return EngineProbe.NotResponding;
-
-                client.EndConnect(ar);
-
-                client.ReceiveTimeout = 6000;
-                client.SendTimeout = 6000;
-
-                System.Net.Sockets.NetworkStream stream = client.GetStream();
-
-                stream.Write(new byte[] { 5, 1, 0 }, 0, 3);
-
-                // ReadExact, а не Read: сокет вправе вернуть один байт из двух,
-                // и тогда проверка ложно решает «движок не работает». Из-за
-                // этого рабочий byedpi отбрасывался и приложение уходило на
-                // свой движок, где fake не работает вообще.
-                byte[] hello = ReadExact(stream, 2);
-
-                if (hello == null || hello[1] != 0) return EngineProbe.NotResponding;
-
-                // CONNECT 1.1.1.1:443
-                stream.Write(new byte[] { 5, 1, 0, 1, 1, 1, 1, 1, 0x01, 0xBB }, 0, 10);
-
-                byte[] reply = ReadExact(stream, 10);
-
-                // Рукопожатие разобрано — движок жив. Дальше уже вопрос сети:
-                // не пустили, DPI оборвал, туннель ещё не поднят. Признавать
-                // движок сломанным из-за этого нельзя.
-                if (reply == null) return EngineProbe.NoRoute;
-
-                return reply[1] == 0 ? EngineProbe.Works : EngineProbe.NoRoute;
-            }
-            catch
-            {
-                return EngineProbe.NotResponding;
-            }
-            finally
-            {
-                try { if (client != null) client.Close(); } catch { }
-            }
-        }
-
         private void StopProxy()
         {
             // Кнопка должна остаться в «Останавливаю…», пока сервис реально не
@@ -517,9 +296,6 @@ namespace AutoZapret.Android
 
             try { StartService(intent); } catch { }
 
-            try { if (_proxy != null) _proxy.Stop(); } catch { }
-            _proxy = null;
-
             // Страховка: если сервис почему-то не ответил (убит системой,
             // исключение при остановке), экран не должен остаться в вечном
             // «Останавливаю…».
@@ -530,19 +306,6 @@ namespace AutoZapret.Android
                 _busy = false;
                 PushState();
             }, 5000);
-        }
-
-        /// <summary>
-        /// Остановить только прокси, не трогая VPN. Используется кнопкой
-        /// «Включить обход», когда поднят VPN: иначе остановка прокси убивает
-        /// сервис вместе с туннелем.
-        /// </summary>
-        private void StopProxyOnly()
-        {
-            Intent intent = new Intent(this, typeof(ZapretVpnService));
-            intent.SetAction(ZapretVpnService.ActionProxyStop);
-
-            try { StartService(intent); } catch { }
         }
 
         // ------------------------------------------------------------- VPN
@@ -789,6 +552,7 @@ namespace AutoZapret.Android
                             int port = msg.OptInt("port", _port);
                             string technique = msg.OptString("technique", _technique);
                             string zapret = msg.OptString("zapretPreset", _zapretPreset);
+                            string engineMode = ZapretVpnService.NormalizeEngineMode(msg.OptString("engineMode", _engineMode));
                             int delay = msg.OptInt("delay", _delay);
                             bool blockQuic = msg.OptBoolean("blockQuic", _blockQuic);
                             string networkMode = NormalizeMode(msg.OptString("networkMode", _networkMode));
@@ -821,16 +585,18 @@ namespace AutoZapret.Android
                             }
 
                             bool changed = port != _port || techniqueChanged || zapretChanged ||
-                                           networkMode != _networkMode ||
+                                           networkMode != _networkMode || engineMode != _engineMode ||
                                            delay != _delay || blockQuic != _blockQuic;
 
                             _port = port;
                             _technique = technique;
                             _zapretPreset = zapret ?? "";
+                            _engineMode = engineMode;
                             _networkMode = networkMode;
                             _delay = delay;
                             _blockQuic = blockQuic;
                             SaveSettings();
+                            PushState();
 
                             // Настройки применяются к новому запуску: менять
                             // разрез на ходу — значит мешать уже открытым
@@ -865,6 +631,8 @@ namespace AutoZapret.Android
                             bool enabled = msg.OptBoolean("enabled", NetworkTuner.AutoApplyEnabled(this));
 
                             NetworkTuner.SetAutoApply(this, enabled);
+                            LoadSettings();
+                            PushState();
                             PushLog("автопрофиль: " + (enabled ? "включён" : "выключен"));
                             SendTuneState();
 
@@ -1657,6 +1425,11 @@ namespace AutoZapret.Android
                 PushLog("подбор: " + outcome.Detail);
 
                 SendTune(outcome, outcome.Detail);
+                RunOnUiThread(delegate
+                {
+                    LoadSettings();
+                    PushState();
+                });
             });
         }
 
@@ -1761,7 +1534,7 @@ namespace AutoZapret.Android
 
         private void PushState()
         {
-            Socks5Proxy active = _proxy != null && _proxy.IsRunning ? _proxy : ZapretVpnService.Running;
+            Socks5Proxy active = ZapretVpnService.Running;
 
             bool running = active != null;
             bool vpn = ZapretVpnService.IsRunning;
@@ -1774,6 +1547,14 @@ namespace AutoZapret.Android
             state.Put("port", _port);
             state.Put("technique", _technique);
             state.Put("zapretPreset", _zapretPreset);
+            state.Put("engineMode", _engineMode);
+            state.Put("requiresByeDpi", _requiresByeDpi);
+            state.Put("activeEngine", ZapretVpnService.ActiveEngineName);
+            state.Put("restartRequired", running &&
+                (active.Config.TechniqueId != _technique || active.Config.ZapretPresetId != _zapretPreset ||
+                 active.Config.RequiresByeDpi != _requiresByeDpi ||
+                 (!active.Config.RequiresByeDpi && active.Config.EngineMode != _engineMode) ||
+                 active.Config.BlockQuic != _blockQuic || active.Config.DelayMs != _delay || active.Config.Port != _port));
             state.Put("networkMode", _networkMode);
             state.Put("delay", _delay);
             state.Put("blockQuic", _blockQuic);
@@ -1888,12 +1669,6 @@ namespace AutoZapret.Android
         internal void EmergencyReloadSettings()
         {
             LoadSettings();
-
-            // Режим сети `LoadSettings` не читает (это его давняя особенность),
-            // а «Вернуть как было» его восстанавливает — без этой строки экран
-            // показал бы прежний выбор и разошёлся с файлом настроек.
-            ISharedPreferences prefs = GetSharedPreferences("autozapret", FileCreationMode.Private);
-            _networkMode = NormalizeMode(prefs.GetString("network_mode", _networkMode));
 
             PushState();
         }
@@ -2030,7 +1805,6 @@ namespace AutoZapret.Android
             }
 
             try { if (_timer != null) _timer.Dispose(); } catch { }
-            try { if (_proxy != null) _proxy.Dispose(); } catch { }
 
             base.OnDestroy();
         }

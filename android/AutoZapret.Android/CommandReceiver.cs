@@ -348,7 +348,7 @@ namespace AutoZapret.Android
 
                 // Профиль перекрывает ручную технику: иначе в настройках
                 // остаётся «Без обхода», и отчёт врёт о том, чем идёт обход.
-                if (zapretPreset.Length > 0) technique = "auto";
+                if (zapretPreset.Length > 0) technique = DesyncPreset.Off.Id;
             }
 
             int newDelay = intent.GetIntExtra("delay", -1);
@@ -392,6 +392,9 @@ namespace AutoZapret.Android
                 changed = true;
             }
 
+            string engineMode = intent.GetStringExtra("engineMode");
+            if (engineMode != null) changed = true;
+
             if (changed)
             {
                 using (ISharedPreferencesEditor editor = prefs.Edit())
@@ -407,15 +410,15 @@ namespace AutoZapret.Android
 
                     if (engineExtra != null) editor.PutString("engine_extra", engineExtra);
 
-                    string engineMode = intent.GetStringExtra("engineMode");
-
-                    if (!string.IsNullOrEmpty(engineMode)) editor.PutString("engine_mode", engineMode);
+                    if (engineMode != null)
+                        editor.PutString("engine_mode", ZapretVpnService.NormalizeEngineMode(engineMode));
 
                     if (!string.IsNullOrEmpty(requestedHevLog))
                         editor.PutString("hev_log", requestedHevLog);
 
                     editor.Apply();
                 }
+                Forward?.Invoke(ActionSet, intent);
             }
 
             Say("SET: техника=" + DesyncPreset.ById(technique).Name +
@@ -500,7 +503,9 @@ namespace AutoZapret.Android
             // взял fake8, а STATE напечатал «Разрез 1». По такому отчёту нельзя
             // понять, что происходит, — а он для этого и нужен.
             Say("STATE: vpn=" + (ZapretVpnService.IsRunning ? "on" : "off") +
-                ", техника=" + ZapretVpnService.DescribeTechnique(context, prefs));
+                ", техника=" + (active?.Config.Describe() ?? ZapretVpnService.DescribeTechnique(context, prefs)) +
+                ", выбор движка=" + ZapretVpnService.NormalizeEngineMode(prefs.GetString("engine_mode", "auto")) +
+                ", работает=" + (active == null ? "выключен" : ZapretVpnService.ActiveEngineName));
 
             // ---- режим приложений: ДВЕ строки, применённое и записанное.
             //

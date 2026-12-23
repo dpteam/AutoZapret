@@ -81,6 +81,7 @@ try {
 
     Write-Host "       APK: $([int]((Get-Item $apk).Length / 1KB)) КБ"
 
+    & (Join-Path $PSScriptRoot 'check-android-apk.ps1') -Apk $apk
     if ($NoInstall) { exit 0 }
 
     $adb = 'C:\Android\Sdk\platform-tools\adb.exe'
