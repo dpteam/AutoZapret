@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 rem ===========================================================================
 rem  AutoZapret - build script
-rem  .NET Framework 4.8 / x64 / C# 7.3. No NuGet, no MSBuild solution.
+rem  .NET 9 / Windows x64.
 rem  The only external dependency is the WebView2 SDK in lib\webview2.
 rem ===========================================================================
 
@@ -19,12 +19,11 @@ if not exist "%ROOT%AutoZapret.csproj" (
   exit /b 1
 )
 
-rem CS0016 / MSB3027: the exe is locked by a running instance. Kill our own process.
-tasklist /fi "imagename eq AutoZapret.exe" 2>nul | find /i "AutoZapret.exe" >nul
-if not errorlevel 1 (
-  echo [1/3] AutoZapret.exe is running - stopping it so the build can replace the file
-  taskkill /im AutoZapret.exe /f >nul 2>&1
-  ping -n 2 127.0.0.1 >nul
+rem A different installation may be running. Never stop applications by image name.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tools\check-clean.ps1" -Quiet
+if errorlevel 1 (
+  echo [ERROR] Close the active build from this repository before rebuilding.
+  exit /b 1
 )
 
 where dotnet >nul 2>&1

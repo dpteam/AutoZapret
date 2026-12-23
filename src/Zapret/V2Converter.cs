@@ -127,7 +127,8 @@ namespace AutoZapret.Zapret
         /// name — имя профиля (обязательный `--name=` в v2: без него профиль
         /// в логе не отличить).
         /// </summary>
-        public static V2Conversion Convert(List<string> v1Args, Dictionary<string, string> blobs, string name)
+        public static V2Conversion Convert(List<string> v1Args, Dictionary<string, string> blobs, string name,
+                                           string luaDir = "lua")
         {
             V2Conversion result = new V2Conversion();
 
@@ -160,9 +161,9 @@ namespace AutoZapret.Zapret
 
             // --lua-init обязателен и идёт первым: без него winws2 не знает
             // функций, которые мы просим в --lua-desync.
-            output.Add("--lua-init=@" + Path.Combine("lua", "zapret-antidpi.lua"));
-            output.Add("--lua-init=@" + Path.Combine("lua", "zapret-priority.lua"));
-            output.Add("--lua-init=@" + Path.Combine("lua", "blobs.lua"));
+            output.Add("--lua-init=@" + Path.Combine(luaDir, "blobs.lua"));
+            output.Add("--lua-init=@" + Path.Combine(luaDir, "zapret-lib.lua"));
+            output.Add("--lua-init=@" + Path.Combine(luaDir, "zapret-antidpi.lua"));
 
             int index = 0;
 

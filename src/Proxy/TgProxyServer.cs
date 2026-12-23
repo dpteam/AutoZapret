@@ -139,6 +139,7 @@ namespace AutoZapret.Proxy
         public ProxyState State { get { lock (_gate) return _state; } }
         public string LastError { get { lock (_gate) return _lastError; } }
         public int Port { get { return _port; } }
+        public string Host { get { return _host; } }
         public bool IsRunning { get { return _running; } }
 
         // ------------------------------------------------------------------ start
@@ -148,15 +149,6 @@ namespace AutoZapret.Proxy
                             string upstreamSocks = null, bool warmPool = true,
                             int warmPoolSize = WsPool.DefaultSize)
         {
-            lock (_gate)
-            {
-                if (_state == ProxyState.Running || _state == ProxyState.Starting)
-                    return "Прокси уже запущен";
-            }
-
-            _cfProxy = cfProxy;
-            _upstreamSocks = (upstreamSocks ?? "").Trim();
-
             byte[] secret = ParseSecret(secretHex);
             if (secret == null) return "Секрет должен быть 32 hex-символа (16 байт)";
 
@@ -164,12 +156,22 @@ namespace AutoZapret.Proxy
             if (!IPAddress.TryParse(string.IsNullOrEmpty(host) ? "127.0.0.1" : host, out address))
                 return "Неверный адрес прослушивания: " + host;
 
-            SetState(ProxyState.Starting, null);
+            lock (_gate)
+            {
+                if (_state == ProxyState.Stopping) return "Прокси останавливается";
+                if (_state == ProxyState.Running || _state == ProxyState.Starting) return "Прокси уже запущен";
+                _state = ProxyState.Starting;
+                _lastError = null;
+                _cfProxy = cfProxy;
+                _upstreamSocks = (upstreamSocks ?? "").Trim();
+            }
+            RaiseState(ProxyState.Starting, null);
 
             try
             {
                 TcpListener listener = new TcpListener(address, port);
                 listener.Start();
+                port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
                 lock (_gate)
                 {
@@ -250,49 +252,33 @@ namespace AutoZapret.Proxy
 
         public void Stop()
         {
+            TcpListener[] listeners;
+            TcpClient[] clients;
+            WsPool pool;
             lock (_gate)
             {
-                if (_state == ProxyState.Stopped) return;
+                if (_state == ProxyState.Stopped || _state == ProxyState.Stopping) return;
                 _state = ProxyState.Stopping;
                 _running = false;
+                pool = _pool;
+                _pool = null;
+                listeners = _listeners.ToArray();
+                _listeners.Clear();
+                clients = new TcpClient[_clients.Count];
+                _clients.CopyTo(clients);
+                _clients.Clear();
             }
             RaiseState(ProxyState.Stopping, null);
 
             Log.Info("PROXY", "остановка");
 
-            // Пул гасим ПЕРВЫМ.
-            //
-            // Иначе фоновый прогрев успеет поднять соединение уже после
-            // остановки, и оно переживёт выключение прокси: снаружи это
-            // «выключил, а сокеты к Telegram остались». Stop() будит поток,
-            // закрывает всё, что лежало, и не ждёт сетевых таймаутов.
-            WsPool pool = _pool;
-            _pool = null;
-
-            if (pool != null)
-            {
-                try { pool.Stop(); } catch { }
-                try { pool.Dispose(); } catch { }
-            }
+            foreach (var listener in listeners) { try { listener.Stop(); } catch { } }
+            foreach (var client in clients) { try { client.Close(); } catch { } }
+            try { pool?.Dispose(); } catch { }
 
             // Память о маршрутах сбрасываем вместе с остановкой: сеть могла
             // смениться, а «запомненный рабочий домен» — свойство прошлой сети.
             UpstreamRoutes.Reset();
-
-            lock (_gate)
-            {
-                foreach (TcpListener listener in _listeners)
-                {
-                    try { listener.Stop(); } catch { }
-                }
-                _listeners.Clear();
-
-                foreach (TcpClient client in _clients)
-                {
-                    try { client.Close(); } catch { }
-                }
-                _clients.Clear();
-            }
 
             // Даём потокам завершиться, но не ждём вечно.
             //
@@ -420,14 +406,29 @@ namespace AutoZapret.Proxy
                 if (client == null) continue;
 
                 TcpClient captured = client;
-                Thread worker = new Thread(() => HandleClient(captured))
+                Thread worker = new Thread(() =>
+                {
+                    try { HandleClient(captured); }
+                    finally { lock (_gate) _threads.Remove(Thread.CurrentThread); }
+                })
                 {
                     IsBackground = true,
                     Name = "proxy-session"
                 };
+                bool accepted;
+                lock (_gate)
+                {
+                    accepted = _running && _listeners.Contains(listener);
+                    if (accepted)
+                    {
+                        _threads.Add(worker);
+                        _clients.Add(captured);
+                        Stats.Active++;
+                        Stats.TotalConnections++;
+                    }
+                }
+                if (!accepted) { captured.Close(); return; }
                 worker.Start();
-
-                lock (_gate) _threads.Add(worker);
             }
         }
 
@@ -607,13 +608,6 @@ namespace AutoZapret.Proxy
 
         private void HandleClient(TcpClient client)
         {
-            lock (_gate)
-            {
-                _clients.Add(client);
-                Stats.Active++;
-                Stats.TotalConnections++;
-            }
-
             WsClient ws = null;
             TcpClient upstreamTcp = null;
             SslStream upstreamTls = null;
@@ -692,8 +686,9 @@ namespace AutoZapret.Proxy
                 string error = null;
                 bool fromPool = false;
 
-                if (!hs.IsTestDc && _pool != null)
-                    fromPool = _pool.TryTake(hs.Dc, hs.IsMedia, out ws, out upstreamTcp, out upstreamTls);
+                var pool = _pool;
+                if (!hs.IsTestDc && pool != null)
+                    fromPool = pool.TryTake(hs.Dc, hs.IsMedia, out ws, out upstreamTcp, out upstreamTls);
 
                 if (ws == null)
                 {
@@ -709,7 +704,8 @@ namespace AutoZapret.Proxy
                     return;
                 }
 
-                // 4) отвечаем клиенту своим init (тот же 64-байтовый формат, но с нашим ключом)
+                // 4) Заголовок только для соединения с Telegram. Клиент сразу
+                // ожидает первый ответ MTProto, лишние 64 байта ломают поток.
                 //
                 // Тег берём КЛИЕНТСКИЙ: Telegram будет разбирать наш поток тем
                 // же форматом длины, каким клиент размечен. Если объявить здесь
@@ -732,9 +728,6 @@ namespace AutoZapret.Proxy
 
                 byte[] relayDownKey, relayDownIv;
                 MtProtoHandshake.DeriveRelayReverse(serverInit, out relayDownKey, out relayDownIv);
-
-                stream.Write(serverInit, 0, serverInit.Length);
-                stream.Flush();
 
                 // Наш init обязан уйти в туннель ПЕРВЫМ кадром.
                 //
@@ -785,8 +778,7 @@ namespace AutoZapret.Proxy
                 // Пул знает, куда ходить: следующее соединение этого направления
                 // должно найти готовое. Ставим ПОСЛЕ успеха — неудачный прогрев
                 // не должен гонять перебор маршрутов вхолостую.
-                if (_pool != null && !hs.IsTestDc)
-                    _pool.Warmup(hs.Dc, hs.IsMedia);
+                if (!hs.IsTestDc) _pool?.Warmup(hs.Dc, hs.IsMedia);
 
                 // 5) мост
                 //
@@ -829,8 +821,7 @@ namespace AutoZapret.Proxy
 
                 lock (_gate)
                 {
-                    _clients.Remove(client);
-                    if (Stats.Active > 0) Stats.Active--;
+                    if (_clients.Remove(client) && Stats.Active > 0) Stats.Active--;
                 }
             }
         }
@@ -1544,8 +1535,7 @@ namespace AutoZapret.Proxy
         /// <summary>
         /// Двунаправленный мост: TCP-клиент ↔ WS-апстрим.
         ///
-        /// Шифрование: клиентская сторона уже расшифрована нами (мы знаем секрет),
-        /// поэтому в WS уходят «сырые» MTProto-пакеты. Обратно — так же.
+        /// Каждое направление использует отдельный поток клиента и шлюза.
         /// </summary>
         private void Bridge(TcpClient client, NetworkStream clientStream, WsClient ws, MtProtoTag tag,
                             AesCtr cltDec, AesCtr cltEnc, AesCtr tgEnc, AesCtr tgDec, int dc)
@@ -1553,70 +1543,48 @@ namespace AutoZapret.Proxy
             MtProtoSplitter up = new MtProtoSplitter(tag);
 
             bool running = true;
-            object gate = new object();
 
-            long startUp, startDown;
-
-            // Один раз сообщаем, что сплиттер встал: иначе журнал забьётся.
-            bool loggedStuck = false;
-
-            lock (gate)
-            {
-                startUp = Stats.BytesUp;
-                startDown = Stats.BytesDown;
-            }
-
-            DateTime lastUpstreamData = DateTime.UtcNow;
+            long upBytes = 0, downBytes = 0;
 
             // --- клиент -> Telegram
             Thread toUpstream = new Thread(() =>
             {
                 byte[] buffer = new byte[65536];
+                byte[] cipher = new byte[buffer.Length];
 
                 try
                 {
-                    while (running && _running)
+                    while (Volatile.Read(ref running) && _running)
                     {
                         int n = clientStream.Read(buffer, 0, buffer.Length);
                         if (n <= 0) break;
 
-                        lock (gate) Stats.BytesUp += n;
+                        upBytes += n;
+                        Interlocked.Add(ref Stats.BytesUp, n);
 
                         // Расшифровка от клиента и шифрование к Telegram — две
                         // разные дорожки, поэтому копия: одна идёт в сплиттер
                         // для чтения длин, другая уходит в WS.
-                        byte[] plain = new byte[n];
-                        Buffer.BlockCopy(buffer, 0, plain, 0, n);
-                        cltDec.Transform(plain, 0, n);
-
-                        byte[] cipher = (byte[])plain.Clone();
+                        cltDec.Transform(buffer, 0, n);
+                        Buffer.BlockCopy(buffer, 0, cipher, 0, n);
                         tgEnc.Transform(cipher, 0, n);
 
-                        List<byte[]> packets = up.Feed(plain, cipher, n);
+                        List<byte[]> packets = up.Feed(buffer, cipher, n);
                         foreach (byte[] packet in packets)
                         {
-                            if (!ws.SendBinary(packet, ReadTimeoutMs)) { running = false; break; }
+                            if (!ws.SendBinary(packet, ReadTimeoutMs)) { Volatile.Write(ref running, false); break; }
                         }
 
-                        // Если сплиттер копит и ничего не отдаёт — это видно в
-                        // журнале. Иначе «вверх 43 КБ, вниз 0» не отличить от
-                        // «отправили, но ответа нет»: первое чинится разбором
-                        // длин, второе — маршрутом.
-                        if (packets.Count == 0 && up.Buffered >= 4096 && !loggedStuck)
-                        {
-                            loggedStuck = true;
-
-                            Log.Warn("PROXY", "сплиттер копит без отправки: " + up.Buffered +
-                                              " Б, первые байты " + MtProtoHandshake.Hex(plain, 0, Math.Min(8, n)));
-                        }
                     }
                 }
+                catch (InvalidDataException ex) { Log.Warn("PROXY", ex.Message); }
                 catch { }
                 finally
                 {
-                    lock (gate) running = false;
+                    Volatile.Write(ref running, false);
                     byte[] rest = up.Flush();
                     if (rest.Length > 0) { try { ws.SendBinary(rest, 2000); } catch { } }
+                    ws.Close();
                 }
             })
             { IsBackground = true, Name = "proxy-up" };
@@ -1626,12 +1594,13 @@ namespace AutoZapret.Proxy
             {
                 try
                 {
-                    while (running && _running)
+                    while (Volatile.Read(ref running) && _running)
                     {
                         byte[] message = ws.ReceiveMessage(ReadTimeoutMs);
 
                         if (message == null)
                         {
+                            if (!Volatile.Read(ref running) || !_running) break;
                             // Причина — в журнал. «Получили null» без причины
                             // уже стоило нескольких часов разбора: таймаут,
                             // обрыв и битый кадр выглядят одинаково.
@@ -1640,9 +1609,8 @@ namespace AutoZapret.Proxy
                                       (string.IsNullOrEmpty(ws.CloseReason) ? "" : ", " + ws.CloseReason));
                             break;
                         }
-                        lastUpstreamData = DateTime.UtcNow;
-
-                        lock (gate) Stats.BytesDown += message.Length;
+                        downBytes += message.Length;
+                        Interlocked.Add(ref Stats.BytesDown, message.Length);
 
                         // Ответ Telegram приходит зашифрованным ключом, выведенным
                         // из перевёрнутого init, а клиент ждёт поток со своим
@@ -1658,7 +1626,7 @@ namespace AutoZapret.Proxy
                 catch { }
                 finally
                 {
-                    lock (gate) running = false;
+                    Volatile.Write(ref running, false);
                     try { client.Close(); } catch { }
                 }
             })
@@ -1674,14 +1642,6 @@ namespace AutoZapret.Proxy
             // дальше ничего») не даёт понять, где оборвалось: на клиенте, на
             // туннеле или в крипте. Одна строка с объёмом в обе стороны
             // отвечает на этот вопрос сразу.
-            long upBytes, downBytes;
-
-            lock (gate)
-            {
-                upBytes = Stats.BytesUp - startUp;
-                downBytes = Stats.BytesDown - startDown;
-            }
-
             Log.Info("PROXY", "сессия DC" + dc + " закрыта: вверх " + upBytes +
                               " Б, вниз " + downBytes + " Б");
         }
@@ -1769,12 +1729,6 @@ namespace AutoZapret.Proxy
         }
 
         /// <summary>
-        /// Сменить внешний релей на ходу.
-        ///
-        /// Читается на каждом новом соединении (как и секрет), поэтому уже
-        /// открытые сессии не рвутся — они работают через прежний транспорт.
-        /// </summary>
-        /// <summary>
         /// Сменить локальный SOCKS5 обхода на ходу.
         ///
         /// Нужно, потому что обход на Android поднимается и опускается
@@ -1793,17 +1747,27 @@ namespace AutoZapret.Proxy
                               (value.Length > 0 ? value : "напрямую"));
         }
 
-        public void UpdateRelay(string relay)
+        /// <summary>Новый транспорт применяется к следующим соединениям, включая прогрев.</summary>
+        public void UpdateRelay(string relay, bool? cfProxy = null)
         {
             string value = (relay ?? "").Trim();
+            WsPool previous;
 
             lock (_gate)
             {
-                if (_relay == value) return;
+                if (_relay == value && (!cfProxy.HasValue || _cfProxy == cfProxy.Value)) return;
 
                 _relay = value;
+                if (cfProxy.HasValue) _cfProxy = cfProxy.Value;
 
                 if (_state != ProxyState.Running) return;
+                previous = _pool;
+                if (previous != null) _pool = new WsPool(CreatePooledConnection, previous.Size);
+            }
+            if (previous != null)
+            {
+                _pool?.Warmup();
+                ThreadPool.QueueUserWorkItem(_ => previous.Dispose());
             }
 
             // Сменили транспорт — прежний «всё лежит» больше не актуален:

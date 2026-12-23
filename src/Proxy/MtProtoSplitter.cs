@@ -1,186 +1,122 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace AutoZapret.Proxy
 {
-    /// <summary>
-    /// Нарезка MTProto-потока на отдельные пакеты.
-    ///
-    /// Зачем: Telegram-сервер ожидает один MTProto-пакет на один WS-фрейм.
-    /// Если слать поток как есть, часть пакетов склеится и сервер их не разберёт.
-    ///
-    /// ПОЧЕМУ ДВА БУФЕРА (и почему это не оптимизация, а условие работы).
-    ///   Длина пакета лежит ВНУТРИ шифрованного потока, то есть в открытом виде
-    ///   её не видно: AES-CTR шифрует и префикс длины тоже. Значит разбирать
-    ///   границы можно только по РАСШИФРОВАННЫМ данным, а отправлять дальше
-    ///   нужно ШИФРОВАННЫЕ. Отсюда две параллельные дорожки одинаковой длины:
-    ///   `plain` — для чтения длин, `cipher` — то, что реально уходит.
-    ///
-    ///   Раньше сплиттер получал только один поток (шифрованный) и «находил»
-    ///   в нём длины — то есть резал случайные байты. Снаружи это выглядело
-    ///   как «Telegram показывает Соединение… и никогда не подключается»,
-    ///   при полностью успешном handshake.
-    ///
-    /// Форматы длины (из refs/tg-ws-proxy, bridge.py:98-135):
-    ///   abridged:      первый байт; 0x7F/0xFF => длина в 3 байтах * 4, иначе (b &amp; 0x7F) * 4
-    ///   intermediate:  int32 LE &amp; 0x7FFFFFFF
-    ///   padded:        int32 LE &amp; 0x7FFFFFFF
-    ///
-    /// Особый случай: quick-ack бит 0x80 в первом байте НЕ должен ломать разбор.
-    /// </summary>
+    /// <summary>Один пакет транспорта MTProto на одно сообщение WebSocket.</summary>
     public sealed class MtProtoSplitter
     {
         private readonly MtProtoTag _tag;
-
-        private readonly List<byte> _plain = new List<byte>(8192);
-        private readonly List<byte> _cipher = new List<byte>(8192);
-
+        private readonly byte[] _header = new byte[4];
+        private byte[] _pending = new byte[4];
+        private int _used;
+        private int _expected;
         private bool _disabled;
 
         public MtProtoSplitter(MtProtoTag tag)
         {
             _tag = tag;
+            _disabled = tag != MtProtoTag.Abridged && tag != MtProtoTag.Intermediate && tag != MtProtoTag.Padded;
         }
 
         /// <summary>
-        /// Добавить данные и получить готовые пакеты (может быть пусто).
-        ///
-        /// plain  — расшифрованные данные (по ним читаются длины);
-        /// cipher — те же данные, но зашифрованные (их и отправляем).
-        /// Длины обязаны совпадать: это одна и та же порция потока.
+        /// Обе дорожки описывают одни и те же count байт. Из plain читается только
+        /// заголовок; в результат и незавершённый пакет попадают байты cipher.
         /// </summary>
         public List<byte[]> Feed(byte[] plain, byte[] cipher, int count)
         {
-            List<byte[]> packets = new List<byte[]>();
+            return Split(plain, cipher, 0, count);
+        }
 
+        /// <summary>Открытый поток, в том числе с ненулевым смещением.</summary>
+        public List<byte[]> Feed(byte[] data, int offset, int count)
+        {
+            return Split(data, data, offset, count);
+        }
+
+        private List<byte[]> Split(byte[] plain, byte[] cipher, int pos, int count)
+        {
+            var packets = new List<byte[]>();
             if (plain == null || cipher == null || count <= 0) return packets;
+            if (pos < 0 || pos > plain.Length - count || pos > cipher.Length - count)
+                throw new ArgumentOutOfRangeException("count");
 
-            for (int i = 0; i < count; i++)
+            int end = pos + count;
+            while (pos < end)
             {
-                _plain.Add(plain[i]);
-                _cipher.Add(cipher[i]);
-            }
-
-            if (_disabled)
-            {
-                if (_cipher.Count > 0)
+                if (_expected == 0 && !_disabled)
                 {
-                    packets.Add(_cipher.ToArray());
-                    _cipher.Clear();
-                    _plain.Clear();
+                    int first = _used == 0 ? plain[pos] : _header[0];
+                    int size = _tag == MtProtoTag.Abridged && (first & 127) != 127 ? 1 : 4;
+                    int take = Math.Min(size - _used, end - pos);
+                    Buffer.BlockCopy(plain, pos, _header, _used, take);
+                    Buffer.BlockCopy(cipher, pos, _pending, _used, take);
+                    pos += take;
+                    _used += take;
+                    if (_used < size) break;
+
+                    int length = PayloadLength(size);
+                    // Сначала проверяем длину тела: прибавление заголовка может переполнить int.
+                    if (length > WsClient.MaxMessageLen - size)
+                    {
+                        _used = 0; // finally моста вызывает Flush даже при ошибке
+                        throw new InvalidDataException("Пакет MTProto превышает лимит сообщения WebSocket");
+                    }
+                    if (length == 0) _disabled = true;
+                    else _expected = size + length;
                 }
 
-                return packets;
-            }
-
-            int pos = 0;
-
-            while (true)
-            {
-                int remaining = _plain.Count - pos;
-                if (remaining <= 0) break;
-
-                int headerLen;
-                int payloadLen;
-
-                if (!TryReadLength(pos, remaining, out headerLen, out payloadLen))
-                    break;   // нужно больше данных
-
-                if (payloadLen <= 0)
+                // Нулевая длина: отдаём заголовок и весь остаток сразу. Последующие
+                // порции проходят без разбора, даже после Flush.
+                int n = _disabled ? Math.Min(end - pos, WsClient.MaxMessageLen - _used)
+                                  : Math.Min(end - pos, _expected - _used);
+                int total = _used + n;
+                if (_disabled || total == _expected)
                 {
-                    // длина 0 или мусор: нарезка больше не имеет смысла —
-                    // отдаём остаток как есть, чтобы не потерять данные.
-                    _disabled = true;
-                    break;
+                    byte[] packet = _pending.Length == total ? _pending : new byte[total];
+                    if (packet != _pending) Buffer.BlockCopy(_pending, 0, packet, 0, _used);
+                    if (packet == _pending || _pending.Length > 65536) _pending = new byte[4];
+                    Buffer.BlockCopy(cipher, pos, packet, _used, n);
+                    packets.Add(packet);
+                    _used = _expected = 0;
                 }
-
-                if (remaining < headerLen + payloadLen) break;   // пакет ещё не целиком
-
-                byte[] packet = new byte[headerLen + payloadLen];
-                _cipher.CopyTo(pos, packet, 0, packet.Length);
-                packets.Add(packet);
-
-                pos += packet.Length;
+                else
+                {
+                    // Растём по фактически полученным данным, не резервируем весь пакет по заголовку.
+                    if (total > _pending.Length)
+                        Array.Resize(ref _pending, Math.Min(_expected, Math.Max(total, _pending.Length * 2)));
+                    Buffer.BlockCopy(cipher, pos, _pending, _used, n);
+                    _used = total;
+                }
+                pos += n;
             }
-
-            if (pos > 0)
-            {
-                _plain.RemoveRange(0, pos);
-                _cipher.RemoveRange(0, pos);
-            }
-
             return packets;
         }
 
-        /// <summary>
-        /// Старый вариант «один поток»: годится только для уже открытых данных
-        /// (так его использует selftest). В рабочем мосте нужен вариант с двумя
-        /// буферами, иначе длины читаются из шифротекста.
-        /// </summary>
-        public List<byte[]> Feed(byte[] data, int offset, int count)
+        private int PayloadLength(int size)
         {
-            if (data == null || count <= 0) return new List<byte[]>();
-
-            byte[] slice = new byte[count];
-            Buffer.BlockCopy(data, offset, slice, 0, count);
-
-            return Feed(slice, slice, count);
-        }
-
-        /// <summary>Сколько байт накоплено и не отдано (для диагностики).</summary>
-        public int Buffered { get { return _plain.Count; } }
-
-        /// <summary>Отдаёт остаток буфера (при закрытии соединения).</summary>
-        public byte[] Flush()
-        {
-            if (_cipher.Count == 0) return new byte[0];
-
-            byte[] rest = _cipher.ToArray();
-
-            _cipher.Clear();
-            _plain.Clear();
-
-            return rest;
-        }
-
-        private bool TryReadLength(int pos, int available, out int headerLen, out int payloadLen)
-        {
-            headerLen = 0;
-            payloadLen = -1;
-
+            // Quick-ack занимает старший бит первого байта abridged или четвёртого LE.
             if (_tag == MtProtoTag.Abridged)
             {
-                if (available < 1) return false;
-
-                int first = _plain[pos];
-
-                // quick-ack: бит 0x80 не влияет на длину
-                int lenByte = first & 0x7F;
-
-                if (lenByte == 0x7F)
-                {
-                    if (available < 4) return false;
-                    int words = _plain[pos + 1] | (_plain[pos + 2] << 8) | (_plain[pos + 3] << 16);
-                    headerLen = 4;
-                    payloadLen = words * 4;
-                    return true;
-                }
-
-                headerLen = 1;
-                payloadLen = lenByte * 4;
-                return true;
+                int words = size == 1 ? _header[0] & 127
+                    : _header[1] | (_header[2] << 8) | (_header[3] << 16);
+                return words * 4;
             }
+            return _header[0] | (_header[1] << 8) | (_header[2] << 16) | ((_header[3] & 127) << 24);
+        }
 
-            // intermediate / padded
-            if (available < 4) return false;
+        public int Buffered { get { return _used; } }
 
-            int raw = _plain[pos] | (_plain[pos + 1] << 8) |
-                      (_plain[pos + 2] << 16) | (_plain[pos + 3] << 24);
-            raw &= 0x7FFFFFFF;
-
-            headerLen = 4;
-            payloadLen = raw;
-            return true;
+        /// <summary>Однократно отдаёт незавершённый пакет, включая неполный заголовок.</summary>
+        public byte[] Flush()
+        {
+            if (_used == 0) return Array.Empty<byte>();
+            byte[] tail = new byte[_used];
+            Buffer.BlockCopy(_pending, 0, tail, 0, _used);
+            _pending = new byte[4];
+            _used = _expected = 0;
+            return tail;
         }
     }
 }

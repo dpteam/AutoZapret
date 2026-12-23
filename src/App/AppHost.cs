@@ -57,11 +57,14 @@ namespace AutoZapret.App
         private Thread _ownThread;
         private DateTime _ownStartedAt = DateTime.MinValue;
         private string _ownStrategyName = "";
+        private string _ownStrategyId = "";
+        private int _selectionBusy;
+        private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
         private readonly AutoPilot _autoPilot;
         private readonly ScoreStore _scores;
         private readonly ProcessPresetWatcher _presets;
         private bool _disposed;
-        private bool _exiting;
+        private volatile bool _exiting;
         private bool _startedMinimized;
         private bool _autoStartTried;
         private bool _listsTried;
@@ -369,8 +372,26 @@ namespace AutoZapret.App
             bridge.Register("strategy.select", msg =>
             {
                 string id = Json.GetString(msg, "id", "");
-                if (string.IsNullOrEmpty(id)) return;
-                if (string.Equals(id, _settings.StrategyId, StringComparison.OrdinalIgnoreCase)) return;
+                if (string.Equals(id, _settings.StrategyId, StringComparison.OrdinalIgnoreCase))
+                {
+                    PushState();
+                    return;
+                }
+                ChangeSelection("strategy-switch", () => SelectStrategy(id));
+            });
+
+            void SelectStrategy(string id)
+            {
+                _zapret.EnsureStrategies();
+                Strategy chosen = _zapret.Strategies.Find(id);
+                string problem = SelectionProblem(chosen, _settings.EngineKind);
+                if (problem != null)
+                {
+                    bridge.Send(WebBridge.Msg("error", "action", "strategy.select", "message", problem));
+                    PushState();
+                    return;
+                }
+                id = chosen.Id;
 
                 _settings.StrategyId = id;
                 RememberStrategy(_settings.EngineKind, id);
@@ -389,13 +410,9 @@ namespace AutoZapret.App
                                _zapret.State == ProtectionState.Starting ||
                                OwnEngineRunning();
 
-                if (running && _settings.ReconnectOnStrategy)
-                {
-                    RunInBackground("strategy-switch", () => ReconnectWithStrategy(id));
-                }
-
                 PushState();
-                PushStrategies();
+                if (_settings.EngineKind == "v2" && !_includeV1Strategies) PushStrategies();
+                if (running && _settings.ReconnectOnStrategy) ReconnectWithStrategy(id);
 
                 // Служба читает settings.json только при старте. Пока она
                 // работает, смена стратегии в окне до неё НЕ доходит, и человек
@@ -411,22 +428,16 @@ namespace AutoZapret.App
                 {
                     // Человек сам включил «применять сразу» — значит перезапуск
                     // службы для него ожидаемое поведение, а не сюрприз.
-                    _form.Bridge.Send(WebBridge.Msg("service.stale", "strategy", ""));
-
-                    RunInBackground("svc-apply-strategy", () =>
-                    {
-                        ServiceResult result = ServiceManager.Restart();
-                        SendServiceResult("restart", result);
-                    });
+                    ServiceResult result = ServiceManager.Restart();
+                    SendServiceResult("restart", result);
+                    if (!result.Ok) bridge.Send(WebBridge.Msg("service.stale", "strategy", chosen.Name));
 
                     return;
                 }
 
-                Strategy chosen = _zapret.Strategies.Find(id);
-
                 _form.Bridge.Send(WebBridge.Msg("service.stale",
-                    "strategy", chosen != null ? chosen.Name : id));
-            });
+                    "strategy", chosen.Name));
+            }
 
             bridge.Register("strategy.importBats", msg =>
             {
@@ -580,7 +591,9 @@ namespace AutoZapret.App
                     // показал бы первую попавшуюся, выдав её за выбранную.
                     if (error == null && string.Equals(_settings.StrategyId, id, StringComparison.OrdinalIgnoreCase))
                     {
-                        _settings.StrategyId = "";
+                        var remaining = _zapret.Strategies.ByEngine(StrategyEngine(_settings.EngineKind));
+                        _settings.StrategyId = remaining.Count > 0 ? remaining[0].Id : "";
+                        RememberStrategy(_settings.EngineKind, _settings.StrategyId);
                         _settings.Save();
                     }
 
@@ -744,16 +757,7 @@ namespace AutoZapret.App
                 // Раньше при включённом обходе смена движка просто отказывала, и
                 // человек не понимал, почему zapret 2 «не выбирается».
                 // Теперь переключаем по-настоящему: остановить, сменить, запустить.
-                RunInBackground("engine-switch", () => SwitchEngine(kind));
-
-                // Служба держит и движок, и стратегию из settings.json на момент
-                // своего старта. Пока она работает, смена движка в окне до неё
-                // не дойдёт — говорим об этом сразу, а не после «не помогло».
-                if (ServiceRunningCached())
-                {
-                    _form.Bridge.Send(WebBridge.Msg("service.stale",
-                        "strategy", EngineTitle(kind)));
-                }
+                ChangeSelection("engine-switch", () => SwitchEngine(kind));
             });
 
             bridge.Register("logs.get", msg =>
@@ -797,6 +801,7 @@ namespace AutoZapret.App
                 "dataDir", Paths.DataDir,
                 "webview2", AppInfo.WebView2RuntimeVersion() ?? "")));
 
+            bridge.Register("secret.show", msg => bridge.Send(WebBridge.Msg("proxy.secret", "value", _settings.ProxySecret)));
             bridge.Register("secret.regenerate", msg =>
             {
                 _settings.ProxySecret = Settings.NewSecret();
@@ -943,7 +948,7 @@ namespace AutoZapret.App
             // Четыре операции, каждая требует прав администратора. Состояние
             // читаем всегда: даже без прав надо видеть, работает ли служба —
             // иначе непонятно, почему кнопка питания заблокирована.
-            bridge.Register("service.get", msg => SendServiceState());
+            bridge.Register("service.get", msg => RunInBackground("service-get", () => { SendServiceState(); PushState(); }));
 
             bridge.Register("service.install", msg =>
             {
@@ -1028,7 +1033,7 @@ namespace AutoZapret.App
 
             // Совместимость стратегий со своим движком (P10.5): список того,
             // что мы реально сможем исполнить, и честная причина для прочего.
-            bridge.Register("own.compat", msg => SendOwnCompat());
+            bridge.Register("own.compat", msg => RunInBackground("own-compat", SendOwnCompat));
 
             // Сравнение техник: прогнать все по очереди и показать, какая
             // реально пробивает DPI. Как подбор стратегий, но для своего движка.
@@ -2062,18 +2067,29 @@ namespace AutoZapret.App
 
             // ---- прокси
             bridge.Register("proxy.state", msg => SendProxyState());
-            bridge.Register("proxy.toggle", msg => RunInBackground("proxy-toggle", () =>
+            bridge.Register("proxy.toggle", msg =>
             {
-                bool enabled = Json.GetBool(msg, "enabled", false);
-                if (enabled) StartProxy();
-                else StopProxy();
-                SendProxyState();
-            }));
+                if (Interlocked.CompareExchange(ref _proxyChanging, 1, 0) != 0) return;
+                RunInBackground("proxy-toggle", () =>
+                {
+                    try
+                    {
+                        bool enabled = Json.GetBool(msg, "enabled", false);
+                        if (enabled && !_proxy.IsRunning && !_exiting) StartProxy();
+                        else if (!enabled) StopProxy();
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _proxyChanging, 0);
+                        if (!_exiting) SendProxyState();
+                    }
+                });
+            });
             bridge.Register("proxy.copyLink", msg =>
             {
                 try
                 {
-                    Clipboard.SetText(_settings.BuildProxyLink());
+                    Clipboard.SetText(_settings.BuildProxyLink(_proxy.IsRunning ? _proxy.Port : null));
                     _tray.Notify(AppInfo.Name, "Ссылка скопирована", ToolTipIcon.Info);
                 }
                 catch (Exception ex) { Log.Warn("PROXY", "буфер обмена: " + ex.Message); }
@@ -2082,11 +2098,19 @@ namespace AutoZapret.App
             {
                 try
                 {
-                    Process.Start(new ProcessStartInfo(_settings.BuildProxyLink()) { UseShellExecute = true });
+                    Process.Start(new ProcessStartInfo(_settings.BuildProxyLink(_proxy.IsRunning ? _proxy.Port : null)) { UseShellExecute = true });
                 }
                 catch (Exception ex) { Log.Warn("PROXY", "открыть ссылку: " + ex.Message); }
             });
-            bridge.Register("proxy.test", msg => RunInBackground("proxy-test", RunProxyTestUi));
+            bridge.Register("proxy.test", msg =>
+            {
+                if (Interlocked.CompareExchange(ref _proxyTesting, 1, 0) != 0) return;
+                RunInBackground("proxy-test", () =>
+                {
+                    try { RunProxyTestUi(); }
+                    finally { Interlocked.Exchange(ref _proxyTesting, 0); }
+                });
+            });
 
             // ---- HTTP-прокси для программ (HTTPS_PROXY / CONNECT)
             //
@@ -2607,8 +2631,10 @@ namespace AutoZapret.App
         {
             _form.Bridge.Send(WebBridge.Msg("proxy",
                 "running", _proxy.IsRunning,
-                "host", _settings.ProxyHost,
-                "port", (long)_settings.ProxyPort,
+                "busy", Volatile.Read(ref _proxyChanging) != 0 || _proxy.State == ProxyState.Starting || _proxy.State == ProxyState.Stopping,
+                "host", _proxy.IsRunning ? _proxy.Host : _settings.ProxyHost,
+                "port", (long)(_proxy.IsRunning ? _proxy.Port : _settings.ProxyPort),
+                "configuredPort", (long)_settings.ProxyPort,
                 "statusLine", _proxy.StatusLine(),
                 "active", (long)_proxy.Stats.Active,
                 "total", _proxy.Stats.TotalConnections,
@@ -2621,49 +2647,22 @@ namespace AutoZapret.App
                 "error", _proxy.LastError ?? ""));
         }
 
+        private int _proxyTesting, _proxyChanging;
         private void RunProxyTestUi()
         {
-            List<ProxySelfTest.Step> steps = ProxySelfTest.Run(2, false, _settings.ProxyRelay);
-
-            List<object> items = new List<object>();
-            bool handshakeOk = false;
-            string firstFail = null;
-
-            foreach (ProxySelfTest.Step step in steps)
+            var steps = ProxySelfTest.Run(2, false, _settings.ProxyRelay, _settings.ProxyCfProxy,
+                _proxy.IsRunning ? _proxy : null, _settings.ProxySecret, _shutdown.Token);
+            var items = new List<object>();
+            bool ok = false;
+            foreach (var step in steps)
             {
-                items.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                {
-                    { "name", step.Name },
-                    { "ok", step.Ok },
-                    { "detail", step.Detail ?? "" }
+                items.Add(new Dictionary<string, object> {
+                    { "name", step.Name }, { "ok", step.Ok }, { "detail", step.Detail }
                 });
-
-                if (step.Name.IndexOf("handshake", StringComparison.Ordinal) >= 0 && step.Ok)
-                    handshakeOk = true;
-
-                if (!step.Ok && firstFail == null) firstFail = step.Name;
+                if (step.Roundtrip) ok = step.Ok;
             }
-
-            // Итог — по нашему handshake: он проходит только если жив ВЕСЬ путь
-            // до Telegram. Остальные шаги показывают, где именно порвалось.
-            string advice = "";
-
-            if (!handshakeOk)
-            {
-                if (firstFail != null && firstFail.IndexOf("релей", StringComparison.OrdinalIgnoreCase) >= 0)
-                    advice = "Релей не отдаёт туннель. Проверьте адрес и ?probe= в браузере; " +
-                             "код воркера — кнопка «Как сделать свой?».";
-                else if (firstFail != null && firstFail.IndexOf("Telegram", StringComparison.Ordinal) >= 0)
-                    advice = "Сеть не пускает до kws*.web.telegram.org: это блокировка по адресу, " +
-                             "desync её не пробивает. Впишите внешний релей (Настройки → Telegram-прокси).";
-                else if (firstFail != null && firstFail.IndexOf("WebSocket", StringComparison.Ordinal) >= 0)
-                    advice = "Эндпоинт /apiws не отвечает. Telegram мог его изменить — попробуйте позже.";
-                else
-                    advice = "Прокси не смог ответить клиенту: смотрите лог (категория PROXY).";
-            }
-
-            _form.Bridge.Send(WebBridge.Msg("proxy.test", "steps", items, "advice", advice,
-                "relay", _settings.ProxyRelay ?? ""));
+            if (!_exiting) _form.Bridge.Send(WebBridge.Msg("proxy.test", "steps", items, "ok", ok,
+                "advice", ok ? "" : "Ответ Telegram не подтверждён. Проверьте журнал PROXY и настройки подключения."));
         }
 
         /// <summary>
@@ -4763,6 +4762,11 @@ namespace AutoZapret.App
         private void SendServiceState()
         {
             ServiceStatus status = ServiceManager.Query();
+            lock (_serviceGate)
+            {
+                _serviceRunning = status.Running;
+                _serviceCheckedAt = DateTime.UtcNow;
+            }
 
             // Трей показывает пункт перезапуска только при установленной службе:
             // у большинства людей её нет, и лишний серый пункт — это вопрос без
@@ -4791,6 +4795,7 @@ namespace AutoZapret.App
                 "message", result.Message ?? ""));
 
             SendServiceState();
+            PushState();
         }
 
         /// <summary>
@@ -4815,8 +4820,7 @@ namespace AutoZapret.App
         /// <summary>
         /// Список стратегий v1 с вердиктом «исполнима / нет».
         ///
-        /// Считается один раз и кэшируется: разбор 22 стратегий читает
-        /// несколько списков с диска, а открытие экрана должно быть мгновенным.
+        /// Читаем в фоне: состав каталога и файлы могут измениться между проверками.
         /// </summary>
         private void SendOwnCompat()
         {
@@ -4824,31 +4828,17 @@ namespace AutoZapret.App
 
             try
             {
-                lock (_ownCompatGate)
+                _zapret.EnsureStrategies();
+                var placeholders = _zapret.Engine.BuildPlaceholders(_settings.GameFilter);
+                foreach (Strategy strategy in _zapret.Strategies.ByEngine("v1"))
                 {
-                    if (_ownCompatCache == null)
+                    if (_exiting) return;
+                    var compat = Zapret.Own.WinwsCompat.Parse(strategy, placeholders);
+                    list.Add(new Dictionary<string, object>
                     {
-                        _ownCompatCache = new List<Dictionary<string, object>>();
-
-                        System.Collections.Generic.Dictionary<string, string> placeholders =
-                            _zapret.Engine.BuildPlaceholders(_settings.GameFilter);
-
-                        foreach (Zapret.Strategy strategy in _zapret.Strategies.ByEngine("v1"))
-                        {
-                            Zapret.Own.CompatResult compat =
-                                Zapret.Own.WinwsCompat.Parse(strategy, placeholders);
-
-                            _ownCompatCache.Add(new Dictionary<string, object>
-                            {
-                                { "id", strategy.Id },
-                                { "name", strategy.Name },
-                                { "ok", compat.Ok },
-                                { "summary", compat.Summary() }
-                            });
-                        }
-                    }
-
-                    list = _ownCompatCache;
+                        { "id", strategy.Id }, { "name", strategy.Name },
+                        { "ok", compat.Ok }, { "summary", compat.Summary() }
+                    });
                 }
             }
             catch (Exception ex)
@@ -4858,9 +4848,6 @@ namespace AutoZapret.App
 
             _form.Bridge.Send(WebBridge.Msg("own.compat", "strategies", list));
         }
-
-        private readonly object _ownCompatGate = new object();
-        private List<Dictionary<string, object>> _ownCompatCache;
 
         // ------------------------------------------------- свой движок как основной
 
@@ -4880,6 +4867,7 @@ namespace AutoZapret.App
         /// </summary>
         private string StartOwnWithStrategy(string strategyId)
         {
+            _zapret.EnsureStrategies();
             Strategy strategy = _zapret.Strategies.Find(strategyId);
 
             if (strategy == null) return "стратегия не найдена: " + strategyId;
@@ -4928,6 +4916,7 @@ namespace AutoZapret.App
 
                 _ownStartedAt = DateTime.UtcNow;
                 _ownStrategyName = strategyName ?? "";
+                _ownStrategyId = strategyId ?? "";
             }
 
             Zapret.Own.OwnEngine engine = new Zapret.Own.OwnEngine(options);
@@ -4983,6 +4972,7 @@ namespace AutoZapret.App
                     _ownThread = null;
                     _ownStartedAt = DateTime.MinValue;
                     _ownStrategyName = "";
+                    _ownStrategyId = "";
                 }
 
                 SendOwnState();
@@ -5010,6 +5000,7 @@ namespace AutoZapret.App
                     _ownThread = null;
                     _ownStartedAt = DateTime.MinValue;
                     _ownStrategyName = "";
+                    _ownStrategyId = "";
 
                     return startupError ?? "движок не запустился";
                 }
@@ -6447,9 +6438,10 @@ namespace AutoZapret.App
         /// </summary>
         private bool RunPreflight(string strategyId)
         {
+            if (!string.IsNullOrEmpty(strategyId)) _zapret.EnsureStrategies();
             List<PreflightProblem> problems = Preflight.Run(
                 _zapret.Engine, _zapret.Strategies, strategyId,
-                _settings.GameFilter);
+                _settings.GameFilter, KindOf(_settings.EngineKind) == EngineKind.V2 ? EngineKind.V2 : EngineKind.V1);
 
             List<object> items = new List<object>();
 
@@ -6484,6 +6476,7 @@ namespace AutoZapret.App
         /// <summary>Включить/выключить обход. Выполняется в фоне: старт winws не быстрый.</summary>
         private void ToggleProtection()
         {
+            if (Volatile.Read(ref _selectionBusy) != 0) return;
             ProtectionState state = _zapret.State;
             bool ownRunning = OwnEngineRunning();
 
@@ -6498,8 +6491,9 @@ namespace AutoZapret.App
 
             bool own = KindOf(_settings.EngineKind) == EngineKind.Own;
 
-            ThreadPool.QueueUserWorkItem(delegate
+            ChangeSelection("power-toggle", () =>
             {
+                if (ServiceRunningCached()) return;
                 if (state == ProtectionState.Running)
                 {
                     _zapret.Stop();
@@ -6552,14 +6546,37 @@ namespace AutoZapret.App
 
         // ------------------------------------------------------------------ state
 
-        /// <summary>
-        /// Смена движка, в том числе на ходу.
-        ///
-        /// Человек выбирает zapret 2 и ожидает, что он включится, а не «нельзя:
-        /// обход работает». Поэтому при включённом обходе честно останавливаем,
-        /// меняем движок и поднимаем заново с первой стратегией нового движка.
-        /// Стратегии разных движков несовместимы: у v2 другие аргументы и lua.
-        /// </summary>
+        // Захватываем до постановки работы в очередь, чтобы повторный клик
+        // не запустил второй цикл остановки и запуска поверх первого.
+        private void ChangeSelection(string operation, Action change)
+        {
+            if (Interlocked.CompareExchange(ref _selectionBusy, 1, 0) != 0) { PushState(); return; }
+            RunInBackground(operation, () =>
+            {
+                try { if (!_exiting) { PushState(); change(); } }
+                finally
+                {
+                    Interlocked.Exchange(ref _selectionBusy, 0);
+                    if (!_exiting) PushState();
+                }
+            });
+        }
+
+        private string SelectionProblem(Strategy strategy, string kind)
+        {
+            if (strategy == null) return "Стратегия отсутствует в каталоге. Выберите другую.";
+            if (kind == "own" && strategy.Engine == "v1")
+            {
+                var compat = Zapret.Own.WinwsCompat.Parse(strategy, _zapret.Engine.BuildPlaceholders(_settings.GameFilter));
+                return compat.Ok ? null : "Свой движок не поддерживает стратегию: " + compat.Summary();
+            }
+            if (strategy.Engine == StrategyEngine(kind)) return null;
+            if (kind != "v2" || strategy.Engine != "v1") return "Стратегия несовместима с выбранным движком.";
+            var args = strategy.BuildArguments(_zapret.Engine.BuildPlaceholders(_settings.GameFilter));
+            var converted = V2Converter.Convert(args, V2Converter.LoadBlobs(_zapret.Engine.LuaDir), strategy.Name, _zapret.Engine.LuaDir);
+            return converted.Ok ? null : converted.Reason;
+        }
+
         /// <summary>
         /// Перезапуск обхода на выбранной стратегии. Вызывается при смене
         /// стратегии, если включена настройка «переподключать».
@@ -6572,13 +6589,14 @@ namespace AutoZapret.App
             {
                 StopOwnEngineNow();
                 _zapret.Stop();
-                Thread.Sleep(1200);      // WinDivert должен выгрузиться
+                if (_shutdown.Token.WaitHandle.WaitOne(1500)) return;
 
                 if (KindOf(_settings.EngineKind) != EngineKind.Own && !RunPreflight(strategyId)) return;
 
                 string error = StartEngine(strategyId);
                 if (error != null)
                 {
+                    _form.Bridge.Send(WebBridge.Msg("error", "action", "strategy-switch", "message", error));
                     Log.Error("WINWS", "переподключение не удалось: " + error);
                     _tray.Notify(AppInfo.Name, error, ToolTipIcon.Error);
                 }
@@ -6586,6 +6604,7 @@ namespace AutoZapret.App
             catch (Exception ex)
             {
                 Log.Exception("WINWS", "переподключение", ex);
+                throw;
             }
 
             PushState();
@@ -6682,7 +6701,7 @@ namespace AutoZapret.App
 
             if (!_zapret.Engine.IsAvailable(wanted))
             {
-                string reason = _zapret.Engine.UnavailableReason(wanted);
+                string reason = _zapret.Engine.Problem ?? _zapret.Engine.UnavailableReason(wanted);
 
                 Log.Warn("WINWS", "движок " + kind + " недоступен: " + reason);
                 _tray.Notify(AppInfo.Name, "Движок не переключён: " + reason, ToolTipIcon.Warning);
@@ -6699,17 +6718,6 @@ namespace AutoZapret.App
                 PushStrategies();
                 return;
             }
-
-            if (wasRunning)
-            {
-                // Гасим оба: свой движок и winws делят WinDivert, и оставить
-                // второй запущенным значит получить «драйвер занят» на старте.
-                StopOwnEngineNow();
-                _zapret.Stop();
-                Thread.Sleep(1500);     // WinDivert должен выгрузиться
-            }
-
-            _settings.EngineKind = kind;
 
             // Выбор стратегии на каждый движок свой. Порядок: сохранённый слот
             // этого движка -> та же стратегия по имени -> первая из списка.
@@ -6736,7 +6744,7 @@ namespace AutoZapret.App
                 string remembered = SavedStrategy(kind);
                 candidate = string.IsNullOrEmpty(remembered) ? null : _zapret.Strategies.Find(remembered);
 
-                if (candidate == null || !string.Equals(candidate.Engine, toList, StringComparison.OrdinalIgnoreCase))
+                if (SelectionProblem(candidate, kind) != null)
                 {
                     candidate = FindSameStrategyOtherEngine(_settings.StrategyId, toList);
 
@@ -6748,17 +6756,30 @@ namespace AutoZapret.App
                 }
             }
 
-            if (candidate != null)
+            string problem = SelectionProblem(candidate, kind);
+            if (problem != null)
             {
-                _settings.StrategyId = candidate.Id;
-                RememberStrategy(kind, candidate.Id);
+                _form.Bridge.Send(WebBridge.Msg("engine.result", "ok", false, "kind", kind, "message", problem));
+                return;
             }
-
-            _settings.Save();
-
             if (wasRunning)
             {
-                string error = StartEngine(_settings.StrategyId);
+                StopOwnEngineNow();
+                _zapret.Stop();
+                if (_shutdown.Token.WaitHandle.WaitOne(1500)) return;
+            }
+            _settings.EngineKind = kind;
+            _settings.StrategyId = candidate.Id;
+            RememberStrategy(kind, candidate.Id);
+            _settings.Save();
+            _autoPilot.NoticeManualSelection(candidate.Id);
+            if (ServiceRunningCached())
+                _form.Bridge.Send(WebBridge.Msg("service.stale", "strategy", candidate.Name));
+
+            string error = null;
+            if (wasRunning)
+            {
+                error = StartEngine(_settings.StrategyId);
 
                 if (error != null)
                 {
@@ -6775,10 +6796,9 @@ namespace AutoZapret.App
             PushStrategies();
 
             _form.Bridge.Send(WebBridge.Msg("engine.result",
-                "ok", true,
+                "ok", error == null,
                 "kind", kind,
-                "message", "движок: " + EngineTitle(kind) +
-                           (candidate != null ? " · стратегия: " + candidate.Name : "")));
+                "message", error ?? ("Выбрано: " + EngineTitle(kind) + " · " + candidate.Name)));
         }
 
         /// <summary>Название движка для человека, а не код из настроек.</summary>
@@ -6812,7 +6832,7 @@ namespace AutoZapret.App
                 if (_engineStarting)
                 {
                     Log.Warn("WINWS", "запуск уже идёт — повторный запрос отклонён");
-                    return null;      // не ошибка: он и так запускается
+                    return "Запуск уже выполняется.";
                 }
 
                 _engineStarting = true;
@@ -6828,7 +6848,8 @@ namespace AutoZapret.App
                 Log.Info("WINWS", "запуск обхода: движок " + _settings.EngineKind +
                                   " → " + (own ? "свой, без winws" : "winws"));
 
-                if (!own) return _zapret.Start(strategyId);
+                if (_exiting) return "Приложение закрывается.";
+                if (!own) return _zapret.Start(strategyId, null, null, KindOf(_settings.EngineKind));
 
                 return StartOwnWithStrategy(strategyId);
             }
@@ -6852,22 +6873,28 @@ namespace AutoZapret.App
             {
                 if (DateTime.UtcNow - _serviceCheckedAt < TimeSpan.FromSeconds(2))
                     return _serviceRunning;
-
+                if (!_form.InvokeRequired)
+                {
+                    if (Interlocked.CompareExchange(ref _serviceQueryPending, 1, 0) == 0)
+                        RunInBackground("service-refresh", () =>
+                        {
+                            try { SendServiceState(); PushState(); }
+                            finally { Interlocked.Exchange(ref _serviceQueryPending, 0); }
+                        });
+                    return _serviceRunning;
+                }
+            }
+            bool running;
+            try { running = ServiceManager.Query().Running; }
+            catch { return _serviceRunning; }
+            lock (_serviceGate)
+            {
                 _serviceCheckedAt = DateTime.UtcNow;
-
-                try
-                {
-                    _serviceRunning = ServiceManager.Query().Running;
-                }
-                catch
-                {
-                    _serviceRunning = false;
-                }
-
-                return _serviceRunning;
+                return _serviceRunning = running;
             }
         }
 
+        private int _serviceQueryPending;
         private readonly object _serviceGate = new object();
         private DateTime _serviceCheckedAt = DateTime.MinValue;
         private bool _serviceRunning;
@@ -6879,7 +6906,7 @@ namespace AutoZapret.App
             // Свой движок — отдельный исполнитель: у него нет ни ProtectionState,
             // ни uptime от winws. Если он работает, обход включён именно им, и
             // показывать состояние winws (остановлен) было бы прямой ложью.
-            string ownStrategy;
+            string ownStrategy, ownId;
             DateTime ownStarted;
             bool ownRunning;
 
@@ -6887,6 +6914,7 @@ namespace AutoZapret.App
             {
                 ownRunning = _ownEngine != null;
                 ownStrategy = _ownStrategyName;
+                ownId = _ownStrategyId;
                 ownStarted = _ownStartedAt;
             }
 
@@ -6922,6 +6950,8 @@ namespace AutoZapret.App
             EngineLocator engine = _zapret.Engine;
 
             bool fresh, good;
+            EngineKind selectedKind = KindOf(_settings.EngineKind);
+            bool available = engine.IsAvailable(selectedKind);
             string scanLine = ScanResults.Describe(_settings.StrategyId, out fresh, out good);
 
             Dictionary<string, object> state = WebBridge.Msg("state",
@@ -6938,12 +6968,12 @@ namespace AutoZapret.App
                 // Готовность движка — это готовность ВЫБРАННОГО движка, а не
                 // «папки engine». Свой движок не требует winws, и блокировать
                 // им кнопку питания было бы неправдой.
-                "engineReady", KindOf(_settings.EngineKind) == EngineKind.Own
-                    ? engine.IsAvailable(EngineKind.Own)
-                    : engine.Ready,
-                "engineProblem", KindOf(_settings.EngineKind) == EngineKind.Own
-                    ? (engine.IsAvailable(EngineKind.Own) ? "" : engine.UnavailableReason(EngineKind.Own))
-                    : (engine.Problem ?? ""),
+                "engineReady", available,
+                "engineProblem", available ? "" : (engine.Problem ?? engine.UnavailableReason(selectedKind)),
+                "selectionBusy", Volatile.Read(ref _selectionBusy) != 0,
+                "activeStrategyId", ownRunning ? ownId : _zapret.ActiveStrategyId,
+                "activeEngineKind", ownRunning ? "own" : (protection == ProtectionState.Running ?
+                    (_zapret.ActiveKind == EngineKind.V2 ? "v2" : "v1") : ""),
                 "engineVersion", engine.VersionOf(KindOf(_settings.EngineKind)),
                 "engineKind", _settings.EngineKind,
                 "engineV1", engine.HasV1,
@@ -6966,12 +6996,11 @@ namespace AutoZapret.App
                 "ipsetMode", _settings.IpsetMode,
                 "autoPilot", _settings.AutoPilot,
                 "proxyEnabled", _settings.ProxyEnabled,
+                "proxyRunning", _proxy.IsRunning,
                 "proxyHost", _settings.ProxyHost,
                 "proxyPort", (long)_settings.ProxyPort,
-                "proxySecret", _settings.ProxySecret,
                 "proxyRelay", _settings.ProxyRelay,
                 "cfProxy", _settings.ProxyCfProxy,
-                "proxyLink", _settings.BuildProxyLink(),
                 "theme", _settings.Theme,
                 "simpleMode", _settings.SimpleMode,
                 "minimizeToTray", _settings.MinimizeToTray,
@@ -6996,11 +7025,19 @@ namespace AutoZapret.App
             _form.Bridge.Send(state);
         }
 
+        private int _catalogRevision;
         private void PushStrategies()
+        {
+            int revision = Interlocked.Increment(ref _catalogRevision);
+            string kind = _settings.EngineKind;
+            RunInBackground("strategy-list", () => SendStrategies(revision, kind));
+        }
+
+        private void SendStrategies(int revision, string kind)
         {
             // Свой движок исполняет стратегии v1, поэтому и список берём v1 —
             // иначе переключение движка показывало бы пустой список.
-            string strategyEngine = StrategyEngine(_settings.EngineKind);
+            string strategyEngine = StrategyEngine(kind);
 
             List<Dictionary<string, object>> list;
             try
@@ -7010,7 +7047,7 @@ namespace AutoZapret.App
             catch (Exception ex)
             {
                 Log.Exception("WINWS", "список стратегий", ex);
-                return;
+                throw;
             }
 
             // UI показывает только стратегии выбранного движка.
@@ -7030,8 +7067,8 @@ namespace AutoZapret.App
             // (галочка в интерфейсе). По умолчанию список остаётся обычной
             // длины: 141 лишняя строка в выпадающем списке — это не «больше
             // возможностей», а невозможность найти нужное.
-            bool addV1 = _includeV1Strategies &&
-                         string.Equals(engine, "v2", StringComparison.OrdinalIgnoreCase);
+            var selected = _zapret.Strategies.Find(_settings.StrategyId);
+            bool addV1 = engine == "v2" && (_includeV1Strategies || selected?.Engine == "v1");
 
             List<Dictionary<string, object>> v1List = null;
             Dictionary<string, string> blobs = null;
@@ -7053,6 +7090,13 @@ namespace AutoZapret.App
             {
                 string itemEngine = s.ContainsKey("engine") ? Convert.ToString(s["engine"]) : "v1";
                 if (!string.Equals(itemEngine, engine, StringComparison.OrdinalIgnoreCase)) continue;
+                if (revision != Volatile.Read(ref _catalogRevision) || _exiting) return;
+                if (kind == "own")
+                {
+                    string reason = SelectionProblem(_zapret.Strategies.Find((string)s["id"]), "own");
+                    s["compatible"] = reason == null;
+                    if (reason != null) s["note"] = reason;
+                }
                 items.Add(s);
             }
 
@@ -7060,7 +7104,9 @@ namespace AutoZapret.App
             {
                 foreach (Dictionary<string, object> s in v1List)
                 {
+                    if (revision != Volatile.Read(ref _catalogRevision) || _exiting) return;
                     string id = s.ContainsKey("id") ? Convert.ToString(s["id"]) : "";
+                    if (!_includeV1Strategies && id != selected?.Id) continue;
 
                     Strategy strategy = id.Length > 0 ? _zapret.Strategies.Find(id) : null;
                     if (strategy == null) continue;
@@ -7068,8 +7114,8 @@ namespace AutoZapret.App
                     // Проверяем переводимость тем же кодом, которым будем
                     // запускать: расхождение «в списке можно, при запуске нет»
                     // — это ложь интерфейса.
-                    List<string> args = strategy.BuildArguments(_zapret.Engine.BuildPlaceholders("off"));
-                    V2Conversion converted = V2Converter.Convert(args, blobs, strategy.Name);
+                    List<string> args = strategy.BuildArguments(_zapret.Engine.BuildPlaceholders(_settings.GameFilter));
+                    V2Conversion converted = V2Converter.Convert(args, blobs, strategy.Name, _zapret.Engine.LuaDir);
 
                     Dictionary<string, object> copy =
                         new Dictionary<string, object>(StringComparer.Ordinal);
@@ -7080,21 +7126,21 @@ namespace AutoZapret.App
                     copy["converted"] = true;
                     copy["convertedOk"] = converted.Ok;
 
-                    copy["note"] = converted.Ok
-                        ? "из zapret 1, переводится на zapret 2"
-                        : "из zapret 1, НЕ переводится на zapret 2: " +
-                          string.Join(", ", converted.Unsupported.ToArray());
+                    copy["note"] = converted.Ok ? "из zapret 1, переводится на zapret 2" : converted.Reason;
 
                     items.Add(copy);
                 }
             }
 
+            if (revision != Volatile.Read(ref _catalogRevision) || _exiting || kind != _settings.EngineKind) return;
             _form.Bridge.Send(WebBridge.Msg("strategies",
                 "items", items,
+                "strategyId", _settings.StrategyId,
+                "includeV1", _includeV1Strategies,
                 "engine", engine,
                 // режим движка отдельно: «own» — это не engine стратегий, и
                 // путать их значит однажды отфильтровать список не по тому полю
-                "engineKind", _settings.EngineKind,
+                "engineKind", kind,
                 "sections", DescribeSections(engine),
                 "engines", _zapret.DescribeEngines()));
         }
@@ -7174,6 +7220,7 @@ namespace AutoZapret.App
 
         private void ApplySettings(Dictionary<string, object> msg)
         {
+            string oldFilter = _settings.GameFilter;
             _settings.GameFilter = Json.GetString(msg, "gameFilter", _settings.GameFilter);
             _settings.IpsetMode = Json.GetString(msg, "ipsetMode", _settings.IpsetMode);
             _settings.ProxyEnabled = Json.GetBool(msg, "proxyEnabled", _settings.ProxyEnabled);
@@ -7208,13 +7255,14 @@ namespace AutoZapret.App
 
             // Настройки могли изменить транспорт на ходу: прокси читает релей
             // на каждом соединении, поэтому перезапуск не нужен.
-            _proxy.UpdateRelay(_settings.ProxyRelay);
+            _proxy.UpdateRelay(_settings.ProxyRelay, _settings.ProxyCfProxy);
 
             // То же со своими доменами CfProxy: пул читает их на каждом
             // соединении, и вписанный домен обязан начать работать без
             // перезапуска прокси.
             Proxy.CfProxyPool.SetOwnDomains(_settings.ProxyOwnDomains);
 
+            if (_settings.GameFilter != oldFilter && _settings.EngineKind != "v1") PushStrategies();
             Log.Info("APP", "настройки сохранены");
         }
 
@@ -7224,6 +7272,7 @@ namespace AutoZapret.App
         {
             if (_exiting) return;
             _exiting = true;
+            _shutdown.Cancel();
 
             Log.Info("APP", "выход по запросу");
 
@@ -7297,6 +7346,8 @@ namespace AutoZapret.App
         {
             if (_disposed) return;
             _disposed = true;
+            _exiting = true;
+            _shutdown.Cancel();
 
             try { _autoPilot.Dispose(); } catch { }
             try { _presets.Dispose(); } catch { }

@@ -28,12 +28,11 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem A running exe holds the file - stop our own process
-tasklist /fi "imagename eq AutoZapret.exe" 2>nul | find /i "AutoZapret.exe" >nul
-if not errorlevel 1 (
-  echo [1/3] AutoZapret.exe is running - stopping it
-  taskkill /im AutoZapret.exe /f >nul 2>&1
-  ping -n 2 127.0.0.1 >nul
+rem A different installation may be running. Never stop applications by image name.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tools\check-clean.ps1" -Quiet
+if errorlevel 1 (
+  echo [ERROR] Close the active build from this repository before publishing.
+  exit /b 1
 )
 
 if not exist "%ROOT%lib\webview2\Microsoft.Web.WebView2.Core.dll" (
@@ -91,8 +90,8 @@ rem  the JSON cache here: it is smaller than the .bat set and already proven.
 rem ---------------------------------------------------------------------------
 if not exist "%OUT%\assets\strategies" mkdir "%OUT%\assets\strategies"
 
-if exist "%ROOT%bin\assets\strategies\strategies.v1.json" (
-  robocopy "%ROOT%bin\assets\strategies" "%OUT%\assets\strategies" *.json /NJH /NJS /NDL /NFL /NP /R:1 /W:1 >nul 2>&1
+if not exist "%OUT%\assets\strategies\strategies.v1.json" (
+  robocopy "%ROOT%bin\assets\strategies" "%OUT%\assets\strategies" strategies.v1.json strategies.v2.json /NJH /NJS /NDL /NFL /NP /R:1 /W:1 >nul 2>&1
 )
 
 rem No cache (clean build) - ask the app to create it.
@@ -128,6 +127,7 @@ if exist "%ROOT%tools" (
   robocopy "%ROOT%tools" "%OUT%\tools" /E /XO /NJH /NJS /NDL /NFL /NP /R:1 /W:1 >nul 2>&1
 )
 if exist "%ROOT%README.md" copy /y "%ROOT%README.md" "%OUT%\" >nul
+if exist "%ROOT%LICENSE" copy /y "%ROOT%LICENSE" "%OUT%\" >nul
 
 if not exist "%OUT%\AutoZapret.exe" (
   echo [ERROR] %OUT%\AutoZapret.exe was not produced.

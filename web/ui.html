@@ -67,7 +67,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="connection-card">
         <div class="hero">
           <button class="power" id="power" title="Включить / выключить обход">
             <svg viewBox="0 0 24 24" width="34" height="34" fill="none"
@@ -82,15 +82,16 @@
               <span class="status-dot" id="status-dot"></span><span id="status-text">Обход выключен</span>
             </div>
             <div class="hero-detail" id="status-detail">Движок не установлен</div>
+            <div class="row-hint diag-warn" id="selection-status" role="status"></div>
           </div>
         </div>
 
-        <div class="row">
+        <div class="row choice-row">
           <div>
-            <div class="row-label">Движок</div>
+            <label class="row-label" for="set-engine">Движок</label>
             <div class="row-hint" id="engine-hint">zapret 1 — проверенный, совместимый</div>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
+          <div class="choice-fields engine-fields">
             <span class="tag mono" id="home-engine">—</span>
             <select id="set-engine">
               <option value="v1">zapret 1 (winws)</option>
@@ -99,16 +100,17 @@
             </select>
           </div>
         </div>
-        <div class="row-hint" id="engine-result" style="margin-top:6px"></div>
+        <div class="row-hint" id="engine-result" role="status"></div>
 
-        <div class="row">
+        <div class="row choice-row">
           <div>
-            <div class="row-label">Стратегия</div>
-            <div class="row-hint">Набор правил обхода для вашего провайдера</div>
+            <label class="row-label" for="strategy-select">Стратегия</label>
+            <div class="row-hint" id="strategy-count" role="status"></div>
+            <div class="row-hint" id="strategy-scan"></div>
           </div>
-          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
-            <select id="strategy-select" style="min-width:260px"></select>
-            <div class="row-hint mono" id="strategy-scan"></div>
+          <div class="choice-fields">
+            <input id="strategy-search" type="search" placeholder="Поиск по названию, сайту или ID" aria-label="Поиск стратегии" autocomplete="off">
+            <select id="strategy-select" aria-describedby="strategy-note"></select>
             <!-- Стратегии zapret 1 под движком zapret 2 показываем только по
                  просьбе: их 141, и вместе с набором v2 список становится
                  вдвое длиннее, а нужны они редко. -->
@@ -121,7 +123,7 @@
 
         <div class="row" id="row-strategy-note" style="display:none">
           <div>
-            <div class="row-hint mono" id="strategy-note"></div>
+            <div class="row-hint" id="strategy-note"></div>
           </div>
         </div>
 
@@ -152,7 +154,7 @@
             <div class="row-label">Telegram-прокси</div>
             <div class="row-hint">MTProto через WebSocket, без VPN</div>
           </div>
-          <span class="tag" id="proxy-state">—</span>
+          <button class="btn" id="proxy-state" aria-label="Telegram-прокси">—</button>
         </div>
       </div>
 
@@ -734,13 +736,14 @@
             <div class="row-label">Прокси</div>
             <div class="row-hint" id="proxy-status-line">выключен</div>
           </div>
-          <div class="switch" id="proxy-toggle"></div>
+          <button class="switch" id="proxy-toggle" role="switch" aria-checked="false" aria-label="Telegram-прокси"></button>
         </div>
 
         <div class="row">
           <div>
             <div class="row-label">Адрес</div>
             <div class="row-hint mono" id="proxy-address">127.0.0.1:1443</div>
+            <div id="proxy-port-note" class="row-hint diag-warn" role="status"></div>
           </div>
           <button class="btn" id="btn-proxy-copy">Скопировать ссылку</button>
         </div>
@@ -759,11 +762,11 @@
         <div class="row">
           <div>
             <div class="row-label">Маршрут до Telegram</div>
-            <div class="row-hint">TCP, TLS, WebSocket и наш handshake по шагам</div>
+            <div class="row-hint">Проверяем ответ Telegram через локальный прокси. Вход в аккаунт не нужен.</div>
           </div>
           <button class="btn" id="btn-proxy-test">Проверить</button>
         </div>
-        <div id="proxy-test-result" class="diag-list" style="margin-top:10px;display:none"></div>
+        <div id="proxy-test-result" class="diag-list" role="status" style="margin-top:10px;display:none"></div>
       </div>
 
       <div class="card">
@@ -1275,9 +1278,12 @@
         <div class="row">
           <div>
             <div class="row-label">Секрет</div>
-            <div class="row-hint mono" id="set-proxy-secret">—</div>
+            <div class="row-hint mono" id="set-proxy-secret">••••••••</div>
           </div>
-          <button class="btn" id="btn-secret-regen">Новый</button>
+          <div class="secret-actions">
+            <button class="btn" id="btn-secret-show" aria-pressed="false">Показать</button>
+            <button class="btn" id="btn-secret-regen">Новый</button>
+          </div>
         </div>
 
         <div class="row">
@@ -1307,7 +1313,7 @@
             <div class="row-hint" id="cfproxy-state"></div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
-            <div class="switch" id="set-cf-proxy"></div>
+            <button class="switch" id="set-cf-proxy" role="switch" aria-checked="false" aria-label="Публичный пул Cloudflare"></button>
             <button class="btn" id="btn-cfproxy-test">Проверить пул</button>
           </div>
         </div>

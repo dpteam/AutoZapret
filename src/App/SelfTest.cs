@@ -578,7 +578,8 @@ namespace AutoZapret.App
             // ссылка для Telegram
             Settings link = new Settings { ProxyHost = "127.0.0.1", ProxyPort = 1443, ProxySecret = new string('a', 32) };
             string url = link.BuildProxyLink();
-            Check("ссылка tg://proxy", url == "tg://proxy?server=127.0.0.1&port=1443&secret=dd" + new string('a', 32), url);
+            Check("ссылка tg://proxy", url == "tg://proxy?server=127.0.0.1&port=1443&secret=dd" + new string('a', 32), "порт 1443");
+            Check("Telegram: ссылка использует работающий порт до перезапуска", link.BuildProxyLink(15443).Contains("&port=15443&") && link.ProxyPort == 1443, "порт 15443");
 
             // ---- миграция игрового фильтра: агрессивный default не должен остаться
             //      у старых установок (перехват всего трафика рвёт соединения)
@@ -3026,7 +3027,12 @@ namespace AutoZapret.App
                 "--wf-tcp=80,443"
             };
 
-            AutoZapret.Zapret.V2Conversion ok = AutoZapret.Zapret.V2Converter.Convert(simple, blobs, "test");
+            string luaRoot = Path.Combine(Paths.EngineDir, "lua");
+            AutoZapret.Zapret.V2Conversion ok = AutoZapret.Zapret.V2Converter.Convert(simple, blobs, "test", luaRoot);
+            Check("v2-перевод: Lua из каталога движка в порядке загрузки", ok.Args.Count >= 3 &&
+                ok.Args[0] == "--lua-init=@" + Path.Combine(luaRoot, "blobs.lua") &&
+                ok.Args[1] == "--lua-init=@" + Path.Combine(luaRoot, "zapret-lib.lua") &&
+                ok.Args[2] == "--lua-init=@" + Path.Combine(luaRoot, "zapret-antidpi.lua"), "blobs, lib, antidpi");
 
             Check("v2-перевод: простая стратегия переводится", ok.Ok, ok.Reason);
 
@@ -3919,6 +3925,8 @@ namespace AutoZapret.App
             Check("relay init без запрещённых начал", !reserved, "500 попыток");
 
             // ---- сплиттер: склейка пакетов
+            AutoZapret.Proxy.MtProtoSplitterTests.Run((name, passed) => Check(name, passed, "MTProto"));
+            CheckTelegramReply();
             AutoZapret.Proxy.MtProtoSplitter splitter =
                 new AutoZapret.Proxy.MtProtoSplitter(AutoZapret.Proxy.MtProtoTag.Intermediate);
 
@@ -3946,6 +3954,36 @@ namespace AutoZapret.App
             System.Collections.Generic.List<byte[]> part2 = splitter2.Feed(p1, 3, 5);
             Check("сплиттер: ждёт целый пакет", part1.Count == 0 && part2.Count == 1,
                 part1.Count + "/" + part2.Count);
+        }
+
+        private static void CheckTelegramReply()
+        {
+            Check("WS: подтверждение апгрейда по RFC 6455", AutoZapret.Proxy.WsClient.ValidAccept(
+                "dGhlIHNhbXBsZSBub25jZQ==", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") &&
+                !AutoZapret.Proxy.WsClient.ValidAccept("dGhlIHNhbXBsZSBub25jZQ==", null), "Sec-WebSocket-Accept");
+            var request = AutoZapret.Proxy.TelegramRoundtrip.Request(out byte[] nonce);
+            var reply = new byte[84];
+            reply[16] = 64;
+            BitConverter.GetBytes(0x05162463).CopyTo(reply, 20);
+            nonce.CopyTo(reply, 24);
+            reply[56] = 8;
+            BitConverter.GetBytes(0x1cb5c415).CopyTo(reply, 68);
+            reply[72] = 1;
+            bool Valid(byte[] bytes) => AutoZapret.Proxy.TelegramRoundtrip.Validate(bytes, nonce) == null;
+            Check("Telegram: ответ на свой запрос", request.AsSpan(28).SequenceEqual(nonce) && Valid(reply), "resPQ");
+            Check("Telegram: локальный init не считается ответом", !Valid(new byte[64]), "64 байта");
+            foreach (int field in new[] { 0, 16, 20, 24, 68, 72 })
+            {
+                reply[field] ^= 1;
+                Check("Telegram: отклонён неверный ответ, поле " + field, !Valid(reply), "resPQ");
+                reply[field] ^= 1;
+            }
+            using var stream = new MemoryStream();
+            var ws = new AutoZapret.Proxy.WsClient(stream);
+            ws.Close();
+            ws.Close();
+            var sent = stream.ToArray();
+            Check("WS: Close отправляет один кадр и закрывает поток", !stream.CanWrite && sent.Length == 6 && sent[0] == 0x88 && sent[1] == 0x80, "close");
         }
 
         /// <summary>Строит 64-байтовый init так, как это сделал бы клиент Telegram.</summary>

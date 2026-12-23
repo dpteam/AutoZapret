@@ -14,8 +14,7 @@ namespace AutoZapret.Proxy
     ///
     /// Особенности, которые важны для Telegram:
     ///   * исходящие кадры ВСЕГДА маскируются (мы в роли клиента);
-    ///   * Sec-WebSocket-Accept не проверяем — Telegram его не всегда шлёт корректно,
-    ///     а нам важен только код 101;
+    ///   * апгрейд подтверждается статусом 101 и Sec-WebSocket-Accept;
     ///   * PING -> сразу PONG;
     ///   * кадр больше 16 МБ — ошибка (защита от мусора в потоке).
     /// </summary>
@@ -31,7 +30,9 @@ namespace AutoZapret.Proxy
         private const int OpPong = 0xA;
 
         private readonly Stream _stream;
-        private bool _closed;
+        private volatile bool _closed;
+        private int _closeSent;
+        private readonly System.Threading.SemaphoreSlim _writer = new System.Threading.SemaphoreSlim(1, 1);
 
         // internal, а не private: склейку фрагментов надо проверять на
         // заранее собранных кадрах. Через Connect этого не сделать — там
@@ -94,7 +95,7 @@ namespace AutoZapret.Proxy
 
             try
             {
-                stream.WriteTimeout = timeoutMs;
+                if (stream.CanTimeout) stream.WriteTimeout = timeoutMs;
                 stream.Write(payload, 0, payload.Length);
                 stream.Flush();
 
@@ -109,10 +110,14 @@ namespace AutoZapret.Proxy
 
                 // дочитываем заголовки ответа
                 int headerGuard = 0;
+                string accept = null;
                 while (headerGuard++ < 100)
                 {
                     string line = ReadLine(stream, timeoutMs);
-                    if (line == null || line.Length == 0) break;
+                    if (line == null) { error = "обрыв заголовков WebSocket"; return null; }
+                    if (line.Length == 0) break;
+                    const string field = "Sec-WebSocket-Accept:";
+                    if (line.StartsWith(field, StringComparison.OrdinalIgnoreCase)) accept = line.Substring(field.Length).Trim();
                 }
 
                 if (status != 101)
@@ -121,6 +126,11 @@ namespace AutoZapret.Proxy
                     return null;
                 }
 
+                if (headerGuard > 100 || !ValidAccept(key, accept))
+                {
+                    error = "сервер не подтвердил WebSocket-рукопожатие";
+                    return null;
+                }
                 return new WsClient(stream);
             }
             catch (Exception ex)
@@ -178,24 +188,21 @@ namespace AutoZapret.Proxy
 
                 if (opcode == OpClose)
                 {
-                    _closed = true;
                     CloseReason = ParseCloseReason(frame);
-                    try { SendFrame(OpClose, new byte[0], timeoutMs); } catch { }
+                    Close();
                     return null;
                 }
 
                 // Продолжение: дописываем к начатому сообщению.
                 if (opcode == OpContinuation)
                 {
-                    if (assembled == null) assembled = new List<byte>();
-
-                    assembled.AddRange(frame);
-
-                    if (assembled.Count > MaxMessageLen)
+                    if (assembled == null || frame.Length > MaxMessageLen - assembled.Count)
                     {
+                        LastError = assembled == null ? "продолжение без начала сообщения" : "сообщение больше предела";
                         _closed = true;
                         return null;
                     }
+                    assembled.AddRange(frame);
 
                     if (fin) return assembled.ToArray();
 
@@ -204,6 +211,7 @@ namespace AutoZapret.Proxy
 
                 if (opcode == OpBinary || opcode == OpText)
                 {
+                    if (assembled != null) { LastError = "незавершённое сообщение"; _closed = true; return null; }
                     if (fin) return frame;
 
                     // Начало фрагментированного сообщения.
@@ -247,10 +255,10 @@ namespace AutoZapret.Proxy
                 for (int i = 0; i < 8; i++) length = (length << 8) | ext[i];
             }
 
-            if (length > MaxMessageLen)
+            if (length < 0 || length > MaxMessageLen || (opcode >= 8 && (!fin || length > 125)))
             {
                 _closed = true;
-                LastError = "кадр больше предела: " + length + " Б";
+                LastError = "недопустимый размер или тип кадра: " + length + " Б";
                 return null;
             }
 
@@ -277,6 +285,13 @@ namespace AutoZapret.Proxy
 
         // --------------------------------------------------------------- send
 
+        internal static bool ValidAccept(string key, string accept)
+        {
+            // RFC 6455 §4.2.2 задаёт алгоритм и константу этого поля.
+            var bytes = Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            return Convert.ToBase64String(System.Security.Cryptography.SHA1.HashData(bytes)) == accept;
+        }
+
         public bool SendBinary(byte[] payload, int timeoutMs)
         {
             return SendFrame(OpBinary, payload, timeoutMs);
@@ -284,10 +299,11 @@ namespace AutoZapret.Proxy
 
         private bool SendFrame(int opcode, byte[] payload, int timeoutMs)
         {
-            if (_closed) return false;
+            if (_closed || !_writer.Wait(timeoutMs)) return false;
 
             try
             {
+                if (_closed || (_closeSent != 0 && opcode != OpClose)) return false;
                 payload = payload ?? new byte[0];
                 int length = payload.Length;
 
@@ -337,13 +353,14 @@ namespace AutoZapret.Proxy
                 _closed = true;
                 return false;
             }
+            finally { _writer.Release(); }
         }
 
         public void Close()
         {
-            if (_closed) return;
-            _closed = true;
+            if (System.Threading.Interlocked.Exchange(ref _closeSent, 1) != 0) return;
             try { SendFrame(OpClose, new byte[0], 1000); } catch { }
+            _closed = true;
             try { _stream.Close(); } catch { }
         }
 

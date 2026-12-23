@@ -26,8 +26,8 @@
     --accent-yellow: #F0B429;
 
     --text-primary: #DDE4F5;
-    --text-muted:   #6B7392;
-    --text-dim:     #3D4260;
+    --text-muted:   #ABB5D1;
+    --text-dim:     #929DBD;
 
     --border:       #1B2035;
     --border-light: #262C45;
@@ -79,7 +79,7 @@ html[data-theme="light"] {
 
     --text-primary: #1A2236;
     --text-muted:   #5A6480;
-    --text-dim:     #818BA3;
+    --text-dim:     #5F6981;
 
     --border:       #DDE3EF;
     --border-light: #C8D1E3;
@@ -116,8 +116,8 @@ html[data-theme="oled"] {
     --bg-hover:     #18181E;
 
     --text-primary: #E8ECF7;
-    --text-muted:   #7B8398;
-    --text-dim:     #41465A;
+    --text-muted:   #B1BAD2;
+    --text-dim:     #929BB8;
 
     --border:       #1A1A20;
     --border-light: #26262E;
@@ -305,6 +305,39 @@ h1 {
 .row:last-child { border-bottom: none; }
 .row-label { color: var(--text-primary); font-size: 13px; }
 .row-hint { color: var(--text-dim); font-size: 11.5px; margin-top: 2px; }
+
+.content, .hero-text { min-width: 0; }
+.row > div { min-width: 0; overflow-wrap: anywhere; }
+.row > div[style*="display:flex"] { flex-wrap:wrap; max-width:100%; }
+.row > .btn { flex-shrink:0; }
+#screen-home .row:not(.choice-row) > div[style*="display:flex"] { flex-shrink:0; }
+.row > div[style*="display:flex"] > select { min-width:0; max-width:100%; }
+.choice-row { display: grid; grid-template-columns: minmax(140px, 2fr) minmax(0, 3fr); padding: 14px 0; }
+.choice-fields { display: grid; gap: 7px; }
+.choice-fields > select, #strategy-search { min-width: 0; width: 100%; height: 35px; text-overflow: ellipsis; }
+#strategy-search { font: inherit; font-size: 12.5px; border: 1px solid var(--border-light); border-radius: var(--radius-sm); background: var(--bg-input); color: var(--text-primary); padding: 6px 10px; }
+#strategy-search::placeholder { color: var(--text-dim); }
+.engine-fields { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+#connection-card .row-hint, #proxy-test-result .verdict, #set-proxy-secret { font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+#row-strategy-note { padding: 7px 0 12px; }
+#strategy-note { color: var(--text-muted); }
+#strategy-count { color: var(--text-muted); }
+#selection-status:empty, #engine-result:empty, #proxy-port-note:empty { display: none; }
+#selection-status:not(:empty), #engine-result:not(:empty) { padding: 7px 10px; background: var(--bg-hover); border-radius: var(--radius-sm); }
+#sections-list .row { flex-wrap: wrap; }
+#sections-list .section-actions { display:flex; gap:8px; align-items:center; max-width:100%; }
+#sections-list select { min-width:0; width:clamp(190px,35vw,420px); }
+.secret-actions { display:flex; gap:8px; flex-shrink:0; }
+#set-proxy-secret { user-select: text; }
+button.switch { padding:0; }
+button.switch:disabled { cursor:wait; opacity:.6; }
+button:focus-visible, select:focus-visible, input:focus-visible { outline:2px solid var(--accent-blue); outline-offset:3px; }
+@media (max-width: 880px) {
+    .choice-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+    .content { padding: 20px; }
+    .row { flex-wrap: wrap; gap: 9px; }
+    .row > div { max-width: 100%; flex-wrap: wrap; }
+}
 
 /* ---------------------------------------------------------------- главный экран */
 
@@ -494,7 +527,7 @@ h1 {
 /* Включённый обход подсвечивает всю шапку: кольцо вокруг кнопки видно, когда
    смотришь на неё, а цвет статуса и мягкое свечение — боковым зрением. */
 .hero.on .hero-status { color: var(--accent-green); }
-.hero.on .hero-detail { color: rgba(0, 214, 143, .75); }
+.hero.on .hero-detail { color: var(--text-muted); }
 .hero.on .status-dot { background: var(--accent-green); box-shadow: 0 0 10px rgba(0, 214, 143, .8); }
 
 .hero.on::before {

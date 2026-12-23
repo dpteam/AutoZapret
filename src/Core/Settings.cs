@@ -658,10 +658,10 @@ namespace AutoZapret.Core
         }
 
         /// <summary>Ссылка для Telegram. Всегда dd-префикс: обычная обфускация без Fake-TLS.</summary>
-        public string BuildProxyLink()
+        public string BuildProxyLink(int? listeningPort = null)
         {
             string host = ProxyHost == "0.0.0.0" ? "127.0.0.1" : ProxyHost;
-            return "tg://proxy?server=" + host + "&port=" + ProxyPort.ToString(CultureInfo.InvariantCulture) +
+            return "tg://proxy?server=" + host + "&port=" + (listeningPort ?? ProxyPort).ToString(CultureInfo.InvariantCulture) +
                    "&secret=dd" + ProxySecret;
         }
 

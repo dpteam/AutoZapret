@@ -112,7 +112,8 @@ namespace AutoZapret.App
             if (string.Equals(settings.EngineKind, "own", StringComparison.OrdinalIgnoreCase))
                 return StartOwn(settings);
 
-            return _zapret.Start(settings.StrategyId);
+            return _zapret.Start(settings.StrategyId, null, null,
+                settings.EngineKind == "v2" ? Zapret.EngineKind.V2 : Zapret.EngineKind.V1);
         }
 
         /// <summary>

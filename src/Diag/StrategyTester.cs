@@ -1924,7 +1924,8 @@ namespace AutoZapret.Diag
 
             for (int i = 0; i < args.Length; i++)
             {
-                if (string.Equals(args[i], "--test-proxy", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                if (string.Equals(args[i], "--test-proxy", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                    !args[i + 1].StartsWith("--", StringComparison.Ordinal))
                     int.TryParse(args[i + 1], out dc);
 
                 if (string.Equals(args[i], "--relay", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
@@ -1944,55 +1945,16 @@ namespace AutoZapret.Diag
                 Console.WriteLine("   транспорт: через релей " + Proxy.WsTunnel.Describe(relay));
             Console.WriteLine();
 
-            System.Collections.Generic.List<Proxy.ProxySelfTest.Step> steps =
-                Proxy.ProxySelfTest.Run(dc, true, relay);
-
-            Console.WriteLine();
-            Proxy.ProxySelfTest.Step handshake = null;
-
-            foreach (Proxy.ProxySelfTest.Step step in steps)
+            var settings = AutoZapret.Core.Settings.Current;
+            Proxy.CfProxyPool.SetOwnDomains(settings.ProxyOwnDomains);
+            var steps = Proxy.ProxySelfTest.Run(dc, true, relay, settings.ProxyCfProxy && !Array.Exists(args, a => a == "--no-cfproxy"));
+            bool ok = false;
+            foreach (var step in steps)
             {
-                Console.WriteLine("  " + (step.Ok ? "[ok]  " : "[FAIL]") + " " +
-                                  step.Name.PadRight(24) + step.Detail);
-                if (step.Name.IndexOf("handshake", StringComparison.Ordinal) >= 0) handshake = step;
+                Console.WriteLine("  " + (step.Ok ? "[ok]  " : "[FAIL]") + " " + step.Name + ": " + step.Detail);
+                if (step.Roundtrip) ok = step.Ok;
             }
-
-            Console.WriteLine();
-
-            // Итог оцениваем по ГЛАВНОМУ шагу — нашему handshake. Он проходит
-            // только если весь путь до Telegram жив: прокси принял клиента,
-            // подключился к апстриму и получил от него ответ. Остальные шаги
-            // объясняют, ГДЕ порвалось, а не «работает ли прокси».
-            if (handshake != null && handshake.Ok)
-            {
-                if (!string.IsNullOrEmpty(relay))
-                    Console.WriteLine("прокси работает через релей " + Proxy.WsTunnel.Describe(relay) +
-                                      ": включите его и откройте ссылку в Telegram");
-                else
-                    Console.WriteLine("прокси работает: включите его и откройте ссылку в Telegram");
-
-                return 0;
-            }
-
-            Proxy.ProxySelfTest.Step first = null;
-            foreach (Proxy.ProxySelfTest.Step s in steps) { if (!s.Ok) { first = s; break; } }
-
-            if (first != null)
-            {
-                Console.WriteLine("первая проблема: " + first.Name);
-
-                if (first.Name.IndexOf("релей", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    first.Name.IndexOf("relay", StringComparison.OrdinalIgnoreCase) >= 0)
-                    Console.WriteLine("  релей не отдаёт туннель: проверьте «Как сделать свой?» и ?probe= в браузере");
-                else if (first.Name.IndexOf("Telegram", StringComparison.Ordinal) >= 0)
-                    Console.WriteLine("  сеть не пускает до kws*.web.telegram.org — нужен внешний релей или обход DPI");
-                else if (first.Name.IndexOf("WebSocket", StringComparison.Ordinal) >= 0)
-                    Console.WriteLine("  эндпоинт /apiws не отвечает — возможно, изменился у Telegram");
-                else
-                    Console.WriteLine("  прокси не смог ответить клиенту: смотрите лог (категория PROXY)");
-            }
-
-            return 1;
+            return ok ? 0 : 1;
         }
 
         /// <summary>--fakes: список .bin-фейков с проверкой формата.</summary>

@@ -1,41 +1,14 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
-using System.Text;
-using AutoZapret.Core;
 using AutoZapret.Proxy;
 
 namespace AutoZapret.Diag
 {
-    /// <summary>
-    /// Сквозная проверка Telegram-прокси НАСТОЯЩИМ запросом.
-    ///
-    /// ПОЧЕМУ НЕ «HANDSHAKE OK»
-    ///   Прокси отвечает клиенту 64 байтами своего init сразу после разбора
-    ///   клиентского. Это значит только «мы умеем читать заголовок»: байты
-    ///   взяты из нашего же буфера, до Telegram они не доходили. Проверка,
-    ///   которая на этом останавливается, зелёная и при полностью нерабочем
-    ///   маршруте — ровно так и было: «handshake принят, ответ 64 байта»,
-    ///   а Telegram в это время висел на «Соединение…».
-    ///
-    /// ЧТО ДЕЛАЕМ ЗДЕСЬ
-    ///   1. поднимаем настоящий `TgProxyServer` на свободном порту;
-    ///   2. подключаемся к нему как клиент Telegram: obfuscated2 init (dd-тег);
-    ///   3. шлём `req_pq_multi` — первый запрос любого клиента, ключ не нужен;
-    ///   4. ждём `resPQ#05162463`.
-    ///
-    /// `resPQ` доказывает всю цепочку: разбор handshake, криптографию обоих
-    /// направлений, нарезку на кадры, маршрут (свой релей или пул CfProxy) и
-    /// сам Telegram. Всё, что короче, не доказывает ничего.
-    /// </summary>
+    /// <summary>Проверка Telegram через временный локальный прокси или напрямую через WS.</summary>
     public static class TgProxyProbe
     {
-        private const uint ReqPqMulti = 0xbe7e8ef1;
-        private const uint ResPq = 0x05162463;
-
         public static int Run(string[] args)
         {
             int dc = 2;
@@ -47,7 +20,7 @@ namespace AutoZapret.Diag
                 if (string.Equals(args[i], "--tg-roundtrip", StringComparison.OrdinalIgnoreCase) &&
                     i + 1 < args.Length)
                 {
-                    int.TryParse(args[i + 1], out dc);
+                    if (!args[i + 1].StartsWith("--", StringComparison.Ordinal)) int.TryParse(args[i + 1], out dc);
                 }
 
                 if (string.Equals(args[i], "--no-cfproxy", StringComparison.OrdinalIgnoreCase))
@@ -67,249 +40,10 @@ namespace AutoZapret.Diag
             }
 
             Console.WriteLine("== сквозная проверка Telegram-прокси (DC " + dc + ") ==");
-            Console.WriteLine("   путь: клиент -> наш прокси -> " +
-                              (cfProxy ? "пул CfProxy" : "прямой") + " -> Telegram" +
-                              (socks.Length > 0 ? ", апстрим через SOCKS5 " + socks : ""));
-            Console.WriteLine();
-
-            int port = FindFreePort();
-            string secretHex = Settings.NewSecret();
-
-            TgProxyServer server = new TgProxyServer();
-
-            string startError = server.Start("127.0.0.1", port, secretHex, null, cfProxy, socks);
-
-            if (startError != null)
-            {
-                Console.WriteLine("  [FAIL] прокси не запустился: " + startError);
-                return 1;
-            }
-
-            try
-            {
-                return Probe(port, secretHex, dc);
-            }
-            finally
-            {
-                try { server.Stop(); } catch { }
-                try { server.Dispose(); } catch { }
-            }
-        }
-
-        private static int Probe(int port, string secretHex, int dc)
-        {
-            byte[] secret = TgProxyServer.ParseSecret(secretHex);
-
-            byte[] init = BuildClientInit(secret, dc);
-
-            TcpClient client = new TcpClient();
-
-            try
-            {
-                client.NoDelay = true;
-                client.Connect(IPAddress.Loopback, port);
-                client.ReceiveTimeout = 45000;
-                client.SendTimeout = 20000;
-
-                NetworkStream stream = client.GetStream();
-
-                stream.Write(init, 0, init.Length);
-                stream.Flush();
-
-                // ---- 1. init от прокси: тег и DC
-                byte[] serverInit = ReadExact(stream, 64);
-
-                if (serverInit == null)
-                {
-                    Console.WriteLine("  [FAIL] прокси не ответил init");
-                    return 1;
-                }
-
-                string tag;
-                int gotDc;
-
-                if (!ReadServerInit(serverInit, out tag, out gotDc))
-                {
-                    Console.WriteLine("  [FAIL] init прокси не разобран");
-                    return 1;
-                }
-
-                Console.WriteLine("  [ok]   init от прокси: тег " + tag + ", DC " + gotDc);
-
-                if (tag != "dddddddd")
-                {
-                    Console.WriteLine("  [FAIL] прокси объявил тег " + tag +
-                                      " — Telegram разберёт поток другим форматом длины");
-                    return 1;
-                }
-
-                // ---- 2. настоящий запрос
-                byte[] key = MtProtoHandshake.DeriveKey(
-                    Slice(init, 8, 32), secret);
-
-                byte[] iv = Slice(init, 40, 16);
-
-                byte[] packet = BuildReqPq();
-
-                using (AesCtr toProxy = new AesCtr(key, iv))
-                {
-                    toProxy.Skip(MtProtoHandshake.HandshakeLen);
-                    toProxy.Transform(packet, 0, packet.Length);
-                }
-
-                stream.Write(packet, 0, packet.Length);
-                stream.Flush();
-
-                Console.WriteLine("  [ok]   req_pq_multi отправлен (" + packet.Length + " Б), жду resPQ");
-
-                // ---- 3. ответ
-                //
-                // ВАЖНО: поток от прокси зашифрован ключом клиента, поэтому
-                // длину кадра нельзя читать из сырых байтов — сначала
-                // расшифровка. Именно на этом спотыкался и сам тест: он брал
-                // четыре зашифрованных байта за длину и объявлял «не тот
-                // формат» там, где всё было правильно.
-                byte[] rev = new byte[48];
-
-                for (int i = 0; i < 48; i++)
-                    rev[i] = init[8 + 47 - i];
-
-                byte[] downKey = MtProtoHandshake.DeriveKey(Slice(rev, 0, 32), secret);
-                byte[] downIv = Slice(rev, 32, 16);
-
-                using (AesCtr fromProxy = new AesCtr(downKey, downIv))
-                {
-                    byte[] header = ReadExact(stream, 4);
-
-                    if (header == null)
-                    {
-                        Console.WriteLine("  [FAIL] прокси закрыл соединение без ответа");
-                        Console.WriteLine("         значит данные не дошли до Telegram или ответ не вернулся");
-                        return 1;
-                    }
-
-                    fromProxy.Transform(header, 0, 4);
-
-                    int frameLen = (header[0] | (header[1] << 8) | (header[2] << 16) | (header[3] << 24));
-                    frameLen &= 0x7FFFFFFF;
-
-                    if (frameLen <= 0 || frameLen > 4 * 1024 * 1024)
-                    {
-                        Console.WriteLine("  [FAIL] неправдоподобная длина ответа: " + frameLen);
-                        Console.WriteLine("         первые байты после расшифровки: " +
-                                          MtProtoHandshake.Hex(header, 0, 4));
-                        return 1;
-                    }
-
-                    byte[] body = ReadExact(stream, frameLen);
-
-                    if (body == null)
-                    {
-                        Console.WriteLine("  [FAIL] ответ оборвался на " + frameLen + " байтах");
-                        return 1;
-                    }
-
-                    fromProxy.Transform(body, 0, body.Length);
-
-                    if (body.Length < 4)
-                    {
-                        Console.WriteLine("  [FAIL] ответ короче заголовка MTProto: " + body.Length + " Б");
-                        return 1;
-                    }
-
-                    // Тело ответа — незашифрованное MTProto-сообщение:
-                    //   auth_key_id(8) + msg_id(8) + length(4) + body
-                    // Конструктор лежит в теле сообщения, то есть на 20.
-                    // (4 байта длины транспорта уже прочитаны выше.)
-                    if (body.Length < 24)
-                    {
-                        Console.WriteLine("  [FAIL] ответ короче заголовка MTProto: " + body.Length + " Б");
-                        return 1;
-                    }
-
-                    uint ctor = (uint)(body[20] | (body[21] << 8) | (body[22] << 16) | (body[23] << 24));
-
-                    if (ctor == ResPq)
-                    {
-                        Console.WriteLine("  [ok]   resPQ от Telegram");
-                        Console.WriteLine();
-                        Console.WriteLine("Telegram работает через прокси: путь целиком проверен");
-                        return 0;
-                    }
-
-                    Console.WriteLine("  [FAIL] ответ разобран, но конструктор 0x" + ctor.ToString("x8") +
-                                      " вместо resPQ (0x05162463)");
-                    return 1;
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine("  [FAIL] " + ex.GetType().Name + ": " + ex.Message);
-                return 1;
-            }
-            finally
-            {
-                try { client.Close(); } catch { }
-            }
-        }
-
-        /// <summary>
-        /// Понять, ЧЕМ на самом деле зашифрован ответ.
-        ///
-        /// Два подозрения, и оба проверяемы на четырёх байтах:
-        ///   * прокси не перешифровал поток — тогда данные расшифруются
-        ///     ключом самого туннеля (перевёрнутый НАШ init прокси);
-        ///   * прокси перешифровал, но не тем секретом — тогда не подходит ни
-        ///     один из двух.
-        ///
-        /// Без этой строки отладка идёт наощупь: «мусор» одинаково выглядит
-        /// при трёх разных причинах.
-        /// </summary>
-        private static string DiagnoseKeys(byte[] sample, byte[] init, byte[] serverInit, byte[] secret)
-        {
-            // 1) расшифровка «как есть» ключом туннеля (без перешифровки)
-            byte[] relayKey, relayIv;
-            MtProtoHandshake.DeriveRelayReverse(serverInit, out relayKey, out relayIv);
-
-            byte[] probe = (byte[])sample.Clone();
-
-            using (AesCtr ctr = new AesCtr(relayKey, relayIv))
-                ctr.Transform(probe, 0, probe.Length);
-
-            string asRelay = MtProtoHandshake.Hex(probe, 0, 4);
-
-            if (LooksLikeLength(probe))
-                return "ответ НЕ перешифрован (похоже на прямой поток туннеля)";
-
-            // 2) расшифровка ключом клиента (как должно быть)
-            byte[] rev = new byte[48];
-
-            for (int i = 0; i < 48; i++)
-                rev[i] = init[8 + 47 - i];
-
-            byte[] downKey = MtProtoHandshake.DeriveKey(Slice(rev, 0, 32), secret);
-            byte[] downIv = Slice(rev, 32, 16);
-
-            probe = (byte[])sample.Clone();
-
-            using (AesCtr ctr = new AesCtr(downKey, downIv))
-                ctr.Transform(probe, 0, probe.Length);
-
-            if (LooksLikeLength(probe))
-                return "ответ перешифрован правильно";
-
-            return "не подошёл ни один ключ (как туннельный " + asRelay + ", как клиентский " +
-                   MtProtoHandshake.Hex(probe, 0, 4) + ")";
-        }
-
-        /// <summary>Похоже ли на 4-байтную длину MTProto-кадра.</summary>
-        private static bool LooksLikeLength(byte[] data)
-        {
-            if (data == null || data.Length < 4) return false;
-
-            int value = (data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24)) & 0x7FFFFFFF;
-
-            return value >= 20 && value <= 4 * 1024 * 1024;
+            Console.WriteLine("   локальный прокси · резерв CfProxy: " + (cfProxy ? "включён" : "выключен"));
+            string error = TelegramRoundtrip.Temporary(dc, null, cfProxy, socks);
+            Console.WriteLine(error == null ? "  [ok]   получен " + TelegramRoundtrip.Answer + ", nonce совпадает" : "  [FAIL] " + error);
+            return error == null ? 0 : 1;
         }
 
         /// <summary>
@@ -426,45 +160,9 @@ namespace AutoZapret.Diag
                     Console.WriteLine("  пауза после 101: 150 мс");
                 }
 
-                // init как у настоящего клиента
-                byte[] init = BuildClientInit(new byte[16], dc);
-                Buffer.BlockCopy(Slice(init, 8, 32), 0, init, 8, 32);
-
-                byte[] key = Slice(init, 8, 32);
-                byte[] iv = Slice(init, 40, 16);
-
-                // хвост пересобираем «как к Telegram»: без secret
-                byte[] tail = new byte[8];
-                Buffer.BlockCopy(MtProtoHandshake.TagPadded, 0, tail, 0, 4);
-                tail[4] = (byte)(dc & 0xFF);
-
-                using (AesCtr ctr = new AesCtr(key, iv))
-                {
-                    ctr.Skip(56);
-                    ctr.Transform(tail, 0, 8);
-                }
-
-                Buffer.BlockCopy(tail, 0, init, 56, 8);
-
-                // Проверяем собственный init так, как его проверит Telegram:
-                // ключ = prekey, iv из init, расшифровываем хвост и смотрим тег.
-                // Неверный init Telegram молча выбрасывает — и снаружи это
-                // «101 получили, дальше тишина».
-                {
-                    byte[] check = Slice(init, 56, 8);
-
-                    using (AesCtr ctr = new AesCtr(key, iv))
-                    {
-                        ctr.Skip(56);
-                        ctr.Transform(check, 0, 8);
-                    }
-
-                    Console.WriteLine("  наш init: первые байты " + MtProtoHandshake.Hex(init, 0, 4) +
-                                      ", тег " + MtProtoHandshake.Hex(check, 0, 4) +
-                                      ", DC " + (check[4] | (check[5] << 8)));
-                }
-
-                byte[] packet = BuildReqPq();
+                byte[] init = MtProtoHandshake.GenerateRelayInit(dc, false, MtProtoTag.Padded);
+                MtProtoHandshake.DeriveRelay(init, out byte[] key, out byte[] iv);
+                byte[] packet = TelegramRoundtrip.Request(out byte[] nonce);
 
                 using (AesCtr toRelay = new AesCtr(key, iv))
                 {
@@ -556,28 +254,14 @@ namespace AutoZapret.Diag
 
                 Console.WriteLine("  [ok]   ответ " + reply.Length + " Б");
 
-                byte[] rev = new byte[48];
-
-                for (int i = 0; i < 48; i++)
-                    rev[i] = init[8 + 47 - i];
-
-                byte[] downKey = Slice(rev, 0, 32);
-                byte[] downIv = Slice(rev, 32, 16);
-
+                MtProtoHandshake.DeriveRelayReverse(init, out byte[] downKey, out byte[] downIv);
                 using (AesCtr fromRelay = new AesCtr(downKey, downIv))
                     fromRelay.Transform(reply, 0, reply.Length);
 
-                uint ctor = (uint)(reply[24] | (reply[25] << 8) | (reply[26] << 16) | (reply[27] << 24));
-
-                if (ctor == ResPq)
-                {
-                    Console.WriteLine();
-                    Console.WriteLine("транспорт рабочий: resPQ получен");
-                    return 0;
-                }
-
-                Console.WriteLine("  [FAIL] конструктор 0x" + ctor.ToString("x8"));
-                return 1;
+                string failure = reply.Length < 4 || System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(reply) != reply.Length - 4
+                    ? "некорректная длина ответа" : TelegramRoundtrip.Validate(reply.AsSpan(4), nonce);
+                Console.WriteLine(failure == null ? "  [ok]   транспорт: получен resPQ" : "  [FAIL] " + failure);
+                return failure == null ? 0 : 1;
             }
             catch (Exception ex)
             {
@@ -633,164 +317,5 @@ namespace AutoZapret.Diag
             return frame.ToArray();
         }
 
-        /// <summary>
-        /// Отправить WS-кадр вручную: так же, как это делает рабочий node-тест.
-        ///
-        /// Нужно, чтобы отделить «наш WsClient собирает кадр неверно» от «сервер
-        /// не отвечает». Без этого обе причины выглядят одинаково: тишина.
-        /// </summary>
-        private static void WriteRawFrame(Stream stream, byte[] payload)
-        {
-            byte[] bytes = BuildRawFrame(payload);
-
-            stream.Write(bytes, 0, bytes.Length);
-            stream.Flush();
-        }
-
-        /// <summary>Расшифровать хвост init прокси: там тег и DC.</summary>
-        private static bool ReadServerInit(byte[] serverInit, out string tag, out int dc)
-        {
-            tag = "";
-            dc = 0;
-
-            try
-            {
-                byte[] key = Slice(serverInit, 8, 32);
-                byte[] iv = Slice(serverInit, 40, 16);
-
-                byte[] tail = Slice(serverInit, 56, 8);
-
-                using (AesCtr ctr = new AesCtr(key, iv))
-                {
-                    ctr.Skip(56);
-                    ctr.Transform(tail, 0, 8);
-                }
-
-                tag = MtProtoHandshake.Hex(tail, 0, 4);
-                dc = tail[4] | (tail[5] << 8);
-
-                if (dc > 32767) dc -= 65536;
-
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        /// <summary>64-байтовый init как у клиента Telegram: dd-тег, DC.</summary>
-        private static byte[] BuildClientInit(byte[] secret, int dc)
-        {
-            byte[] init = new byte[64];
-
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
-                rng.GetBytes(init);
-
-            byte[] key = MtProtoHandshake.DeriveKey(Slice(init, 8, 32), secret);
-            byte[] iv = Slice(init, 40, 16);
-
-            byte[] tail = new byte[8];
-            Buffer.BlockCopy(MtProtoHandshake.TagPadded, 0, tail, 0, 4);
-            tail[4] = (byte)(dc & 0xFF);
-            tail[5] = (byte)((dc >> 8) & 0xFF);
-
-            using (AesCtr ctr = new AesCtr(key, iv))
-            {
-                ctr.Skip(56);
-                ctr.Transform(tail, 0, 8);
-            }
-
-            Buffer.BlockCopy(tail, 0, init, 56, 8);
-            return init;
-        }
-
-        /// <summary>
-        /// req_pq_multi в intermediate-формате.
-        ///
-        /// Незашифрованное MTProto-сообщение: auth_key_id = 0, message_id,
-        /// длина, тело. Ключ не нужен — это первый запрос рукопожатия, его
-        /// шлёт любой клиент до авторизации.
-        /// </summary>
-        private static byte[] BuildReqPq()
-        {
-            byte[] nonce = new byte[16];
-
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
-                rng.GetBytes(nonce);
-
-            byte[] body = new byte[20];
-            WriteUInt32(body, 0, ReqPqMulti);
-            Buffer.BlockCopy(nonce, 0, body, 4, 16);
-
-            byte[] msg = new byte[20 + body.Length];
-
-            // auth_key_id = 0 — 8 байт нулей уже на месте
-            ulong msgId = ((ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds()) << 32;
-
-            WriteUInt64(msg, 8, msgId);
-            WriteUInt32(msg, 16, (uint)body.Length);
-            Buffer.BlockCopy(body, 0, msg, 20, body.Length);
-
-            byte[] framed = new byte[4 + msg.Length];
-            WriteUInt32(framed, 0, (uint)msg.Length);
-            Buffer.BlockCopy(msg, 0, framed, 4, msg.Length);
-
-            return framed;
-        }
-
-        private static void WriteUInt32(byte[] buffer, int offset, uint value)
-        {
-            buffer[offset] = (byte)(value & 0xFF);
-            buffer[offset + 1] = (byte)((value >> 8) & 0xFF);
-            buffer[offset + 2] = (byte)((value >> 16) & 0xFF);
-            buffer[offset + 3] = (byte)((value >> 24) & 0xFF);
-        }
-
-        private static void WriteUInt64(byte[] buffer, int offset, ulong value)
-        {
-            for (int i = 0; i < 8; i++)
-                buffer[offset + i] = (byte)((value >> (i * 8)) & 0xFF);
-        }
-
-        private static byte[] Slice(byte[] source, int offset, int count)
-        {
-            byte[] result = new byte[count];
-            Buffer.BlockCopy(source, offset, result, 0, count);
-            return result;
-        }
-
-        private static byte[] ReadExact(NetworkStream stream, int count)
-        {
-            byte[] buffer = new byte[count];
-            int read = 0;
-
-            try
-            {
-                while (read < count)
-                {
-                    int n = stream.Read(buffer, read, count - read);
-                    if (n <= 0) return null;
-                    read += n;
-                }
-
-                return buffer;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static int FindFreePort()
-        {
-            TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-
-            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            listener.Stop();
-
-            return port;
-        }
     }
 }

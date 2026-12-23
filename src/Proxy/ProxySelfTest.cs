@@ -3,21 +3,12 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Text;
 using System.Threading;
 using AutoZapret.Core;
 
 namespace AutoZapret.Proxy
 {
-    /// <summary>
-    /// Проверка прокси без Telegram-клиента.
-    ///
-    /// Что проверяем по шагам (снизу вверх, чтобы ошибка была локализована):
-    ///   1. прямой TCP+TLS до kws*.web.telegram.org  — сеть вообще пускает?
-    ///   2. WS-апгрейд на /apiws                      — эндпоинт живой?
-    ///   3. наш прокси слушает и отвечает handshake   — наша часть работает?
-    ///   4. полный путь через прокси                  — всё вместе?
-    /// </summary>
+    /// <summary>Сквозной запрос плюс диагностика транспорта при отказе.</summary>
     public static class ProxySelfTest
     {
         public sealed class Step
@@ -25,40 +16,41 @@ namespace AutoZapret.Proxy
             public string Name = "";
             public bool Ok;
             public string Detail = "";
+            public bool Roundtrip;
         }
 
-        public static List<Step> Run(int dc, bool verbose, string relay = null)
+        public static List<Step> Run(int dc, bool verbose, string relay = null, bool cfProxy = true,
+                                     TgProxyServer live = null, string secret = null, CancellationToken token = default)
         {
-            // Ручная проверка сбрасывает паузу: человек нажал кнопку — он не
-            // должен ждать из-за нашего же backoff. Иначе «проверить» врёт:
-            // показывает «недоступно», хотя сеть уже вернулась.
+            var steps = new List<Step>();
             UpstreamRoutes.Wake();
-
-            List<Step> steps = new List<Step>();
-
-            if (!string.IsNullOrEmpty(relay))
+            try
             {
-                // С настроенным релеем прямой путь не показываем вовсе.
-                //
-                // Он всё равно не используется (релей идёт первым), а два
-                // красных креста на заблокированном адресе выглядят как
-                // «прокси сломан» — хотя прокси как раз работает. Проверяем
-                // ровно тот транспорт, которым будем ходить.
-                steps.Add(StepRelay(relay, dc, verbose));
-                steps.Add(StepLocalHandshake(dc, verbose, relay));
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                string error = live == null ? TelegramRoundtrip.Temporary(dc, relay, cfProxy, token: token)
+                    : TelegramRoundtrip.Check(live.Port, secret, dc, token, IPAddress.Parse(live.Host));
+                var step = new Step {
+                    Name = live == null ? "Временный прокси → Telegram" : "Прокси на порту " + live.Port + " → Telegram",
+                    Roundtrip = true, Ok = error == null,
+                    Detail = error ?? (TelegramRoundtrip.Answer + " · DC " + dc + " · " + watch.ElapsedMilliseconds + " мс")
+                };
+                steps.Add(step);
+                if (verbose) Log.Info("PROXY", step.Name + ": " + step.Detail);
+                if (!step.Ok && !token.IsCancellationRequested && dc >= 1 && dc <= 5)
+                {
+                    if (!string.IsNullOrEmpty(relay)) steps.Add(StepRelay(relay, dc, verbose));
+                    else
+                    {
+                        using var extra = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        extra.CancelAfter(TimeSpan.FromSeconds(30));
+                        Step tls = StepDirectTls(dc, verbose, extra.Token);
+                        steps.Add(tls);
+                        if (tls.Ok && !extra.IsCancellationRequested) steps.Add(StepWsUpgrade(dc, verbose, extra.Token));
+                    }
+                }
+                return steps;
             }
-            else
-            {
-                steps.Add(StepDirectTls(dc, verbose));
-                steps.Add(StepWsUpgrade(dc, verbose));
-                steps.Add(StepLocalHandshake(dc, verbose, null));
-            }
-
-            // И на выходе тоже: проверка не должна оставлять прокси в паузе.
-            // Иначе «проверил» превращается в «и теперь 30 секунд не работает».
-            UpstreamRoutes.Wake();
-
-            return steps;
+            finally { UpstreamRoutes.Wake(); }
         }
 
         /// <summary>
@@ -97,7 +89,7 @@ namespace AutoZapret.Proxy
 
         // ------------------------------------------------------------ 1: TLS
 
-        private static Step StepDirectTls(int dc, bool verbose)
+        private static Step StepDirectTls(int dc, bool verbose, CancellationToken token)
         {
             Step step = new Step { Name = "TCP+TLS до Telegram" };
 
@@ -110,10 +102,12 @@ namespace AutoZapret.Proxy
 
             foreach (string domain in domains)
             {
+                if (token.IsCancellationRequested) break;
                 try
                 {
                     using (TcpClient client = new TcpClient())
                     {
+                        using var stop = token.Register(client.Dispose);
                         IAsyncResult ar = client.BeginConnect(domain, 443, null, null);
                         if (!ar.AsyncWaitHandle.WaitOne(8000))
                         {
@@ -123,7 +117,8 @@ namespace AutoZapret.Proxy
                         }
                         client.EndConnect(ar);
 
-                        using (SslStream ssl = new SslStream(client.GetStream(), false, delegate { return true; }))
+                        client.ReceiveTimeout = client.SendTimeout = 8000;
+                        using (SslStream ssl = new SslStream(client.GetStream(), false, GatewayCheck.ValidateTelegram))
                         {
                             ssl.AuthenticateAsClient(domain);
 
@@ -151,7 +146,7 @@ namespace AutoZapret.Proxy
 
         // ------------------------------------------------------------- 2: WS
 
-        private static Step StepWsUpgrade(int dc, bool verbose)
+        private static Step StepWsUpgrade(int dc, bool verbose, CancellationToken token)
         {
             Step step = new Step { Name = "WebSocket /apiws" };
 
@@ -163,10 +158,12 @@ namespace AutoZapret.Proxy
 
             foreach (string domain in domains)
             {
+                if (token.IsCancellationRequested) break;
                 try
                 {
                     using (TcpClient client = new TcpClient())
                     {
+                        using var stop = token.Register(client.Dispose);
                         IAsyncResult ar = client.BeginConnect(domain, 443, null, null);
                         if (!ar.AsyncWaitHandle.WaitOne(8000))
                         {
@@ -176,7 +173,8 @@ namespace AutoZapret.Proxy
                         }
                         client.EndConnect(ar);
 
-                        using (SslStream ssl = new SslStream(client.GetStream(), false, delegate { return true; }))
+                        client.ReceiveTimeout = client.SendTimeout = 8000;
+                        using (SslStream ssl = new SslStream(client.GetStream(), false, GatewayCheck.ValidateTelegram))
                         {
                             ssl.AuthenticateAsClient(domain);
 
@@ -214,87 +212,7 @@ namespace AutoZapret.Proxy
             return step;
         }
 
-        // ------------------------------------------------- 3: наш прокси
-
-        /// <summary>
-        /// Поднимает прокси на свободном порту, подключается к нему как клиент
-        /// и проверяет, что handshake разобран и в ответ пришли 64 байта.
-        /// </summary>
-        private static Step StepLocalHandshake(int dc, bool verbose, string relay = null)
-        {
-            Step step = new Step { Name = "наш прокси: handshake" };
-
-            int port = FindFreePort();
-            string secretHex = Settings.NewSecret();
-            byte[] secret = TgProxyServer.ParseSecret(secretHex);
-
-            TgProxyServer server = new TgProxyServer();
-            try
-            {
-                string error = server.Start("127.0.0.1", port, secretHex, relay);
-                if (error != null)
-                {
-                    step.Detail = "не запустился: " + error;
-                    return step;
-                }
-
-                using (TcpClient client = new TcpClient())
-                {
-                    client.Connect("127.0.0.1", port);
-                    client.ReceiveTimeout = 15000;
-
-                    NetworkStream stream = client.GetStream();
-
-                    // строим init как клиент Telegram
-                    byte[] init = BuildClientInit(secret, dc);
-
-                    stream.Write(init, 0, init.Length);
-                    stream.Flush();
-
-                    byte[] response = new byte[64];
-                    int read = 0;
-                    DateTime until = DateTime.UtcNow.AddSeconds(15);
-
-                    while (read < 64 && DateTime.UtcNow < until)
-                    {
-                        int n = stream.Read(response, read, 64 - read);
-                        if (n <= 0) break;
-                        read += n;
-                    }
-
-                    if (read == 0)
-                    {
-                        step.Detail = "прокси не ответил (не смог подключиться к Telegram?)";
-                        return step;
-                    }
-
-                    if (read < 64)
-                    {
-                        step.Detail = "получено " + read + " из 64 байт";
-                        return step;
-                    }
-
-                    step.Ok = true;
-                    step.Detail = "handshake принят, ответ 64 байта";
-                }
-            }
-            catch (Exception ex)
-            {
-                step.Detail = Short(ex);
-            }
-            finally
-            {
-                try { server.Stop(); } catch { }
-                try { server.Dispose(); } catch { }
-            }
-
-            if (verbose) Log.Info("PROXY", "шаг 3: " + (step.Ok ? "ok" : "FAIL") + " " + step.Detail);
-            return step;
-        }
-
-        // ----------------------------------------------------------- helpers
-
-        public static byte[] BuildClientInit(byte[] secret, int dc)
+        public static byte[] BuildClientInit(byte[] secret, int dc, MtProtoTag tag = MtProtoTag.Intermediate)
         {
             byte[] init = new byte[64];
             using (System.Security.Cryptography.RandomNumberGenerator rng =
@@ -311,7 +229,9 @@ namespace AutoZapret.Proxy
             Buffer.BlockCopy(init, 40, iv, 0, 16);
 
             byte[] tail = new byte[8];
-            Buffer.BlockCopy(MtProtoHandshake.TagIntermediate, 0, tail, 0, 4);
+            byte[] marker = tag == MtProtoTag.Padded ? MtProtoHandshake.TagPadded :
+                tag == MtProtoTag.Abridged ? MtProtoHandshake.TagAbridged : MtProtoHandshake.TagIntermediate;
+            Buffer.BlockCopy(marker, 0, tail, 0, 4);
             tail[4] = (byte)(dc & 0xFF);
             tail[5] = (byte)((dc >> 8) & 0xFF);
 
@@ -323,20 +243,6 @@ namespace AutoZapret.Proxy
 
             Buffer.BlockCopy(tail, 0, init, 56, 8);
             return init;
-        }
-
-        public static int FindFreePort()
-        {
-            TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
-            try
-            {
-                listener.Start();
-                return ((IPEndPoint)listener.LocalEndpoint).Port;
-            }
-            finally
-            {
-                try { listener.Stop(); } catch { }
-            }
         }
 
         private static string Short(Exception ex)

@@ -50,7 +50,7 @@ namespace AutoZapret.Zapret
         /// тогда проверится только окружение.
         /// </summary>
         public static List<PreflightProblem> Run(EngineLocator engine, StrategyStore store,
-                                                 string strategyId, string gameFilter)
+                                                 string strategyId, string gameFilter, EngineKind? requested = null)
         {
             List<PreflightProblem> problems = new List<PreflightProblem>();
 
@@ -71,10 +71,10 @@ namespace AutoZapret.Zapret
                 return problems;    // без движка остальное не имеет смысла
             }
 
-            EngineKind kind = strategy != null &&
+            EngineKind kind = requested ?? (strategy != null &&
                               string.Equals(strategy.Engine, "v2", StringComparison.OrdinalIgnoreCase)
                 ? EngineKind.V2
-                : EngineKind.V1;
+                : EngineKind.V1);
 
             // ---- 0. DNS-ловушка: трафик завёрнут в туннель VPN
             //
@@ -176,6 +176,16 @@ namespace AutoZapret.Zapret
             {
                 Dictionary<string, string> placeholders = engine.BuildPlaceholders(gameFilter ?? "off");
                 args = strategy.BuildArguments(placeholders);
+                if (kind == EngineKind.V2 && strategy.Engine == "v1")
+                {
+                    var converted = V2Converter.Convert(args, V2Converter.LoadBlobs(engine.LuaDir), strategy.Name, engine.LuaDir);
+                    if (!converted.Ok)
+                    {
+                        problems.Add(Blocker("strategy-conversion", "Стратегия несовместима с zapret 2", converted.Reason));
+                        return problems;
+                    }
+                    args = converted.Args;
+                }
             }
             catch (Exception ex)
             {

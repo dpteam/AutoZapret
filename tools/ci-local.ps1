@@ -151,6 +151,9 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
     $code = Invoke-Step 'node' @('tools\check-httpproxy-browser.js')
     Record 'HTTP-прокси: кнопки в браузере' ($code -eq 0) ''
 
+    $code = Invoke-Step 'node' @('tools\check-desktop-browser.js')
+    Record 'десктоп: выбор движка и проверка Telegram' ($code -eq 0) ''
+
     $code = Invoke-Step 'node' @('tools\check-android-tv.js')
     Record 'Android TV: навигация с пульта и мобильный экран' ($code -eq 0) ''
 
@@ -510,7 +513,7 @@ if (Test-Path (Join-Path $root 'LICENSE')) {
 # Мусор от апдейтеров списков: .bak, .backup, .download.bak, .upd.
 # Пользователю это не нужно, а в пакете выглядит как «аварийное состояние».
 $junk = @(Get-ChildItem $stageDir -Recurse -File |
-          Where-Object { $_.Name -match '\.(bak|backup|upd)$' -or $_.Name -match '\.download\.bak$' })
+          Where-Object { $_.Name -match '\.(bak|backup|upd|tmp-[a-f0-9]+)$' -or $_.Name -in @('strategies.custom.json', 'fixes.user.json') })
 
 foreach ($f in $junk) {
     Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue

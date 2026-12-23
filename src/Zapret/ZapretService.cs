@@ -45,6 +45,7 @@ namespace AutoZapret.Zapret
         public string LastError { get { return _supervisor.LastError; } }
         public string ActiveStrategyId { get { return _supervisor.StrategyId; } }
         public string ActiveStrategyName { get { return _supervisor.StrategyName; } }
+        public EngineKind ActiveKind => _supervisor.ActiveKind;
         public TimeSpan Uptime { get { return _supervisor.Uptime; } }
 
         /// <summary>Последние строки вывода winws — «что сказал движок».</summary>
@@ -240,13 +241,14 @@ namespace AutoZapret.Zapret
         /// Полный вариант запуска: плюс служебные аргументы поверх стратегии.
         /// Отдельный метод, чтобы обычные вызовы не могли случайно передать лишнее.
         /// </summary>
-        public string Start(string strategyId, string gameFilterOverride, List<string> extraArgs)
+        public string Start(string strategyId, string gameFilterOverride, List<string> extraArgs, EngineKind? requested = null)
         {
             EnsureStrategies();
 
             Strategy strategy = _store.Find(strategyId);
             if (strategy == null)
             {
+                if (requested.HasValue) return "Стратегия недоступна. Выберите другую на главном экране.";
                 // если id пустой или не найден — берём первую подходящую под настройки
                 string wantEngine = Settings.Current.EngineKind;
                 List<Strategy> pool = _store.ByEngine(wantEngine);
@@ -269,7 +271,7 @@ namespace AutoZapret.Zapret
             // и битый файл превращается в «стратегия не работает» без объяснений.
             ValidatePayloads(strategy, placeholders);
 
-            return _supervisor.Start(strategy, placeholders, extraArgs);
+            return _supervisor.Start(strategy, placeholders, extraArgs, requested: requested);
         }
 
         /// <summary>Предупреждает в лог о битых фейках. Не блокирует запуск.</summary>

@@ -33,6 +33,7 @@
     var saveTimer = null;
     var pendingSettings = {};
     var netSpeedTimer = null;
+    var proxyTimer = null;
     var engineDownloadBound = false;
 
     // ------------------------------------------------------------- локализация
@@ -341,6 +342,7 @@
     // ------------------------------------------------------------ навигация
 
     function showScreen(name) {
+        if (name !== "settings") hideSecret();
         var screens = document.querySelectorAll(".screen");
         for (var i = 0; i < screens.length; i++) {
             screens[i].classList.toggle("active", screens[i].id === "screen-" + name);
@@ -366,8 +368,10 @@
             send("hosts.raw.get");
             send("fixes.list");
         }
-        if (name === "proxy") {
+        if (proxyTimer) { clearInterval(proxyTimer); proxyTimer = null; }
+        if (name === "proxy" && state.platform !== "linux") {
             send("proxy.state");
+            proxyTimer = setInterval(function () { if (!document.hidden) send("proxy.state"); }, 2000);
         }
         if (name === "settings") {
             // Карточка HTTP-прокси живёт в настройках: порт, адрес и
@@ -546,8 +550,8 @@
                 return '<div class="diag-row">' +
                     '<span class="badge ' + (p.level === "blocker" ? "bad" : "warn") + '">' +
                     (p.level === "blocker" ? "!" : "?") + '</span>' +
-                    '<span class="name ' + cls + '">' + p.title + '</span>' +
-                    '<span class="verdict">' + (p.hint || "") + '</span>' +
+                    '<span class="name ' + cls + '">' + escapeHtml(p.title || "") + '</span>' +
+                    '<span class="verdict">' + escapeHtml(p.hint || "") + '</span>' +
                     '</div>';
             }).join("");
 
@@ -565,7 +569,9 @@
 
     function setSwitch(id, on) {
         var el = document.getElementById(id);
-        if (el) el.classList.toggle("on", !!on);
+        if (!el) return;
+        el.classList.toggle("on", !!on);
+        if (el.getAttribute("role") === "switch") el.setAttribute("aria-checked", String(!!on));
     }
 
     function isSwitchOn(id) {
@@ -645,6 +651,7 @@
     }
 
     function renderState(s) {
+        var previous = state;
         state = s || {};
 
         // язык пришёл в настройках — подтягиваем словарь один раз на смену
@@ -660,16 +667,26 @@
         // главная
         var protection = normalizeProtection(s.protection);
         var byService = !!s.serviceRunning;
+        var changing = !!s.selectionBusy || protection === "starting" || protection === "stopping";
+        var changed = previous.strategyId !== s.strategyId || previous.engineKind !== s.engineKind;
+        if (changed) lastPreflight = [];
 
         text("status-text", t(byService ? "Обход включён службой" : (PROTECTION_LABEL[protection] || protection)));
 
         var detail;
-        if (!s.engineReady) detail = s.engineProblem || t("Движок не установлен");
-        else if (byService) detail = t("Работает без окна: остановить можно только в «Настройках» → «Служба»");
-        else if (protection === "running") detail = tf("Стратегия: {0} · {1}", s.activeStrategy || "—", fmtUptime(s.uptimeSec));
+        if (byService) detail = t("Управление доступно ниже в разделе «Служба Windows».");
+        else if (protection === "running") detail = (s.activeEngineKind ? engineName(s.activeEngineKind) + " · " : "") +
+            tf("Стратегия: {0} · {1}", s.activeStrategy || "—", fmtUptime(s.uptimeSec));
+        else if (!s.engineReady) detail = s.engineProblem || t("Движок не установлен");
         else if (protection === "error") detail = s.protectionError || t("Ошибка");
         else detail = tf("Движок {0} готов", s.engineVersion || "?");
         text("status-detail", detail);
+        var pending = protection === "running" && !byService &&
+            ((s.activeStrategyId && s.activeStrategyId !== s.strategyId) ||
+             (s.activeEngineKind && s.activeEngineKind !== s.engineKind));
+        document.getElementById("selection-status").textContent = s.selectionBusy ? t("Применяем выбор…") : pending ?
+            t("Выбор сохранён. Чтобы применить его, выключите и снова включите обход.") : "";
+        if (!byService) hideServiceStale();
 
         // предупреждение о проблеме с движком
         var notice = document.getElementById("p0-notice");
@@ -691,7 +708,7 @@
         var dot = document.getElementById("status-dot");
         if (dot) {
             dot.className = "status-dot" +
-                (protection === "running" ? " on" :
+                (protection === "running" || byService ? " on" :
                  protection === "starting" || protection === "stopping" ? " busy" :
                  protection === "error" ? " err" : "");
         }
@@ -705,19 +722,19 @@
             power.classList.toggle("error", protection === "error");
 
             // Служба держит обход — наша кнопка не имеет права ничего запускать
-            power.disabled = !s.engineReady || byService;
+            power.disabled = byService || changing || (!running && (!s.engineReady || !canStartSelection()));
             power.classList.toggle("service", byService);
 
             // Подпись внутри кнопки и подсветка всей шапки: состояние видно и без
             // чтения строки статуса. Класс на .hero нужен, чтобы светился и текст.
             var caption = document.getElementById("power-caption");
             if (caption) {
-                caption.textContent =
+                caption.textContent = t(
                     byService ? "СЛУЖБА" :
                     protection === "running" ? "ВКЛ" :
                     protection === "starting" ? "СТАРТ" :
                     protection === "stopping" ? "СТОП" :
-                    protection === "error" ? "ОШИБКА" : "ВЫКЛ";
+                    protection === "error" ? "ОШИБКА" : "ВЫКЛ");
             }
 
             var hero = document.querySelector(".hero");
@@ -734,44 +751,52 @@
             }
         }
 
-        // стратегия
-        //
-        // hasOption обязателен: присваивание value при отсутствии такого пункта
-        // молча ставит ПЕРВЫЙ. Без проверки выбрана стратегия v1 при движке v2,
-        // которой в списке нет, и список уезжает на первый пункт — «Выбрать»
-        // начинает врать. В renderStrategies эта защита уже была, здесь нет.
+        // Старый каталог недоступен до прихода списка для нового движка.
         var sel = document.getElementById("strategy-select");
-        if (sel && s.strategyId && sel.value !== s.strategyId && hasOption(sel, s.strategyId))
-            sel.value = s.strategyId;
+        if (previous.engineKind && previous.engineKind !== s.engineKind) {
+            strategyItems = [];
+            strategySections = [];
+            renderSections([], []);
+        }
+        if (sel && (changed || sel.value !== (s.strategyId || "") || !!previous.selectionBusy !== !!s.selectionBusy || previous.protection !== s.protection)) {
+            if (previous.engineKind !== s.engineKind) document.getElementById("strategy-search").value = "";
+            renderStrategies(strategyItems);
+        }
 
         // Списки внутри карточек секций показывают то же, что выбрано сейчас:
         // иначе первый пункт секции читается как текущий выбор.
-        syncSectionSelects(s.strategyId);
+        if (changed) syncSectionSelects(s.strategyId);
+        document.getElementById("set-engine").disabled = !!changing || s.platform === "linux";
+        document.querySelectorAll("#sections-list button").forEach(function (btn) {
+            btn.disabled = !!changing || !btn.previousElementSibling.value;
+        });
 
         // результат последнего скана для выбранной стратегии: человек выбирает
         // её здесь, значит и «проверена / 6 из 6 / счёт 98» должно быть здесь,
         // а не на другом экране
         var scanEl = document.getElementById("strategy-scan");
         if (scanEl) {
-            scanEl.textContent = s.scan || "не проверялась подбором";
-            scanEl.className = "row-hint mono " +
+            scanEl.textContent = s.scan || t("Не проверялась подбором");
+            scanEl.className = "row-hint " +
                 (s.scan ? (s.scanGood ? (s.scanFresh ? "diag-ok" : "diag-warn") : "diag-warn") : "dim");
         }
 
         text("game-filter", GAME_FILTER_LABEL[s.gameFilter] || s.gameFilter);
-        text("proxy-state", t(s.proxyEnabled ? "включён" : "выключен"));
+        text("proxy-state", t(s.proxyRunning ? "включён" : "выключен"));
 
         // какой движок работает — видно сразу на главной, без захода в настройки
-        var engineLabel = s.engineKind === "own"
-            ? t("свой движок")
-            : (s.engineKind === "v2" ? "zapret 2 (winws2)" : "zapret 1 (winws)");
-
-        if (s.engineVersion) engineLabel += " · " + s.engineVersion;
-        if (!s.engineReady) engineLabel += " · " + t("не установлен");
+        var engineLabel = !s.engineReady ? t("не установлен") : s.engineVersion || t("Готов");
         text("home-engine", engineLabel);
 
         // настройки
         setSelect("set-engine", s.engineKind);
+        if (pendingSettings.autoStart === undefined) setSwitch("set-auto-start", s.autoStartProtect);
+        if (s.platform === "linux") {
+            ["proxy-toggle", "btn-proxy-test", "btn-secret-show", "btn-proxy-copy", "btn-proxy-open", "btn-secret-regen", "set-cf-proxy"].forEach(function (id) {
+                document.getElementById(id).disabled = true;
+            });
+            text("proxy-status-line", t("На Linux недоступно"));
+        }
 
         var engHint = document.getElementById("engine-hint");
         if (engHint) {
@@ -794,11 +819,11 @@
         setSelect("set-game-filter", s.gameFilter);
         setSelect("set-ipset-mode", s.ipsetMode);
         var portEl = document.getElementById("set-proxy-port");
-        if (portEl && document.activeElement !== portEl) portEl.value = s.proxyPort;
-        text("set-proxy-secret", s.proxySecret || "—");
+        if (portEl && pendingSettings.proxyPort === undefined && document.activeElement !== portEl) portEl.value = s.proxyPort;
+        if (pendingSettings.cfProxy === undefined) setSwitch("set-cf-proxy", s.cfProxy);
 
         var relayEl = document.getElementById("set-proxy-relay");
-        if (relayEl && document.activeElement !== relayEl) relayEl.value = s.proxyRelay || "";
+        if (relayEl && pendingSettings.proxyRelay === undefined && document.activeElement !== relayEl) relayEl.value = s.proxyRelay || "";
         setSwitch("set-simple-mode", s.simpleMode);
         applySimpleMode(s.simpleMode);
         setSwitch("set-minimize-to-tray", s.minimizeToTray);
@@ -810,7 +835,7 @@
         var channel = document.getElementById("set-update-channel");
         if (channel && s.updateChannel) channel.value = s.updateChannel;
 
-        setSwitch("set-reconnect", s.reconnectOnStrategy !== false);
+        if (pendingSettings.reconnectOnStrategy === undefined) setSwitch("set-reconnect", s.reconnectOnStrategy !== false);
 
         // «Применять стратегию сразу» — про службу, поэтому состояние тоже
         // приходит вместе с настройками, а не отдельным сообщением.
@@ -854,6 +879,10 @@
         if (h > 0) return tf("{0} ч {1} мин", h, m);
         if (m > 0) return tf("{0} мин {1} с", m, s);
         return tf("{0} с", s);
+    }
+
+    function engineName(kind) {
+        return kind === "own" ? t("свой движок") : kind === "v2" ? "zapret 2" : "zapret 1";
     }
 
     /// Результат смены движка. Раньше при отказе список молча возвращался
@@ -914,8 +943,11 @@
 
         var label = s.name;
         if (s.recommended) label = "★ " + label;
-        if (s.custom) label += " (своя)";
-        if (s.note) label += "  —  " + s.note;
+        if (s.custom) label += " · " + t("Своя");
+        if (s.converted) label += " · v1 → v2";
+        opt.disabled = s.convertedOk === false || s.compatible === false;
+        if (opt.disabled) label += " · " + t("Несовместима");
+        opt.title = s.note || s.id;
 
         opt.textContent = label;
         return opt;
@@ -925,9 +957,12 @@
         var sel = document.getElementById("strategy-select");
         if (!sel) return;
 
-        // Что было выбрано. Берём значение из самого списка, а если его там нет
-        // (список только что перестроен) — то, что прислало ядро.
-        var wanted = sel.value || state.strategyId || "";
+        var wanted = state.strategyId === undefined ? sel.value : state.strategyId;
+        var search = document.getElementById("strategy-search");
+        var query = search.value.trim().toLowerCase();
+        search.placeholder = t("Поиск по названию, сайту или ID");
+        var changing = !!state.selectionBusy || state.protection === "starting" || state.protection === "stopping";
+        document.getElementById("strategy-v1-toggle-row").style.display = state.engineKind === "v2" ? "" : "none";
 
         // Список запоминаем здесь же, а не только в обработчике сообщения:
         // по нему ищет выбранную стратегию selectedStrategy(), и кнопки
@@ -935,15 +970,23 @@
         // Держать копию списка в двух местах — значит однажды получить
         // «кнопка не нажимается, хотя стратегия выбрана».
         strategyItems = items || [];
-
         sel.innerHTML = "";
-
-        if (!items || items.length === 0) {
-            var empty = document.createElement("option");
-            empty.textContent = "нет доступных стратегий";
-            empty.value = "";
+        var count = 0;
+        var selected = null;
+        items = strategyItems.filter(function (item) {
+            if (item.id === wanted) selected = item;
+            var matched = !query || [item.name, item.id, item.note, (item.targets || []).join(" ")]
+                .join(" ").toLowerCase().indexOf(query) >= 0;
+            if (matched) count++;
+            return matched || item.id === wanted;
+        });
+        text("strategy-count", query && !count ? t("Нет совпадений") : tf("Найдено: {0} из {1}", count, strategyItems.length));
+        sel.disabled = changing || !count;
+        search.disabled = changing || !strategyItems.length;
+        if (!selected) {
+            var empty = new Option(strategyItems.length ? t("Выберите стратегию") : t("Нет доступных стратегий"), "");
+            empty.disabled = true;
             sel.appendChild(empty);
-            return;
         }
 
         // Группы по целям. Каталог — это 141 строка подряд, и в нём не видно,
@@ -981,29 +1024,13 @@
             sel.appendChild(box);
         });
 
-        // Раньше здесь стояло `sel.value = current` без проверки: если такого
-        // пункта в новом списке нет, браузер молча оставляет ПЕРВЫЙ. Со стороны
-        // это выглядело как «переключил движок — стратегия слетела на первую».
-        // Теперь выбираем осознанно и говорим, если выбранного не нашлось.
-        if (wanted && hasOption(sel, wanted)) {
-            sel.value = wanted;
-        } else if (state.strategyId && hasOption(sel, state.strategyId)) {
-            sel.value = state.strategyId;
-        } else if (wanted) {
-            console.warn("стратегия «" + wanted + "» отсутствует в списке движка " +
-                         (state.engineKind || "?") + " — оставлена первая");
-        }
-
-        updateStrategyNote(items);
+        // Пустая строка — явное приглашение выбрать стратегию, без подстановки первого пункта.
+        sel.value = selected ? selected.id : "";
+        sel.title = selected ? selected.name : "";
+        updateStrategyNote(strategyItems);
         updateCustomButtons();
-
-        // Галочка «показывать стратегии zapret 1» нужна только под движком v2:
-        // под v1 они и так в списке. Показываем её по движку, а не всегда.
-        var toggleRow = document.getElementById("strategy-v1-toggle-row");
-        if (toggleRow) {
-            toggleRow.style.display =
-                (state.engineKind === "v2") ? "" : "none";
-        }
+        if (!changing && normalizeProtection(state.protection) !== "running" && !state.serviceRunning)
+            document.getElementById("power").disabled = !state.engineReady || !canStartSelection();
     }
 
     /**
@@ -1057,7 +1084,7 @@
             head.appendChild(left);
 
             var actions = document.createElement("div");
-            actions.style.cssText = "display:flex;gap:8px;align-items:center";
+            actions.className = "section-actions";
 
             var select = null;
 
@@ -1066,7 +1093,10 @@
             // единого пункта выглядела бы как рабочая.
             if ((sec.count || 0) > 0) {
                 select = document.createElement("select");
-                select.style.minWidth = "220px";
+                select.setAttribute("aria-label", sec.title || sec.id);
+                var prompt = new Option(t("Выберите стратегию"), "");
+                prompt.disabled = true;
+                select.appendChild(prompt);
                 select.setAttribute("data-section-id", sec.id || "");
 
                 (sec.ids || []).forEach(function (id) {
@@ -1084,6 +1114,7 @@
                     var only = document.createElement("option");
                     only.value = id;
                     only.textContent = id;
+                    only.disabled = true;
                     select.appendChild(only);
                 });
 
@@ -1091,6 +1122,8 @@
                 pick.className = "btn primary";
                 pick.type = "button";
                 pick.textContent = t("Выбрать");
+                pick.disabled = true;
+                select.addEventListener("change", function () { pick.disabled = !!state.selectionBusy || !select.value; });
 
                 // Значение читается в момент нажатия: если запомнить его при
                 // отрисовке, выбор в соседней секции отправлял бы не то, что
@@ -1128,14 +1161,15 @@
     /// Показать в списках секций ту стратегию, которая выбрана сейчас.
     function syncSectionSelects(id) {
         var list = document.getElementById("sections-list");
-        if (!list || !id) return;
+        if (!list) return;
 
         var selects = list.querySelectorAll("select[data-section-id]");
 
         for (var i = 0; i < selects.length; i++) {
             // Только если такая стратегия в секции есть: без проверки select
             // молча ставит ПЕРВЫЙ пункт, и карточка врёт о текущем выборе.
-            if (hasOption(selects[i], id)) selects[i].value = id;
+            selects[i].value = id && hasOption(selects[i], id) ? id : "";
+            selects[i].nextElementSibling.disabled = !!state.selectionBusy || !selects[i].value;
         }
     }
 
@@ -1163,6 +1197,11 @@
         return null;
     }
 
+    function canStartSelection() {
+        var selected = selectedStrategy();
+        return !!selected && selected.convertedOk !== false && selected.compatible !== false;
+    }
+
     function updateCustomButtons() {
         var found = selectedStrategy();
 
@@ -1183,9 +1222,10 @@
         var found = null;
         for (var i = 0; i < items.length; i++) if (items[i].id === sel.value) { found = items[i]; break; }
         if (found) {
-            text("strategy-note", (found.note || "") + " · профилей: " + found.profiles);
+            text("strategy-note", [found.note, found.id, tf("Профилей: {0}", found.profiles || 0)].filter(Boolean).join(" · "));
             row.style.display = "";
         } else {
+            document.getElementById("strategy-note").textContent = "";
             row.style.display = "none";
         }
     }
@@ -1961,7 +2001,7 @@
 
         // Служба перезапущена или остановлена — расхождение «в окне одна
         // стратегия, в службе другая» снято, подсказку убираем.
-        if (msg.action === "restart" || msg.action === "stop" || msg.action === "start")
+        if (msg.ok && (msg.action === "restart" || msg.action === "stop" || msg.action === "start"))
             hideServiceStale();
     }
 
@@ -1982,9 +2022,7 @@
 
         row.style.display = "";
 
-        hint.textContent = "Служба работает со стратегией, которая была при её запуске. " +
-                           "Чтобы применить «" + msg.strategy + "», перезапустите службу " +
-                           "на экране «Настройки» → «Служба Windows».";
+        hint.textContent = tf("Чтобы применить «{0}», перезапустите службу в разделе «Служба Windows» ниже.", msg.strategy);
     }
 
     function hideServiceStale() {
@@ -2020,6 +2058,7 @@
 
         var eng = document.getElementById("set-engine");
         if (eng) eng.addEventListener("change", function () {
+            if (saveTimer) { clearTimeout(saveTimer); flushSave(); }
             send("engine.select", { kind: eng.value });
         });
 
@@ -2055,8 +2094,14 @@
         if (im) im.addEventListener("change", function () { queueSave({ ipsetMode: im.value }); });
 
         var strategy = document.getElementById("strategy-select");
+        var search = document.getElementById("strategy-search");
+        search.addEventListener("input", function () { renderStrategies(strategyItems); });
+        search.addEventListener("keydown", function (event) {
+            if (event.key === "Enter" && !strategy.disabled) strategy.focus();
+        });
         if (strategy) {
             strategy.addEventListener("change", function () {
+                if (saveTimer) { clearTimeout(saveTimer); flushSave(); }
                 send("strategy.select", { id: strategy.value });
                 updateStrategyNote(strategyItems);
                 updateCustomButtons();
@@ -2167,6 +2212,15 @@
         bindSwitch("set-update-lists", "updateLists");
         bindSwitch("set-cf-proxy", "cfProxy");
 
+        var reveal = document.getElementById("btn-secret-show");
+        reveal.addEventListener("click", function () {
+            if (reveal.getAttribute("aria-pressed") === "true") { hideSecret(); return; }
+            reveal.setAttribute("aria-pressed", "true");
+            reveal.textContent = t("Скрыть");
+            send("secret.show");
+            secretTimer = setTimeout(hideSecret, 15000);
+        });
+        window.addEventListener("blur", hideSecret);
         var regen = document.getElementById("btn-secret-regen");
         if (regen) regen.addEventListener("click", function () {
             // секрет — это часть ссылки прокси: после смены все старые ссылки мертвы
@@ -2175,8 +2229,18 @@
                 "ссылки перестанут работать, и устройства нужно будет подключить заново.\r\n\r\n" +
                 "Сгенерировать новый секрет?")) return;
 
+            hideSecret();
             send("secret.regenerate");
         });
+    }
+
+    var secretTimer = null;
+    function hideSecret() {
+        clearTimeout(secretTimer);
+        text("set-proxy-secret", "••••••••");
+        var reveal = document.getElementById("btn-secret-show");
+        reveal.setAttribute("aria-pressed", "false");
+        reveal.textContent = t("Показать");
     }
 
     function bindSwitch(id, field) {
@@ -2184,7 +2248,7 @@
         if (!el) return;
         el.addEventListener("click", function () {
             var next = !el.classList.contains("on");
-            el.classList.toggle("on", next);
+            setSwitch(id, next);
             var patch = {};
             patch[field] = next;
             queueSave(patch);
@@ -2316,8 +2380,7 @@
         if (apply) apply.addEventListener("click", function () {
             if (!lastBestStrategy) return;
             send("strategy.select", { id: lastBestStrategy });
-            apply.textContent = "Применено";
-            apply.disabled = true;
+            showScreen("home");
         });
 
         var cancel = document.getElementById("btn-diag-cancel");
@@ -4486,10 +4549,12 @@
     }
 
     function initProxy() {
+        document.getElementById("proxy-state").addEventListener("click", function () { showScreen("proxy"); });
         var toggle = document.getElementById("proxy-toggle");
         if (toggle) toggle.addEventListener("click", function () {
             var next = !toggle.classList.contains("on");
-            toggle.classList.toggle("on", next);
+            toggle.disabled = true;
+            if (saveTimer) { clearTimeout(saveTimer); flushSave(); }
             send("proxy.toggle", { enabled: next });
         });
 
@@ -4501,8 +4566,11 @@
 
         var test = document.getElementById("btn-proxy-test");
         if (test) test.addEventListener("click", function () {
-            test.disabled = true;
-            test.textContent = "Проверяю…";
+            if (saveTimer) { clearTimeout(saveTimer); flushSave(); }
+            busyBtn("btn-proxy-test", t("Проверяю…"), 150000);
+            var box = document.getElementById("proxy-test-result");
+            box.style.display = "";
+            box.textContent = t("Ждём ответ Telegram…");
             send("proxy.test");
         });
     }
@@ -4510,6 +4578,11 @@
     function renderProxy(msg) {
         var running = !!msg.running;
         setSwitch("proxy-toggle", running);
+        document.getElementById("proxy-toggle").disabled = !!msg.busy;
+        text("proxy-state", t(running ? "включён" : "выключен"));
+        document.getElementById("proxy-status-line").className = "row-hint" + (running ? " diag-ok" : "");
+        document.getElementById("proxy-port-note").textContent = running && msg.configuredPort && msg.configuredPort !== msg.port ?
+            tf("Порт {0} применится после перезапуска прокси. Ссылка использует текущий порт.", msg.configuredPort) : "";
 
         text("proxy-status-line", msg.statusLine || (running ? "работает" : "выключен"));
         text("proxy-address", (msg.host || "127.0.0.1") + ":" + (msg.port || 1443));
@@ -4810,8 +4883,7 @@
     }
 
     function renderProxyTest(msg) {
-        var btn = document.getElementById("btn-proxy-test");
-        if (btn) { btn.disabled = false; btn.textContent = "Проверить"; }
+        idleBtn("btn-proxy-test");
 
         var box = document.getElementById("proxy-test-result");
         if (!box) return;
@@ -4822,15 +4894,15 @@
             div.className = "diag-row";
             div.innerHTML =
                 '<span class="badge ' + (s.ok ? "ok" : "bad") + '">' + (s.ok ? "OK" : "✕") + '</span>' +
-                '<span class="name">' + s.name + '</span>' +
-                '<span class="verdict ' + (s.ok ? "diag-ok" : "diag-bad") + '">' + (s.detail || "") + '</span>';
+                '<span class="name">' + escapeHtml(s.name || "") + '</span>' +
+                '<span class="verdict ' + (s.ok ? "diag-ok" : "diag-bad") + '">' + escapeHtml(s.detail || "") + '</span>';
             box.appendChild(div);
         });
 
         if (msg.advice) {
             var adv = document.createElement("div");
             adv.className = "advice";
-            adv.innerHTML = msg.advice;
+            adv.textContent = msg.advice;
             box.appendChild(adv);
         }
 
@@ -5058,6 +5130,9 @@
                 break;
 
             case "strategies":
+                if (msg.engineKind && state.engineKind && msg.engineKind !== state.engineKind) break;
+                if (typeof msg.strategyId === "string") state.strategyId = msg.strategyId;
+                if (typeof msg.includeV1 === "boolean") document.getElementById("strategy-v1-toggle").checked = msg.includeV1;
                 strategyItems = msg.items || [];
                 strategySections = msg.sections || [];
                 renderStrategies(strategyItems);
@@ -5367,6 +5442,11 @@
                 renderProxy(msg);
                 break;
 
+            case "proxy.secret":
+                if (document.getElementById("btn-secret-show").getAttribute("aria-pressed") === "true")
+                    text("set-proxy-secret", msg.value || "—");
+                break;
+
             case "httpproxy":
                 renderHttpProxy(msg);
                 break;
@@ -5428,6 +5508,8 @@
 
             case "needs.elevation":
                 elevationHintShown = true;
+                if (document.getElementById("btn-service-install").disabled &&
+                    document.getElementById("btn-service-uninstall").disabled) send("service.get");
                 renderAlerts(state);
                 break;
 
@@ -5452,6 +5534,10 @@
 
             case "error":
                 console.warn("ошибка от ядра:", msg.message);
+                if (msg.action === "proxy-test") renderProxyTest({ advice: msg.message || t("Ошибка") });
+                if (msg.action === "proxy-toggle") document.getElementById("proxy-toggle").disabled = false;
+                if (msg.action === "secret.show") hideSecret();
+                if (msg.action && msg.action.indexOf("svc-") === 0) send("service.get");
 
                 // Долгая операция упала до терминального сообщения: кнопка
                 // осталась бы в «Останавливаю…» навсегда, и человек решил бы,

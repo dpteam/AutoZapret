@@ -41,6 +41,7 @@ namespace AutoZapret.Zapret
         private DateTime _startedAt;
         private string _strategyId = "";
         private string _strategyName = "";
+        private EngineKind _activeKind;
 
         /// <summary>
         /// Последние строки, которые напечатал сам winws (stdout+stderr).
@@ -70,6 +71,7 @@ namespace AutoZapret.Zapret
         public string LastError { get { lock (_gate) return _lastError; } }
         public string StrategyId { get { lock (_gate) return _strategyId; } }
         public string StrategyName { get { lock (_gate) return _strategyName; } }
+        public EngineKind ActiveKind { get { lock (_gate) return _activeKind; } }
         public bool IsRunning { get { lock (_gate) return _state == ProtectionState.Running; } }
 
         public TimeSpan Uptime
@@ -94,9 +96,9 @@ namespace AutoZapret.Zapret
         /// из стратегии при этом убираются: два `--debug` winws не поймёт.
         /// </summary>
         public string Start(Strategy strategy, Dictionary<string, string> placeholders,
-                            List<string> extraArgs = null, List<string> rawParts = null)
+                            List<string> extraArgs = null, List<string> rawParts = null, EngineKind? requested = null)
         {
-            return StartCore(strategy, placeholders, extraArgs, false, false, rawParts);
+            return StartCore(strategy, placeholders, extraArgs, false, false, rawParts, requested);
         }
 
         /// <summary>
@@ -110,23 +112,24 @@ namespace AutoZapret.Zapret
         /// </summary>
         private string StartCore(Strategy strategy, Dictionary<string, string> placeholders,
                                  List<string> extraArgs, bool retried, bool noPriority = false,
-                                 List<string> rawParts = null)
+                                 List<string> rawParts = null, EngineKind? requested = null)
         {
             if (strategy == null) return "Стратегия не выбрана.";
 
             lock (_gate)
             {
-                if (_state == ProtectionState.Running || _state == ProtectionState.Starting)
+                if (_state == ProtectionState.Running || _state == ProtectionState.Stopping ||
+                    (_state == ProtectionState.Starting && !retried && !noPriority))
                     return "Уже запущено.";
             }
 
             _engine.Refresh();
             if (!_engine.Ready) return _engine.Problem;
 
-            // какой движок нужен этой стратегии
-            EngineKind kind = string.Equals(strategy.Engine, "v2", StringComparison.OrdinalIgnoreCase)
-                ? EngineKind.V2
-                : EngineKind.V1;
+            // Явный выбор исполнителя есть у окна и службы. У автономных проб — родной формат стратегии.
+            EngineKind kind = requested ?? (strategy.Engine == "v2" ? EngineKind.V2 : EngineKind.V1);
+            if (kind == EngineKind.Own || (kind != EngineKind.V2 && strategy.Engine == "v2"))
+                return "Формат стратегии несовместим с выбранным движком.";
 
             if (!_engine.IsAvailable(kind))
                 return _engine.UnavailableReason(kind);
@@ -158,8 +161,6 @@ namespace AutoZapret.Zapret
                 Thread.Sleep(500);      // драйверу нужно мгновение
             }
 
-            SetState(ProtectionState.Starting, null);
-
             List<string> args = strategy.BuildArguments(placeholders);
 
             // ---- стратегия v1 под движком v2
@@ -175,7 +176,7 @@ namespace AutoZapret.Zapret
             if (kind == EngineKind.V2 && string.Equals(strategy.Engine, "v1", StringComparison.OrdinalIgnoreCase))
             {
                 Dictionary<string, string> blobs = V2Converter.LoadBlobs(_engine.LuaDir);
-                V2Conversion converted = V2Converter.Convert(args, blobs, strategy.Name);
+                V2Conversion converted = V2Converter.Convert(args, blobs, strategy.Name, _engine.LuaDir);
 
                 if (!converted.Ok)
                 {
@@ -234,6 +235,7 @@ namespace AutoZapret.Zapret
 
             try
             {
+                SetState(ProtectionState.Starting, null);
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = exePath,
@@ -256,7 +258,7 @@ namespace AutoZapret.Zapret
                 proc.ErrorDataReceived += (s, e) => OnOutput(e.Data, true);
                 proc.Exited += OnProcessExited;
 
-                if (!proc.Start()) return "Не удалось запустить winws.exe.";
+                if (!proc.Start()) throw new InvalidOperationException("Не удалось запустить движок.");
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
 
@@ -267,6 +269,7 @@ namespace AutoZapret.Zapret
                     _startedAt = DateTime.Now;
                     _strategyId = strategy.Id;
                     _strategyName = strategy.Name;
+                    _activeKind = kind;
                 }
 
                 // запоминаем как свой, чтобы проверки не принимали его за чужой
@@ -295,7 +298,7 @@ namespace AutoZapret.Zapret
 
                         // повторяем ровно один раз: если и теперь занято,
                         // значит это ЧУЖОЙ процесс, и его трогать нельзя
-                        return StartCore(strategy, placeholders, extraArgs, true, noPriority, rawParts);
+                        return StartCore(strategy, placeholders, extraArgs, true, noPriority, rawParts, kind);
                     }
 
                     // Приоритет фильтра — новая опция, и её совместимость с
@@ -311,7 +314,7 @@ namespace AutoZapret.Zapret
                         lock (_gate) { _process = null; _trackedPids.Clear(); }
                         ForgetOwn(proc.Id);
 
-                        return StartCore(strategy, placeholders, extraArgs, retried, true, rawParts);
+                        return StartCore(strategy, placeholders, extraArgs, retried, true, rawParts, kind);
                     }
 
                     string msg = "winws завершился сразу (код " + code + "). Проверьте аргументы стратегии.";
@@ -655,7 +658,7 @@ namespace AutoZapret.Zapret
 
             lock (_gate)
             {
-                if (_state == ProtectionState.Stopping || _state == ProtectionState.Stopped) return;
+                if (_state == ProtectionState.Stopping || _state == ProtectionState.Stopped || !ReferenceEquals(_process, proc)) return;
                 _process = null;
                 _trackedPids.Clear();
             }
