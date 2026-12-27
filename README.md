@@ -131,6 +131,9 @@ EXE. После выхода окна отдельный процесс прим
 | `rutracker.org` | трекер |
 | `mega.nz`, `mega.co.nz`, `mega.io` | файлообменник MEGA |
 | `gofile.io` | файлообменник Gofile |
+| `static.rutracker.cc` | статические файлы RuTracker |
+| `maven.neoforged.net`, `edge.forgecdn.net`, `mediafilez.forgecdn.net` | загрузки NeoForge и Forge CDN |
+| `soundcloud.com`, `sndcdn.com`, `soundcloud.cloud` | SoundCloud и его CDN |
 
 Набор **включён по умолчанию**: обход применяется к этим доменам сразу,
 ничего нажимать не нужно. Он лежит в личном файле, поэтому обновление
@@ -139,6 +142,11 @@ EXE. После выхода окна отдельный процесс прим
 
 Заполняется только пустой список. Если вы уже что-то добавляли сами, ваши
 записи остаются как есть и ничего не затирается.
+
+По умолчанию обход исключает `bing.com` и `steamcontent.com` (файл
+`assets/lists/list-exclude-user.txt`), а IPv6 multicast исключён из ipset через
+`assets/lists/ipset-exclude-user.txt`. Эти списки можно редактировать так же,
+как стартовый набор доменов.
 
 ---
 

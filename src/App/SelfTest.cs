@@ -2067,6 +2067,38 @@ namespace AutoZapret.App
         /// </summary>
         private static void TestProbeTargets()
         {
+            List<AutoZapret.Diag.ProbeTarget> defaults = AutoZapret.Diag.ConnectivityProbe.DefaultTargets();
+            List<AutoZapret.Diag.ProbeTarget> zapret = AutoZapret.Diag.ConnectivityProbe.ZapretTargets();
+            string[] discordMediaHosts =
+            {
+                "media.discordapp.net", "images-ext-1.discordapp.net", "images-ext-2.discordapp.net"
+            };
+            bool mediaTargetsValid = true;
+            foreach (string host in discordMediaHosts)
+            {
+                AutoZapret.Diag.ProbeTarget target = defaults.Find(t =>
+                {
+                    Uri uri;
+                    return Uri.TryCreate(t.Url, UriKind.Absolute, out uri) && uri.Host == host;
+                });
+                if (target == null || target.Engine != "zapret" || !zapret.Exists(t => t.Name == target.Name))
+                    mediaTargetsValid = false;
+            }
+            List<string> defaultNames = new List<string>();
+            List<string> defaultHosts = new List<string>();
+            foreach (AutoZapret.Diag.ProbeTarget target in defaults)
+            {
+                defaultNames.Add(target.Name);
+                Uri uri;
+                if (Uri.TryCreate(target.Url, UriKind.Absolute, out uri)) defaultHosts.Add(uri.Host);
+            }
+            Check("цели: Discord media добавлены в zapret",
+                mediaTargetsValid, string.Join(", ", discordMediaHosts));
+            Check("цели: имена и хосты уникальны",
+                defaultNames.Count == new HashSet<string>(defaultNames, StringComparer.Ordinal).Count &&
+                defaultHosts.Count == new HashSet<string>(defaultHosts, StringComparer.OrdinalIgnoreCase).Count,
+                defaults.Count + " целей");
+
             string path = AutoZapret.Lists.HostlistManager.GeneralPath;
             string backup = AtomicFile.ReadAllTextOrNull(path);
 
@@ -2113,6 +2145,19 @@ namespace AutoZapret.App
                         ? targets.Find(t => t.Name == "sub.example.net").Url : "нет");
                 Check("цели: URL по https", targets.TrueForAll(t => t.Url.StartsWith("https://", StringComparison.Ordinal)), "ok");
                 Check("цели: в отчёте сказано, что пропущено", note.Length > 0, note);
+
+                // Ошибка одной цели не должна превращаться в UNKNOWN или переноситься
+                // на соседнюю: имя нужно для baseline и выбора стратегии.
+                AutoZapret.Diag.ConnectivityProbe probe = new AutoZapret.Diag.ConnectivityProbe();
+                AutoZapret.Diag.ProbeResult badOne = probe.CheckOne(
+                    new AutoZapret.Diag.ProbeTarget("synthetic-one", "not a url"), 1);
+                AutoZapret.Diag.ProbeResult badTwo = probe.CheckOne(
+                    new AutoZapret.Diag.ProbeTarget("synthetic-two", "also not a url"), 1);
+                Check("цели: ошибка сохраняет имя цели",
+                    badOne != null && badOne.Name == "synthetic-one" &&
+                    badTwo != null && badTwo.Name == "synthetic-two",
+                    (badOne == null ? "null" : badOne.Name) + ", " +
+                    (badTwo == null ? "null" : badTwo.Name));
 
                 // Потолок: человек с сотней доменов не должен ждать часы.
                 List<AutoZapret.Diag.ProbeTarget> capped = AutoZapret.Diag.ProbeTargets.Own(2, out note);

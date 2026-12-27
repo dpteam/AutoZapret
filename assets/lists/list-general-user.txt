@@ -13,3 +13,10 @@ mega.nz
 mega.co.nz
 mega.io
 gofile.io
+static.rutracker.cc
+maven.neoforged.net
+edge.forgecdn.net
+mediafilez.forgecdn.net
+soundcloud.com
+sndcdn.com
+soundcloud.cloud

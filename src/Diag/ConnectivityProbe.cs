@@ -188,6 +188,9 @@ namespace AutoZapret.Diag
                 new ProbeTarget("ytimg",    "https://i.ytimg.com"),
                 new ProbeTarget("discord",  "https://discord.com", true),
                 new ProbeTarget("discord-cdn", "https://cdn.discordapp.com"),
+                new ProbeTarget("discord-media", "https://media.discordapp.net"),
+                new ProbeTarget("discord-ext-1", "https://images-ext-1.discordapp.net"),
+                new ProbeTarget("discord-ext-2", "https://images-ext-2.discordapp.net"),
                 new ProbeTarget("google",   "https://www.google.com"),
                 new ProbeTarget("twitch",   "https://www.twitch.tv"),
 
