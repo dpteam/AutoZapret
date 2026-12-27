@@ -111,6 +111,7 @@ try {
             'AutoZapret/assets/fakes/stun.bin',
             'AutoZapret/assets/lists/ipset-all.txt',
             'AutoZapret/assets/lists/list-general.txt',
+            'AutoZapret/assets/doh/servers.txt',
             'AutoZapret/assets/hosts/fixes.json',
             'AutoZapret/assets/fixes/packs.json',
             'AutoZapret/tools/fetch-engine.ps1',
