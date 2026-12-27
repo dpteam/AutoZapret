@@ -27,6 +27,7 @@ namespace AutoZapret.App
         private readonly ZapretService _zapret;
         private readonly TgProxyServer _proxy;
         private readonly Core.LocalDns _localDns = new Core.LocalDns();
+        private int _dohPickRunning;
 
         // HTTP-прокси для программ (HTTPS_PROXY/CONNECT). Отдельный от
         // Telegram-прокси: тот говорит MTProto, этот — обычный HTTP.
@@ -341,10 +342,33 @@ namespace AutoZapret.App
             bridge.Register("ready", msg =>
             {
                 Log.Info("UI", "страница загрузилась и подключилась к мосту");
+
+                // Старые стратегии-фиксы, собранные для zapret 1 и попавшие в v2,
+                // чиним до показа списка: иначе winws2 падает на них с кодом 1.
+                try
+                {
+                    _zapret.EnsureStrategies();
+                    RepairLegacyFixStrategies();
+                }
+                catch (Exception ex) { Log.Debug("FIX", "проверка старых фиксов: " + ex.Message); }
+
                 PushState();
                 PushStrategies();
                 PushPresets();
                 PushAutoStart();
+
+                // Главный экран активен с первой секунды, но showScreen("home")
+                // при старте не вызывается. Без этих сообщений список DoH и
+                // состояние DNS оставались пустыми до повторного клика по меню.
+                SendBrowserDoh();
+                SendDohState();
+                SendSystemDns();
+
+                // Автоподбор DoH при первом запуске: сохраняет лучший сервер,
+                // чтобы список не оставался с пустым выбором по умолчанию.
+                if (string.IsNullOrEmpty(Core.DohServers.NormalizeUri(_settings.DohServer)))
+                    StartDohAutopick(false);
+
                 TryAutoUpdateLists();
                 TryStartSystemDns();
                 StartDnsWatchdog();
@@ -1145,6 +1169,8 @@ namespace AutoZapret.App
                     SendSystemDns();
                 });
             });
+
+            bridge.Register("doh.autopick", msg => StartDohAutopick(true));
 
             bridge.Register("doh.save", msg =>
             {
@@ -4267,6 +4293,216 @@ namespace AutoZapret.App
             Core.Doh.Preferred = normalized;
             _localDns.SetPreferred(normalized);
             Core.BrowserDoh.Template = normalized.Length > 0 ? normalized : Core.DohServers.Recommended();
+        }
+
+        /// <summary>
+        /// Автоподбор DoH-сервера: проверяет все серверы из списка (поставка +
+        /// личный), выбирает самый быстрый ответивший и сохраняет выбор.
+        /// manual = false — тихий запуск при первом старте, когда выбор ещё не сделан.
+        /// </summary>
+        private void StartDohAutopick(bool manual)
+        {
+            if (Interlocked.CompareExchange(ref _dohPickRunning, 1, 0) != 0)
+            {
+                if (manual)
+                {
+                    _form.Bridge.Send(WebBridge.Msg("doh.autopick",
+                        "running", true,
+                        "checked", 0L,
+                        "total", (long)Core.DohServers.All().Count,
+                        "okCount", 0L,
+                        "report", "Автоподбор DoH уже идёт…"));
+                }
+                return;
+            }
+
+            RunInBackground("doh-autopick", () =>
+            {
+                int total = 0;
+
+                try
+                {
+                    total = Core.DohServers.All().Count;
+                    DohAutopickCore(manual);
+                }
+                catch (Exception ex)
+                {
+                    Log.Exception("DNS", "автоподбор DoH", ex);
+                    SendDohAutopick(false, total, total, 0, null, 0,
+                        "Автоподбор DoH: ошибка - " + ex.Message, false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _dohPickRunning, 0);
+                }
+            });
+        }
+
+        private void DohAutopickCore(bool manual)
+        {
+            List<Core.DohServer> servers = Core.DohServers.All();
+            int total = servers.Count;
+
+            if (total == 0)
+            {
+                SendDohAutopick(false, 0, 0, 0, null, 0, "Автоподбор DoH: список серверов пуст.", false);
+                return;
+            }
+
+            SendDohAutopick(true, 0, total, 0, null, 0,
+                "Проверяю DoH-серверы: 0 из " + total + "…", true);
+
+            object gate = new object();
+            int checkedCount = 0;
+            int okCount = 0;
+            Core.DohServer best = null;
+            int bestMs = int.MaxValue;
+
+            System.Threading.Tasks.Parallel.ForEach(
+                servers,
+                new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 6 },
+                server =>
+                {
+                    int ms;
+                    string error;
+                    bool ok = Core.Doh.Probe(server.Uri, "example.com", 2500, out ms, out error);
+
+                    int done;
+                    int okNow;
+                    Core.DohServer bestNow;
+                    int bestMsNow;
+                    bool bestChanged = false;
+
+                    lock (gate)
+                    {
+                        checkedCount++;
+                        done = checkedCount;
+
+                        if (ok)
+                        {
+                            okCount++;
+
+                            if (best == null || ms < bestMs ||
+                                (ms == bestMs && string.CompareOrdinal(server.Uri, best.Uri) < 0))
+                            {
+                                best = server;
+                                bestMs = ms;
+                                bestChanged = true;
+                            }
+                        }
+
+                        okNow = okCount;
+                        bestNow = best;
+                        bestMsNow = best == null ? 0 : bestMs;
+                    }
+
+                    // Не шлём 44 сообщения в UI: только заметные шаги и смену лучшего.
+                    if (done == total || bestChanged || done % 4 == 0)
+                    {
+                        string progress = "Проверено " + done + " из " + total +
+                                          (bestNow != null
+                                              ? " · лучший: " + bestNow.Title + " (" + bestMsNow + " мс)"
+                                              : "");
+                        SendDohAutopick(done < total, done, total, okNow, bestNow, bestMsNow, progress, true);
+                    }
+                });
+
+            if (best != null)
+            {
+                _settings.DohServer = best.Uri;
+                _settings.Save();
+
+                ApplyDohSelection(best.Uri);
+                bool flushed = DnsCache.TryFlush();
+
+                bool browsersOn = false;
+                try
+                {
+                    foreach (Core.BrowserInfo b in Core.BrowserDoh.Detect())
+                        if (b.Installed && b.DohOn) { browsersOn = true; break; }
+                }
+                catch { }
+
+                if (browsersOn)
+                {
+                    try { Core.BrowserDoh.Enable(); } catch { }
+                    SendBrowserDoh();
+                }
+
+                string report = "Автоподбор DoH: выбран " + best.Title + " (" + best.Uri + ") - " +
+                                bestMs + " мс. Ответили " + okCount + " из " + total + " серверов" +
+                                (flushed ? ", кеш DNS сброшен" : "") + ".";
+
+                Log.Info("DNS", report);
+                SendDohState();
+                SendSystemDns();
+                SendDohAutopick(false, total, total, okCount, best, bestMs, report, true);
+            }
+            else
+            {
+                string report = "Автоподбор DoH: ни один сервер не ответил (проверено " + total + ").";
+                Log.Warn("DNS", report);
+                SendDohState();
+                SendDohAutopick(false, total, total, 0, null, 0, report, false);
+            }
+        }
+
+        /// <summary>
+        /// До 0.3.9 пак «TEKKEN 8» добавлял в v2-стратегию профиль с v1-опциями
+        /// `--dpi-desync`, и winws2 падал с кодом 1. Заменяем профиль пака на
+        /// v2-вариант, не трогая остальные профили и настройки.
+        /// </summary>
+        private void RepairLegacyFixStrategies()
+        {
+            List<Strategy> candidates = new List<Strategy>();
+            foreach (Strategy s in _zapret.Strategies.All) candidates.Add(s);
+
+            List<FixPack> packs = FixPacks.Load();
+
+            foreach (Strategy existing in candidates)
+            {
+                if (existing == null || !existing.Custom) continue;
+                if (!string.Equals(existing.Engine, "v2", StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.IsNullOrEmpty(existing.Source) ||
+                    !existing.Source.StartsWith("fix:", StringComparison.OrdinalIgnoreCase)) continue;
+
+                string packId = existing.Source.Substring(4);
+                FixPack pack = null;
+
+                foreach (FixPack candidate in packs)
+                    if (string.Equals(candidate.Id, packId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        pack = candidate;
+                        break;
+                    }
+
+                if (pack == null || pack.V2Args.Count == 0) continue;
+
+                bool changed;
+                Strategy fixedStrategy = FixPacks.RepairStrategy(pack, existing, out changed);
+
+                if (!changed || fixedStrategy == null) continue;
+
+                string written = _zapret.SaveCustomStrategy(
+                    fixedStrategy, existing.Id, existing.Name, existing.Note);
+
+                if (string.Equals(written, existing.Id, StringComparison.Ordinal))
+                    Log.Info("FIX", "исправлена старая стратегия фикса <" + existing.Name + "> под zapret 2");
+            }
+        }
+
+        private void SendDohAutopick(bool running, int checkedCount, int total, int okCount,
+                                     Core.DohServer best, int bestMs, string report, bool ok)
+        {
+            _form.Bridge.Send(WebBridge.Msg("doh.autopick",
+                "running", running,
+                "checked", (long)checkedCount,
+                "total", (long)total,
+                "okCount", (long)okCount,
+                "best", best == null ? "" : best.Title,
+                "bestMs", (long)bestMs,
+                "report", report ?? "",
+                "ok", ok));
         }
 
         /// <summary>Состояние списка DoH и выбранного сервера — для карточки DNS.</summary>

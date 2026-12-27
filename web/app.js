@@ -2524,6 +2524,19 @@
             if (dohSelect.value) send("doh.select", { uri: dohSelect.value });
         });
 
+        var dohAuto = document.getElementById("btn-doh-autopick");
+        if (dohAuto) dohAuto.addEventListener("click", function () {
+            var st = document.getElementById("doh-autopick-status");
+            if (state.platform === "linux") {
+                if (st) { st.textContent = "На Linux автоподбор DoH не поддерживается"; st.className = "row-hint diag-warn"; }
+                return;
+            }
+            dohAuto.disabled = true;
+            dohAuto.textContent = "Подбираю…";
+            if (st) { st.textContent = "Проверяю DoH-серверы…"; st.className = "row-hint"; }
+            send("doh.autopick");
+        });
+
         var dohSave = document.getElementById("btn-doh-save");
         if (dohSave) dohSave.addEventListener("click", function () {
             var input = document.getElementById("doh-user-input");
@@ -2587,6 +2600,23 @@
                 status.className = "row-hint";
             }
         }
+    }
+
+    function renderDohAutopick(msg) {
+        var btn = document.getElementById("btn-doh-autopick");
+        var running = !!msg.running;
+
+        if (btn) {
+            btn.disabled = running;
+            btn.textContent = running ? "Подбираю…" : "Автоподбор";
+        }
+
+        var st = document.getElementById("doh-autopick-status");
+        if (!st) return;
+
+        var text = msg.report || "";
+        st.textContent = text;
+        st.className = "row-hint" + (!running && text ? (msg.ok ? " diag-ok" : " diag-warn") : "");
     }
 
     function renderDnsFlushed(msg) {
@@ -5431,6 +5461,10 @@
 
             case "doh":
                 renderDohState(msg);
+                break;
+
+            case "doh.autopick":
+                renderDohAutopick(msg);
                 break;
 
             case "sysdns":

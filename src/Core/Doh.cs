@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 
 namespace AutoZapret.Core
 {
@@ -89,7 +91,8 @@ namespace AutoZapret.Core
                     // который подменяют.
                     ConnectCallback = (context, token) =>
                     {
-                        IPAddress address = BootstrapAddress(context.DnsEndPoint.Host);
+                        token.ThrowIfCancellationRequested();
+                        IPAddress address = BootstrapAddress(context.DnsEndPoint.Host, token);
 
                         Socket socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
                         socket.NoDelay = true;
@@ -121,6 +124,13 @@ namespace AutoZapret.Core
         /// <summary>Адрес для подключения к DoH-серверу: IP из URI или bootstrap.</summary>
         internal static IPAddress BootstrapAddress(string host)
         {
+            return BootstrapAddress(host, CancellationToken.None);
+        }
+
+        internal static IPAddress BootstrapAddress(string host, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+
             IPAddress parsed;
             if (IPAddress.TryParse(host, out parsed)) return parsed;
 
@@ -131,9 +141,9 @@ namespace AutoZapret.Core
             }
 
             // bootstrap через серверы по IP: у них резолвить нечего
-            List<IPAddress> found = QueryByIp(host);
+            List<IPAddress> found = QueryByIp(host, token);
 
-            if (found.Count == 0)
+            if (found.Count == 0 && !token.IsCancellationRequested)
             {
                 // последняя попытка — системный DNS (может быть подменён,
                 // но если он отдал настоящий адрес, сервер всё равно сработает)
@@ -148,6 +158,8 @@ namespace AutoZapret.Core
                 catch { }
             }
 
+            token.ThrowIfCancellationRequested();
+
             if (found.Count == 0) throw new HttpRequestException("нет адреса для DoH-сервера " + host);
 
             lock (BootGate) Bootstrap[host] = found[0];
@@ -156,17 +168,18 @@ namespace AutoZapret.Core
         }
 
         /// <summary>Один запрос к IP-серверам: их адрес известен без DNS.</summary>
-        private static List<IPAddress> QueryByIp(string host)
+        private static List<IPAddress> QueryByIp(string host, CancellationToken token)
         {
             List<IPAddress> result = new List<IPAddress>();
 
             foreach (DohServer server in DohServers.All())
             {
                 if (!server.ByIp) continue;
+                if (token.IsCancellationRequested) break;
 
                 List<IPAddress> addresses;
 
-                if (TryQuery(server.Uri, host, 1, out addresses) && addresses.Count > 0)
+                if (TryQuery(server.Uri, host, 1, out addresses, token) && addresses.Count > 0)
                 {
                     result.AddRange(addresses);
                     break;
@@ -174,6 +187,77 @@ namespace AutoZapret.Core
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// Проверить конкретный DoH-сервер маленьким запросом A. Нужно для
+        /// автоподбора: возвращает задержку и причину отказа, ничего не кеширует
+        /// и не меняет выбранный сервер.
+        /// </summary>
+        public static bool Probe(string server, string host, int timeoutMs, out int elapsedMs, out string error)
+        {
+            elapsedMs = 0;
+            error = "";
+
+            Stopwatch watch = Stopwatch.StartNew();
+            int timeout = Math.Max(300, timeoutMs);
+
+            using (CancellationTokenSource cts = new CancellationTokenSource(timeout))
+            {
+                try
+                {
+                    byte[] query = BuildQuery(host, TypeA);
+
+                    using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, server))
+                    {
+                        ByteArrayContent content = new ByteArrayContent(query);
+                        content.Headers.ContentType = new MediaTypeHeaderValue("application/dns-message");
+                        request.Content = content;
+
+                        request.Headers.Accept.Clear();
+                        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
+
+                        using (HttpResponseMessage response = Http.SendAsync(request, cts.Token).GetAwaiter().GetResult())
+                        {
+                            if (!response.IsSuccessStatusCode)
+                            {
+                                error = "HTTP " + (int)response.StatusCode;
+                                return false;
+                            }
+
+                            byte[] body = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                            List<IPAddress> addresses = ParseAnswer(body, TypeA);
+
+                            if (addresses.Count == 0)
+                            {
+                                error = "нет A-записи";
+                                return false;
+                            }
+
+                            return true;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    error = "таймаут";
+                    return false;
+                }
+                catch (HttpRequestException ex)
+                {
+                    error = cts.IsCancellationRequested ? "таймаут" : ex.Message;
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    error = cts.IsCancellationRequested ? "таймаут" : ex.GetType().Name;
+                    return false;
+                }
+                finally
+                {
+                    elapsedMs = (int)watch.ElapsedMilliseconds;
+                }
+            }
         }
 
         /// <summary>
@@ -269,6 +353,12 @@ namespace AutoZapret.Core
         /// <summary>Один DoH-запрос к конкретному серверу. false — сервер не ответил.</summary>
         private static bool TryQuery(string server, string host, ushort type, out List<IPAddress> addresses)
         {
+            return TryQuery(server, host, type, out addresses, CancellationToken.None);
+        }
+
+        private static bool TryQuery(string server, string host, ushort type, out List<IPAddress> addresses,
+                                     CancellationToken token)
+        {
             addresses = new List<IPAddress>();
 
             try
@@ -284,7 +374,7 @@ namespace AutoZapret.Core
                     request.Headers.Accept.Clear();
                     request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
 
-                    using (HttpResponseMessage response = Http.SendAsync(request).GetAwaiter().GetResult())
+                    using (HttpResponseMessage response = Http.SendAsync(request, token).GetAwaiter().GetResult())
                     {
                         if (!response.IsSuccessStatusCode)
                         {

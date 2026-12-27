@@ -3371,6 +3371,103 @@ namespace AutoZapret.App
                                         a.IndexOf("stun.bin", StringComparison.Ordinal) >= 0), "ok");
                 }
             }
+
+            // ---- v2: тот же пак, но профиль под winws2 (lua-desync)
+            if (tekken != null)
+            {
+                bool hasV2Lua = false;
+                bool hasV2Range = false;
+                bool hasV2Payload = false;
+                bool hasV2Legacy = false;
+
+                foreach (string arg in tekken.V2Args)
+                {
+                    if (arg.StartsWith("--lua-desync=fake:blob=stun", StringComparison.Ordinal)) hasV2Lua = true;
+                    if (arg == "--out-range=-n2") hasV2Range = true;
+                    if (arg == "--payload=all") hasV2Payload = true;
+                    if (arg.StartsWith("--dpi-desync", StringComparison.Ordinal)) hasV2Legacy = true;
+                }
+
+                Check("паки: у TEKKEN 8 есть v2-аргументы", tekken.V2Args.Count > 0, tekken.V2Args.Count + " шт.");
+                Check("паки: TEKKEN 8 v2 использует lua-desync с stun", hasV2Lua, hasV2Lua ? "ok" : "НЕТ");
+                Check("паки: TEKKEN 8 v2 ограничен out-range=-n2", hasV2Range, hasV2Range ? "ok" : "НЕТ");
+                Check("паки: TEKKEN 8 v2 включает payload=all", hasV2Payload, hasV2Payload ? "ok" : "НЕТ");
+                Check("паки: в v2-аргументах нет v1-опций", !hasV2Legacy, hasV2Legacy ? "есть --dpi-desync" : "ok");
+
+                AutoZapret.Zapret.Strategy baseV2 = new AutoZapret.Zapret.Strategy
+                {
+                    Id = "base.v2",
+                    Name = "general",
+                    Engine = "v2"
+                };
+                baseV2.GlobalArgs.Add("--lua-init=@C:\\lua\\blobs.lua");
+                baseV2.Profiles.Add(new AutoZapret.Zapret.StrategyProfile
+                {
+                    Name = "шаблон",
+                    Args = new List<string> { "--template=i" }
+                });
+
+                string v2Error = null;
+                AutoZapret.Zapret.Strategy builtV2 =
+                    AutoZapret.Lists.FixPacks.BuildStrategy(tekken, baseV2, out v2Error);
+
+                Check("правило v2: стратегия собралась", builtV2 != null, builtV2 == null ? v2Error : builtV2.Name);
+
+                if (builtV2 != null)
+                {
+                    AutoZapret.Zapret.StrategyProfile addedV2 = builtV2.Profiles[builtV2.Profiles.Count - 1];
+                    bool hasNameV2 = addedV2.Args.Exists(a => a.StartsWith("--name=", StringComparison.Ordinal));
+                    bool hasLuaV2 = addedV2.Args.Exists(a => a.StartsWith("--lua-desync=", StringComparison.Ordinal));
+                    bool hasLegacyV2 = addedV2.Args.Exists(a => a.StartsWith("--dpi-desync", StringComparison.Ordinal));
+
+                    Check("правило v2: движок остался v2", builtV2.Engine == "v2", builtV2.Engine);
+                    Check("правило v2: у профиля есть --name", hasNameV2, hasNameV2 ? "ok" : "НЕТ");
+                    Check("правило v2: профиль использует --lua-desync", hasLuaV2, hasLuaV2 ? "ok" : "НЕТ");
+                    Check("правило v2: в профиле нет v1 --dpi-desync", !hasLegacyV2, hasLegacyV2 ? "есть" : "ok");
+                }
+
+                // Старая сломанная стратегия: v2-движок, но профиль пака с v1-опциями.
+                AutoZapret.Zapret.Strategy legacyV2 = new AutoZapret.Zapret.Strategy
+                {
+                    Id = "fix.tekken8-udp",
+                    Name = "general (ALT) + " + tekken.Name,
+                    Engine = "v2",
+                    Source = "fix:" + tekken.Id,
+                    Custom = true
+                };
+                legacyV2.Profiles.Add(new AutoZapret.Zapret.StrategyProfile
+                {
+                    Name = "шаблон",
+                    Args = new List<string> { "--template=i" }
+                });
+                legacyV2.Profiles.Add(new AutoZapret.Zapret.StrategyProfile
+                {
+                    Name = tekken.Name,
+                    Label = "fix:" + tekken.Id,
+                    Args = new List<string>(tekken.Args)
+                });
+
+                bool repairedChanged;
+                AutoZapret.Zapret.Strategy repaired =
+                    AutoZapret.Lists.FixPacks.RepairStrategy(tekken, legacyV2, out repairedChanged);
+
+                Check("правило v2: старая сломанная стратегия чинится",
+                    repairedChanged && repaired != null, repairedChanged ? "ok" : "НЕТ");
+
+                if (repaired != null)
+                {
+                    AutoZapret.Zapret.StrategyProfile fixedProfile = repaired.Profiles[repaired.Profiles.Count - 1];
+
+                    Check("правило v2: починка заменила v1-опции на lua",
+                        fixedProfile.Args.Exists(a => a.StartsWith("--lua-desync=", StringComparison.Ordinal)) &&
+                        !fixedProfile.Args.Exists(a => a.StartsWith("--dpi-desync", StringComparison.Ordinal)),
+                        "ok");
+
+                    bool secondChanged;
+                    AutoZapret.Lists.FixPacks.RepairStrategy(tekken, repaired, out secondChanged);
+                    Check("правило v2: повторная починка ничего не меняет", !secondChanged, "ok");
+                }
+            }
         }
 
         /// <summary>
@@ -6718,6 +6815,17 @@ namespace AutoZapret.App
             // ---- строка рейтинга содержит счёт
             Check("строка рейтинга содержит счёт",
                 perfect.ToLine().IndexOf("счёт", StringComparison.Ordinal) >= 0, perfect.ToLine());
+
+            // Длинное имя не должно сливаться с «2/3»: раньше PadRight(28)
+            // ничего не добавлял и получалось «address2/3».
+            AutoZapret.Diag.StrategyScore longName = new AutoZapret.Diag.StrategyScore
+            {
+                Name = "local: by name, Discord by address",
+                OkCount = 2,
+                Total = 3
+            };
+            Check("строка рейтинга: длинное имя не сливается с числом",
+                longName.ToLine().IndexOf("address  2/3", StringComparison.Ordinal) >= 0, longName.ToLine());
 
             // ---- причина провала: «0/4» без неё ничего не объясняет
             AutoZapret.Diag.ProbeReport failedReport = new AutoZapret.Diag.ProbeReport();

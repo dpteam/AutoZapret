@@ -46,6 +46,13 @@ namespace AutoZapret.Lists
         /// <summary>Аргументы winws для нового профиля (Kind = strategy).</summary>
         public List<string> Args = new List<string>();
 
+        /// <summary>
+        /// Аргументы winws2 для того же профиля (Kind = strategy). У zapret 1 и 2
+        /// разные опции: v1 `--dpi-desync`, v2 `--lua-desync`, поэтому для v2
+        /// нужен свой набор. Если его нет, пак нельзя применять к v2-стратегии.
+        /// </summary>
+        public List<string> V2Args = new List<string>();
+
         public bool IsHostlist
         {
             get { return string.Equals(Kind, "hostlist", StringComparison.OrdinalIgnoreCase); }
@@ -140,6 +147,15 @@ namespace AutoZapret.Lists
                     {
                         string value = a as string;
                         if (!string.IsNullOrEmpty(value)) pack.Args.Add(value);
+                    }
+
+                List<object> v2Args = Json.GetArray(map, "v2Args");
+
+                if (v2Args != null)
+                    foreach (object a in v2Args)
+                    {
+                        string value = a as string;
+                        if (!string.IsNullOrEmpty(value)) pack.V2Args.Add(value);
                     }
 
                 // Тот же id из своего файла перекрывает поставку: человек мог
@@ -275,7 +291,17 @@ namespace AutoZapret.Lists
 
             if (pack == null || !pack.IsStrategy) { error = "это не пак со стратегией"; return null; }
             if (baseStrategy == null) { error = "не выбрана стратегия, к которой добавить правило"; return null; }
-            if (pack.Args.Count == 0) { error = "в паке нет аргументов"; return null; }
+            if (pack.Args.Count == 0 && pack.V2Args.Count == 0) { error = "в паке нет аргументов"; return null; }
+
+            List<string> packArgs = PackArgsFor(pack, baseStrategy.Engine);
+
+            if (packArgs.Count == 0)
+            {
+                error = string.Equals(baseStrategy.Engine, "v2", StringComparison.OrdinalIgnoreCase)
+                    ? "пак не поддерживает zapret 2 (нет v2Args)"
+                    : "в паке нет аргументов";
+                return null;
+            }
 
             Strategy copy = new Strategy
             {
@@ -300,9 +326,113 @@ namespace AutoZapret.Lists
                 Label = "fix:" + pack.Id
             };
 
-            added.Args.AddRange(pack.Args);
+            added.Args.AddRange(packArgs);
             copy.Profiles.Add(added);
 
+            return copy;
+        }
+
+        /// <summary>
+        /// Аргументы профиля пака под нужный движок. Для v2 берём v2Args, а если
+        /// в них нет имени профиля — дописываем: winws2 без --name разбирает
+        /// профиль иначе, чем ожидает стратегия.
+        /// </summary>
+        private static List<string> PackArgsFor(FixPack pack, string engine)
+        {
+            bool v2 = string.Equals(engine, "v2", StringComparison.OrdinalIgnoreCase);
+            List<string> source = v2 ? pack.V2Args : pack.Args;
+
+            List<string> result = new List<string>();
+            if (source != null) result.AddRange(source);
+
+            if (v2 && result.Count > 0)
+            {
+                bool hasName = false;
+
+                foreach (string arg in result)
+                    if (arg.StartsWith("--name=", StringComparison.OrdinalIgnoreCase)) { hasName = true; break; }
+
+                if (!hasName) result.Insert(0, "--name=" + pack.Name);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Починить стратегию, собранную старым BuildStrategy для zapret 2:
+        /// новая стратегия с исправленным профилем пака или null, если чинить
+        /// нечего. Сам перебор и сохранение — в AppHost (Linux-сборка не знает
+        /// ZapretService, а этот файл общий).
+        /// </summary>
+        public static Strategy RepairStrategy(FixPack pack, Strategy existing, out bool changed)
+        {
+            changed = false;
+
+            if (pack == null || existing == null || pack.V2Args.Count == 0) return null;
+            if (!string.Equals(existing.Engine, "v2", StringComparison.OrdinalIgnoreCase)) return null;
+
+            string label = "fix:" + pack.Id;
+            int index = -1;
+
+            for (int i = 0; i < existing.Profiles.Count; i++)
+            {
+                StrategyProfile p = existing.Profiles[i];
+
+                if (string.Equals(p.Label, label, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(p.Name, pack.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    index = i;
+                    break;
+                }
+            }
+
+            if (index < 0) return null;
+
+            StrategyProfile broken = existing.Profiles[index];
+            bool legacy = false;
+            bool hasLua = false;
+            bool hasFilter = false;
+
+            foreach (string arg in broken.Args)
+            {
+                if (arg.StartsWith("--dpi-desync", StringComparison.OrdinalIgnoreCase)) legacy = true;
+                if (arg.StartsWith("--lua-desync=", StringComparison.OrdinalIgnoreCase)) hasLua = true;
+                if (arg.StartsWith("--filter-udp=", StringComparison.OrdinalIgnoreCase)) hasFilter = true;
+            }
+
+            // У v2 тоже есть --filter-udp=, поэтому «старый» профиль — тот, где
+            // есть v1-опции или нет ни одной lua-техники.
+            if (!legacy && hasFilter && !hasLua) legacy = true;
+            if (!legacy) return null;
+
+            List<string> fixedArgs = PackArgsFor(pack, existing.Engine);
+            if (fixedArgs.Count == 0) return null;
+
+            Strategy copy = new Strategy
+            {
+                Id = existing.Id,
+                Name = existing.Name,
+                Engine = existing.Engine,
+                Note = existing.Note,
+                Source = existing.Source,
+                Custom = true,
+                Recommended = false
+            };
+
+            copy.Targets.AddRange(existing.Targets);
+            copy.GlobalArgs.AddRange(existing.GlobalArgs);
+
+            foreach (StrategyProfile profile in existing.Profiles)
+                copy.Profiles.Add(profile.Clone());
+
+            copy.Profiles[index] = new StrategyProfile
+            {
+                Name = pack.Name,
+                Label = label,
+                Args = fixedArgs
+            };
+
+            changed = true;
             return copy;
         }
     }

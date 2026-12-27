@@ -75,7 +75,7 @@ namespace AutoZapret.Diag
             string mark = Rate >= 1.0 ? "🟢" : Rate > 0 ? "🟡" : "🔴";
             string reasons = ProbeReasons.Length > 0 ? "  " + ProbeReasons : "";
 
-            return mark + " " + Name.PadRight(28) + OkCount + "/" + Total +
+            return mark + " " + Name.PadRight(28) + "  " + OkCount + "/" + Total +
                    "  " + AvgMs + "ms  счёт " + Score.ToString().PadLeft(3) +
                    (Error.Length > 0 ? "  (" + Error + ")" : reasons);
         }
@@ -152,9 +152,17 @@ namespace AutoZapret.Diag
                 position++;
 
                 Action<int, int, string> started = StrategyStarted;
-                if (started != null) { try { started(position, ids.Count, score.Name); } catch { } }
-
-                Report("проверяю " + score.Name);
+                if (started != null)
+                {
+                    // UI получает строку «проверяю …» из StrategyStarted вместе с
+                    // номером и прогрессом. Отдельный Report здесь давал в логе
+                    // каждую стратегию дважды и сбивал строку прогресса.
+                    try { started(position, ids.Count, score.Name); } catch { }
+                }
+                else
+                {
+                    Report("проверяю " + score.Name);
+                }
 
                 string error = _zapret.Start(id);
                 if (error != null)

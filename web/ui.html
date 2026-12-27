@@ -303,9 +303,13 @@
               помогают, только если сам сервер это умеет; доступность зависит от провайдера
             </div>
           </div>
-          <select id="doh-server-select" style="min-width:320px"></select>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="doh-server-select" style="min-width:320px"></select>
+            <button class="btn" id="btn-doh-autopick">Автоподбор</button>
+          </div>
         </div>
         <div class="row-hint" id="doh-status"></div>
+        <div class="row-hint" id="doh-autopick-status"></div>
 
         <div class="row" style="margin-top:12px;align-items:flex-start">
           <div style="flex:1">

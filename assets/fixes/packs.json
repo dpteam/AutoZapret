@@ -16,6 +16,13 @@
         "--dpi-desync-any-protocol=1",
         "--dpi-desync-fake-unknown-udp=${BIN}/stun.bin",
         "--dpi-desync-cutoff=n2"
+      ],
+      "v2Args": [
+        "--name=TEKKEN 8 UDP",
+        "--filter-udp=${GAME_UDP}",
+        "--out-range=-n2",
+        "--payload=all",
+        "--lua-desync=fake:blob=stun:repeats=12:payload=all"
       ]
     },
     {
