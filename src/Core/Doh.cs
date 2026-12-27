@@ -32,6 +32,12 @@ namespace AutoZapret.Core
         /// <summary>Куда удалось достучаться в прошлый раз — для логов.</summary>
         public static string LastServer = "";
 
+        /// <summary>
+        /// Выбранный человеком DoH-сервер: пробуем его первым, а остальные —
+        /// запасными. Пусто — обычный порядок списка (сначала IP-серверы).
+        /// </summary>
+        public static volatile string Preferred = "";
+
         private const int CacheSeconds = 300;
 
         private sealed class Entry
@@ -113,7 +119,7 @@ namespace AutoZapret.Core
         }
 
         /// <summary>Адрес для подключения к DoH-серверу: IP из URI или bootstrap.</summary>
-        private static IPAddress BootstrapAddress(string host)
+        internal static IPAddress BootstrapAddress(string host)
         {
             IPAddress parsed;
             if (IPAddress.TryParse(host, out parsed)) return parsed;
@@ -224,9 +230,27 @@ namespace AutoZapret.Core
             lock (Gate) Cache.Clear();
         }
 
+        /// <summary>Попробовать получить IP хоста через IP-серверы (без системного DNS).</summary>
+        internal static bool TryBootstrap(string host, out string address)
+        {
+            address = "";
+
+            try
+            {
+                IPAddress parsed = BootstrapAddress(host);
+                if (parsed == null) return false;
+                address = parsed.ToString();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static List<IPAddress> ResolveCore(string host, int timeoutMs)
         {
-            foreach (DohServer server in DohServers.All())
+            foreach (DohServer server in DohServers.Ordered(Preferred))
             {
                 List<IPAddress> addresses;
 

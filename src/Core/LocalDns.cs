@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -43,7 +44,13 @@ namespace AutoZapret.Core
     public sealed class LocalDns : IDisposable
     {
         /// <summary>Куда пересылать. Ставится тем сервером, который ответил первым.</summary>
-        public string Upstream = "https://1.1.1.1/dns-query";
+        public volatile string Upstream = "https://1.1.1.1/dns-query";
+
+        /// <summary>
+        /// Выбранный человеком DoH-сервер. Пробуем его первым, остальные —
+        /// запасными. Пусто — порядок списка (сначала IP-серверы).
+        /// </summary>
+        public volatile string Preferred = "";
 
         private readonly object _gate = new object();
         private readonly Dictionary<string, Entry> _cache = new Dictionary<string, Entry>(StringComparer.Ordinal);
@@ -67,6 +74,24 @@ namespace AutoZapret.Core
         public bool IsRunning { get { return _running; } }
         public LocalDnsStats Stats { get { return _stats; } }
 
+        /// <summary>
+        /// Сменить выбранный DoH на ходу. Кэш ответов сбрасывается: старые
+        /// адреса могли быть получены другим сервером (например, без обхода
+        /// геоблокировки), и оставлять их — значит показывать «выбрал, а не
+        /// изменилось».
+        /// </summary>
+        public void SetPreferred(string uri)
+        {
+            string normalized = DohServers.NormalizeUri(uri);
+            Preferred = normalized;
+            if (normalized.Length > 0) Upstream = normalized;
+
+            lock (_gate) _cache.Clear();
+
+            if (normalized.Length > 0)
+                Log.Info("DNS", "выбран DoH: " + normalized);
+        }
+
         /// <summary>Порт для тестов; в бою 53.</summary>
         public int Port = 53;
 
@@ -79,7 +104,32 @@ namespace AutoZapret.Core
                     UseProxy = false,
                     AllowAutoRedirect = false,
                     ConnectTimeout = TimeSpan.FromSeconds(4),
-                    AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+                    AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+
+                    // DoH-серверы из списка заданы именами. Когда системный DNS
+                    // уже переключён на этот же резолвер, обычный Connect снова
+                    // спросил бы имя у себя — замкнутый круг. Подключаемся к
+                    // адресу из bootstrap (через IP-серверы), а SNI и проверка
+                    // сертификата остаются по имени из URI.
+                    ConnectCallback = (context, token) =>
+                    {
+                        IPAddress address = Doh.BootstrapAddress(context.DnsEndPoint.Host);
+
+                        Socket socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                        socket.NoDelay = true;
+
+                        try
+                        {
+                            socket.Connect(new IPEndPoint(address, context.DnsEndPoint.Port));
+                            return new System.Threading.Tasks.ValueTask<Stream>(
+                                new NetworkStream(socket, ownsSocket: true));
+                        }
+                        catch
+                        {
+                            socket.Dispose();
+                            throw;
+                        }
+                    }
                 };
 
                 HttpClient client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
@@ -313,10 +363,23 @@ namespace AutoZapret.Core
         /// <summary>Собственно DoH-запрос: те же байты, что пришли от клиента.</summary>
         private byte[] Query(byte[] request)
         {
-            List<string> servers = new List<string> { Upstream };
+            // Upstream — тот, что ответил последним. Он идёт первым: если
+            // выбранный сервер недоступен и мы уже переключились на запасной,
+            // не хотим на каждом запросе снова ждать таймаут мёртвого.
+            // SetPreferred ставит Upstream = выбранный, поэтому новый выбор
+            // проверяется сразу.
+            List<string> servers = new List<string>();
 
-            foreach (DohServer server in DohServers.All())
-                if (!servers.Contains(server.Uri)) servers.Add(server.Uri);
+            if (!string.IsNullOrEmpty(Upstream)) servers.Add(Upstream);
+            if (!string.IsNullOrEmpty(Preferred) && !servers.Contains(Preferred)) servers.Add(Preferred);
+
+            foreach (DohServer server in DohServers.Ordered(Preferred))
+            {
+                bool known = false;
+                foreach (string existing in servers)
+                    if (string.Equals(existing, server.Uri, StringComparison.OrdinalIgnoreCase)) { known = true; break; }
+                if (!known) servers.Add(server.Uri);
+            }
 
             foreach (string server in servers)
             {

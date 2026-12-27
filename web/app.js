@@ -389,6 +389,7 @@
             // с настоящим состоянием, а не с «—» до первого захода
             send("browser.doh.get");
             send("sysdns.get");
+            send("doh.get");
             send("service.get");
         }
         if (name === "diag") {
@@ -2414,7 +2415,9 @@
                 filter: document.getElementById("own-filter").classList.contains("on"),
                 profiles: document.getElementById("own-filter").classList.contains("on") &&
                     !!document.getElementById("own-profiles") &&
-                    document.getElementById("own-profiles").classList.contains("on")
+                    document.getElementById("own-profiles").classList.contains("on"),
+                fakeswap: !document.getElementById("own-fakeswap") ||
+                    document.getElementById("own-fakeswap").classList.contains("on")
             });
         });
 
@@ -2430,8 +2433,8 @@
             ownDry.classList.toggle("on");
         });
 
-        // Fooling: четыре независимых переключателя, одинаковое поведение
-        ["own-badsum", "own-badseq", "own-md5sig", "own-datanoack"].forEach(function (id) {
+        // Fooling и смена QUIC-фейка: независимые переключатели
+        ["own-badsum", "own-badseq", "own-md5sig", "own-datanoack", "own-fakeswap"].forEach(function (id) {
             var el = document.getElementById(id);
             if (el) el.addEventListener("click", function () { el.classList.toggle("on"); });
         });
@@ -2515,6 +2518,75 @@
             flush.textContent = "Сбрасываю…";
             send("dns.flush");
         });
+
+        var dohSelect = document.getElementById("doh-server-select");
+        if (dohSelect) dohSelect.addEventListener("change", function () {
+            if (dohSelect.value) send("doh.select", { uri: dohSelect.value });
+        });
+
+        var dohSave = document.getElementById("btn-doh-save");
+        if (dohSave) dohSave.addEventListener("click", function () {
+            var input = document.getElementById("doh-user-input");
+            dohSave.disabled = true;
+            dohSave.textContent = "Сохраняю…";
+            send("doh.save", { text: input ? input.value : "" });
+        });
+
+        var dohReload = document.getElementById("btn-doh-reload");
+        if (dohReload) dohReload.addEventListener("click", function () {
+            send("doh.get");
+        });
+    }
+
+    function renderDohState(msg) {
+        var save = document.getElementById("btn-doh-save");
+        if (save) { save.disabled = false; save.textContent = "Сохранить список"; }
+
+        var input = document.getElementById("doh-user-input");
+        if (input && document.activeElement !== input && typeof msg.userText === "string")
+            input.value = msg.userText;
+
+        var file = document.getElementById("doh-user-file");
+        if (file && msg.userFile) file.textContent = msg.userFile;
+
+        var select = document.getElementById("doh-server-select");
+        if (select && msg.items) {
+            select.innerHTML = "";
+
+            var found = false;
+            msg.items.forEach(function (s) {
+                var opt = document.createElement("option");
+                opt.value = s.uri;
+                opt.textContent = s.title + " — " + s.uri;
+                if (s.uri === msg.selected) { opt.selected = true; found = true; }
+                select.appendChild(opt);
+            });
+
+            // Выбранного URL может не быть в списке (например, его убрали из
+            // личного файла). Добавляем отдельным пунктом, чтобы select не
+            // молча показал первый сервер вместо выбранного.
+            if (!found && msg.selected) {
+                var extra = document.createElement("option");
+                extra.value = msg.selected;
+                extra.textContent = msg.selected;
+                extra.selected = true;
+                select.appendChild(extra);
+            }
+            if (msg.selected) select.value = msg.selected;
+        }
+
+        var status = document.getElementById("doh-status");
+        if (status) {
+            if (msg.report) {
+                status.textContent = msg.report;
+                status.className = "row-hint diag-ok";
+            } else {
+                var parts = ["выбран: " + (msg.selected || "—")];
+                if (msg.upstream) parts.push("отвечает: " + msg.upstream);
+                status.textContent = parts.join(" · ");
+                status.className = "row-hint";
+            }
+        }
     }
 
     function renderDnsFlushed(msg) {
@@ -5355,6 +5427,10 @@
 
             case "browser.doh":
                 renderBrowserDoh(msg);
+                break;
+
+            case "doh":
+                renderDohState(msg);
                 break;
 
             case "sysdns":

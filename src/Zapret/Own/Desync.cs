@@ -456,6 +456,17 @@ namespace AutoZapret.Zapret.Own
         /// </summary>
         public static List<Outgoing> BuildUdp(UdpPacket udp, TechniqueOptions options, out string error)
         {
+            return BuildUdp(udp, options, null, "", out error);
+        }
+
+        /// <summary>
+        /// То же, но с готовым поддельным payload (нужно для смены QUIC-фейка:
+        /// движок сам выбирает следующий файл из библиотеки и передаёт его сюда,
+        /// не меняя общий TechniqueOptions профиля).
+        /// </summary>
+        public static List<Outgoing> BuildUdp(UdpPacket udp, TechniqueOptions options,
+            byte[] fakePayloadOverride, string fakeSourceOverride, out string error)
+        {
             List<Outgoing> result = new List<Outgoing>();
             error = "";
 
@@ -463,7 +474,7 @@ namespace AutoZapret.Zapret.Own
             if (!udp.HasPayload) { error = "нет данных"; return result; }
 
             if (options.Kind == Technique.Fake)
-                return BuildUdpFake(udp, options, out error);
+                return BuildUdpFake(udp, options, fakePayloadOverride, fakeSourceOverride, out error);
 
             if (options.Kind != Technique.UdpLen) { error = "техника не для UDP"; return result; }
 
@@ -510,13 +521,26 @@ namespace AutoZapret.Zapret.Own
         /// Получатель фейк либо проигнорирует (чужой transaction ID у STUN),
         /// либо ответит ошибкой, которую клиент выбросит.
         /// </summary>
-        private static List<Outgoing> BuildUdpFake(UdpPacket udp, TechniqueOptions options, out string error)
+        private static List<Outgoing> BuildUdpFake(UdpPacket udp, TechniqueOptions options,
+            byte[] fakePayloadOverride, string fakeSourceOverride, out string error)
         {
             List<Outgoing> result = new List<Outgoing>();
             error = "";
 
             string source;
-            byte[] payload = FakeUdpPayload(options, out source);
+            byte[] payload;
+
+            if (fakePayloadOverride != null && fakePayloadOverride.Length > 0)
+            {
+                payload = fakePayloadOverride;
+                source = string.IsNullOrEmpty(fakeSourceOverride)
+                    ? "выбранный фейк"
+                    : fakeSourceOverride;
+            }
+            else
+            {
+                payload = FakeUdpPayload(options, out source);
+            }
 
             if (payload == null || payload.Length == 0)
             {

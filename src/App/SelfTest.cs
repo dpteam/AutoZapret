@@ -271,6 +271,10 @@ namespace AutoZapret.App
                 Section("локальный DNS");
                 TestLocalDns();
 
+                Section("список DoH и смена QUIC-фейка");
+                TestDohList();
+                TestQuicFakeSwap();
+
                 Section("источники hosts");
                 TestHostsSources();
                 Section("каталог списков");
@@ -506,6 +510,22 @@ namespace AutoZapret.App
             Check("свои домены: пережили сохранение и нормализованы",
                 ownBack.ProxyOwnDomains.Count == 1 && ownBack.ProxyOwnDomains[0] == "myproxy.example.com",
                 string.Join(",", ownBack.ProxyOwnDomains.ToArray()));
+
+            // ---- выбранный DoH-сервер и смена QUIC-фейка
+            probe.DohServer = "  dns.geodema.love  ";
+            probe.OwnFakeSwap = false;
+            probe.Save();
+
+            Settings dohBack = Settings.Load();
+            Check("DoH: выбранный сервер пережил сохранение",
+                dohBack.DohServer == "https://dns.geodema.love/dns-query",
+                "[" + dohBack.DohServer + "]");
+            Check("DoH: смена QUIC-фейка пережила сохранение",
+                !dohBack.OwnFakeSwap, dohBack.OwnFakeSwap.ToString());
+
+            Settings badDoh = new Settings { DohServer = "http://dns.example.org/dns-query" };
+            badDoh.Normalize();
+            Check("DoH: не-HTTPS сервер отбрасывается", badDoh.DohServer.Length == 0, "[" + badDoh.DohServer + "]");
 
             // ---- чистая функция нормализации: то же правило, но без файла
             List<string> ownNorm = Settings.NormalizeDomains(new[] { "Example.COM" });
@@ -7382,6 +7402,235 @@ namespace AutoZapret.App
             {
                 Check("DNS: маршрут определён без исключения", false, ex.Message);
             }
+        }
+
+        /// <summary>
+        /// Список DoH: разбор строк, нормализация, выбранный сервер и личный файл.
+        ///
+        /// Сеть не трогаем. Проверяем ровно то, что ломается молча: домен без
+        /// схемы превращается в https://…/dns-query, http и мусор отбрасываются,
+        /// выбранный сервер идёт первым, а личный файл переживает сохранение и
+        /// не мешает списку поставки.
+        /// </summary>
+        private static void TestDohList()
+        {
+            int ignored;
+            AutoZapret.Core.DohServer bare =
+                AutoZapret.Core.DohServers.ParseLine("dns.example.org", out ignored);
+
+            Check("DoH: домен без схемы получает https и /dns-query",
+                bare != null && bare.Uri == "https://dns.example.org/dns-query",
+                bare == null ? "null" : bare.Uri);
+
+            AutoZapret.Core.DohServer titled =
+                AutoZapret.Core.DohServers.ParseLine("https://dns.example.org/dns-query | Мой сервер", out ignored);
+
+            Check("DoH: подпись после | сохраняется",
+                titled != null && titled.Title == "Мой сервер" &&
+                titled.Uri == "https://dns.example.org/dns-query",
+                titled == null ? "null" : titled.Title + " @ " + titled.Uri);
+
+            AutoZapret.Core.DohServer ip =
+                AutoZapret.Core.DohServers.ParseLine("https://1.1.1.1/dns-query", out ignored);
+
+            Check("DoH: IP-адрес узнан как ByIp", ip != null && ip.ByIp, ip == null ? "null" : ip.ByIp.ToString());
+
+            Check("DoH: http отклоняется",
+                AutoZapret.Core.DohServers.NormalizeUri("http://dns.example.org/dns-query").Length == 0, "ok");
+
+            Check("DoH: строка с пробелами отклоняется",
+                AutoZapret.Core.DohServers.NormalizeUri("dns.example.org extra").Length == 0, "ok");
+
+            int badCount;
+            System.Collections.Generic.List<AutoZapret.Core.DohServer> parsed =
+                AutoZapret.Core.DohServers.ParseText(
+                    "# comment\n\n" +
+                    "dns.example.org\n" +
+                    "https://dns.example.org/dns-query\n" +
+                    "https://other.example/dns-query | Other\n" +
+                    "http://insecure.example/dns-query\n" +
+                    "не адрес\n", out badCount);
+
+            Check("DoH: дубли схлопываются, мусор считается",
+                parsed.Count == 2 && badCount == 2, parsed.Count + " / ignored " + badCount);
+
+            System.Collections.Generic.List<AutoZapret.Core.DohServer> all =
+                AutoZapret.Core.DohServers.All();
+
+            Check("DoH: список не пуст", all.Count >= 40, all.Count + " серверов");
+
+            System.Collections.Generic.HashSet<string> uris =
+                new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (AutoZapret.Core.DohServer s in all) uris.Add(s.Uri);
+
+            string[] expected =
+            {
+                "https://dns.bezmezhau.com/dns-query",
+                "https://dns.geodema.love/dns-query",
+                "https://dns.malw.link/dns-query",
+                "https://dns.magicdns.ru/dns-query",
+                "https://dns.wlrus.cfd/dns-query",
+                "https://dns.zapret.moe/dns-query",
+                "https://d.webshiftvpn.ru/dns-query",
+                "https://w.quic.best/dns-query",
+                "https://dns.zombiez.ru/dns-query",
+                "https://dns.commonnet.work/dns-query",
+                "https://dns.mafioznik.xyz/dns-query",
+                "https://free.shecan.ir/dns-query",
+                "https://eu.geohide.ru/dns-query",
+                "https://dns.semqka.xyz/dns-query",
+                "https://tamaev-gifts.xyz/dns-query",
+                "https://api.magicinfo.art/dns-query",
+                "https://de.magicdns.ru/dns-query",
+                "https://dns-ai.ru/dns-query"
+            };
+
+            int missing = 0;
+            foreach (string uri in expected) if (!uris.Contains(uri)) missing++;
+
+            Check("DoH: серверы из списка пользователя на месте", missing == 0, missing + " не найдено");
+
+            string chosen = "https://dns.geodema.love/dns-query";
+            System.Collections.Generic.List<AutoZapret.Core.DohServer> ordered =
+                AutoZapret.Core.DohServers.Ordered(chosen);
+
+            Check("DoH: выбранный сервер идёт первым",
+                ordered.Count > 0 && ordered[0].Uri == chosen,
+                ordered.Count == 0 ? "пусто" : ordered[0].Uri);
+
+            AutoZapret.Core.LocalDns local = new AutoZapret.Core.LocalDns();
+            local.SetPreferred(chosen);
+
+            Check("DNS-прокси: выбранный DoH становится первым",
+                local.Preferred == chosen && local.Upstream == chosen,
+                local.Preferred + " / " + local.Upstream);
+
+            local.SetPreferred("");
+            Check("DNS-прокси: пустой выбор сбрасывается", local.Preferred.Length == 0, "ok");
+
+            // Личный файл: сохраняем, читаем, возвращаем как было.
+            string path = AutoZapret.Core.DohServers.UserFile;
+            string backup = AutoZapret.Core.AtomicFile.ReadAllTextOrNull(path);
+
+            try
+            {
+                int ignoredSave;
+                int saved = AutoZapret.Core.DohServers.SaveUserList(
+                    "dns.custom.example\n" +
+                    "https://dns.other.example/dns-query | Other\n" +
+                    "http://insecure.example/dns-query\n" +
+                    "плохая строка\n", out ignoredSave);
+
+                Check("DoH: личный список сохранён", saved == 2 && ignoredSave == 2,
+                    saved + " серверов, ignored " + ignoredSave);
+                Check("DoH: файл личного списка записан", File.Exists(path), path);
+
+                bool foundCustom = false;
+                foreach (AutoZapret.Core.DohServer s in AutoZapret.Core.DohServers.All())
+                    if (s.Uri == "https://dns.custom.example/dns-query") foundCustom = true;
+
+                Check("DoH: личный сервер появился в общем списке", foundCustom, "dns.custom.example");
+            }
+            finally
+            {
+                try
+                {
+                    if (backup != null) AutoZapret.Core.AtomicFile.WriteAllText(path, backup);
+                    else if (File.Exists(path)) File.Delete(path);
+                }
+                catch { }
+                AutoZapret.Core.DohServers.Invalidate();
+            }
+        }
+
+        /// <summary>
+        /// Смена QUIC-фейка: пул не пуст, следующий поток получает другой
+        /// валидный QUIC Initial, а BuildUdp умеет подставить переданный
+        /// payload вместо STUN. Библиотека в CI может отсутствовать — тогда
+        /// движок генерирует свои QUIC Initial, и проверка всё равно проходит.
+        /// </summary>
+        private static void TestQuicFakeSwap()
+        {
+            // Переданный фейк подставляется как есть
+            byte[] packet = SynthUdpPacket(200, false);
+            AutoZapret.Zapret.Own.UdpPacket udp =
+                AutoZapret.Zapret.Own.UdpPacket.Parse(packet, packet.Length);
+
+            AutoZapret.Payloads.GeneratedFake generated = AutoZapret.Payloads.FakeGenerator.QuicInitial();
+            Check("QUIC-фейк: генератор дал валидный Initial",
+                generated != null && generated.Valid && generated.Data != null,
+                generated == null ? "null" : generated.Describe());
+
+            if (udp != null && generated != null && generated.Data != null)
+            {
+                AutoZapret.Zapret.Own.TechniqueOptions options =
+                    new AutoZapret.Zapret.Own.TechniqueOptions
+                    {
+                        Kind = AutoZapret.Zapret.Own.Technique.Fake,
+                        Repeats = 2
+                    };
+
+                string error;
+                System.Collections.Generic.List<AutoZapret.Zapret.Own.Desync.Outgoing> parts =
+                    AutoZapret.Zapret.Own.Desync.BuildUdp(udp, options, generated.Data, "свой QUIC", out error);
+
+                bool payloadMatches = false;
+
+                if (parts.Count == 3)
+                {
+                    AutoZapret.Zapret.Own.UdpPacket fake =
+                        AutoZapret.Zapret.Own.UdpPacket.Parse(parts[0].Data, parts[0].Length);
+
+                    if (fake != null)
+                    {
+                        byte[] got = fake.PayloadCopy();
+                        payloadMatches = got.Length == generated.Data.Length;
+                        if (payloadMatches)
+                            for (int i = 0; i < got.Length; i++)
+                                if (got[i] != generated.Data[i]) { payloadMatches = false; break; }
+                    }
+                }
+
+                Check("UDP fake: переданный QUIC-фейк подставлен",
+                    parts.Count == 3 && payloadMatches,
+                    parts.Count + " пакетов, payload " + (payloadMatches ? "совпал" : "не совпал"));
+            }
+
+            AutoZapret.Zapret.Own.OwnEngine engine =
+                new AutoZapret.Zapret.Own.OwnEngine(new AutoZapret.Zapret.Own.OwnEngineOptions
+                {
+                    FakeSwap = true
+                });
+
+            string source1, source2;
+            byte[] first = engine.NextQuicFake("", out source1);
+            byte[] second = engine.NextQuicFake("", out source2);
+
+            Check("QUIC-фейк: пул не пуст",
+                first != null && first.Length >= 1200 && second != null && second.Length >= 1200,
+                (first == null ? 0 : first.Length) + " / " + (second == null ? 0 : second.Length) + " байт");
+
+            if (first != null)
+            {
+                string reason;
+                Check("QUIC-фейк: это валидный QUIC Initial",
+                    AutoZapret.Payloads.PayloadValidator.DetectKind(first, out reason) ==
+                    AutoZapret.Payloads.PayloadKind.QuicInitial, reason);
+            }
+
+            bool different = first != null && second != null && !ReferenceEquals(first, second);
+
+            if (different && first.Length == second.Length)
+            {
+                bool any = false;
+                for (int i = 0; i < first.Length; i++)
+                    if (first[i] != second[i]) { any = true; break; }
+                different = any;
+            }
+
+            Check("QUIC-фейк: следующий поток получает другой фейк",
+                different, source1 + " → " + source2);
         }
 
         /// <summary>

@@ -294,6 +294,38 @@
         </div>
         <div class="row-hint" id="sysdns-status"></div>
 
+        <div class="row" style="margin-top:16px">
+          <div>
+            <div class="row-label">DoH-сервер</div>
+            <div class="row-hint">
+              Какой сервер спрашивает локальный DNS-прокси и браузеры.
+              Публичные Smart DNS / DoH (в том числе для обхода геоблокировки ИИ, Spotify и т.п.)
+              помогают, только если сам сервер это умеет; доступность зависит от провайдера
+            </div>
+          </div>
+          <select id="doh-server-select" style="min-width:320px"></select>
+        </div>
+        <div class="row-hint" id="doh-status"></div>
+
+        <div class="row" style="margin-top:12px;align-items:flex-start">
+          <div style="flex:1">
+            <div class="row-label">Личный список DoH</div>
+            <div class="row-hint">
+              Одна строка — один сервер: URL https://…/dns-query или просто домен
+              (тогда путь /dns-query подставится сам). Строки с # — комментарии.
+              Сохраняется в data/state/doh-user.txt и переживает обновления
+            </div>
+            <div class="row-hint mono" id="doh-user-file" style="margin-top:2px">—</div>
+            <textarea id="doh-user-input" class="list-input" spellcheck="false"
+                      style="margin-top:8px;min-height:120px"
+                      placeholder="https://dns.example.com/dns-query | Мой сервер&#10;dns.example.org"></textarea>
+            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+              <button class="btn primary" id="btn-doh-save">Сохранить список</button>
+              <button class="btn" id="btn-doh-reload">Обновить</button>
+            </div>
+          </div>
+        </div>
+
         <div class="row" style="margin-top:14px">
           <div>
             <div class="row-label">Сбросить кэш DNS</div>
@@ -690,6 +722,18 @@
             </div>
           </div>
           <div class="switch on" id="own-profiles"></div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Менять QUIC-фейк</div>
+            <div class="row-hint">
+              Экспериментально: на каждый новый QUIC-поток брать следующий валидный
+              QUIC Initial из библиотеки, а не один и тот же. DPI не запоминает подстановку,
+              соединения не рвутся
+            </div>
+          </div>
+          <div class="switch on" id="own-fakeswap"></div>
         </div>
 
         <div class="row">

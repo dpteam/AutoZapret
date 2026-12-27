@@ -1,0 +1,61 @@
+# AutoZapret: список DoH-серверов (DNS over HTTPS).
+#
+# Формат строки: URL [| подпись] или просто домен.
+#   dns.example.com  ->  https://dns.example.com/dns-query
+# Строки, начинающиеся с # или ;, — комментарии.
+#
+# Это список из поставки: его можно править, но обновление программы
+# перезапишет файл. Свои серверы добавляйте в личный список в окне
+# (карточка DNS) — он хранится в data/state/doh-user.txt.
+#
+# ---- по IP: не требуют DNS вообще (работают при подменённом DNS)
+https://1.1.1.1/dns-query | Cloudflare 1.1.1.1
+https://1.0.0.1/dns-query | Cloudflare 1.0.0.1
+https://8.8.8.8/dns-query | Google 8.8.8.8
+https://8.8.4.4/dns-query | Google 8.8.4.4
+https://9.9.9.9/dns-query | Quad9 9.9.9.9
+https://149.112.112.112/dns-query | Quad9 149.112.112.112
+https://94.140.14.14/dns-query | AdGuard 94.140.14.14
+https://94.140.15.15/dns-query | AdGuard 94.140.15.15
+https://208.67.222.222/dns-query | OpenDNS 208.67.222.222
+https://77.88.8.8/dns-query | Яндекс 77.88.8.8
+#
+# ---- по имени: bootstrap через IP-серверы выше
+https://cloudflare-dns.com/dns-query | Cloudflare (имя)
+https://dns.google/dns-query | Google (имя)
+https://dns.quad9.net/dns-query | Quad9 (имя)
+https://dns.adguard.com/dns-query | AdGuard (имя)
+https://dns.alidns.com/dns-query | AliDNS
+https://dns.comss.one/dns-query | Comss
+https://dns.astracat.network/dns-query | AstraCat
+https://dns.mafioznik.xyz/dns-query | mafioznik.xyz
+https://dns.malw.link/dns-query | malw.link
+https://free.shecan.ir/dns-query | Shecan (IR)
+https://dns.zapret.moe/dns-query | zapret.moe
+https://dns.wlrus.cfd/dns-query | wlrus.cfd
+https://dns.dagami.ru/dns-query | dagami.ru
+https://dns.magicdns.ru/dns-query | MagicDNS
+https://common.dot.dns.yandex.net/dns-query | Яндекс DoT-имя
+https://dns.nextdns.io/dns-query | NextDNS
+https://doh.cleanbrowsing.org/doh/security-filter/ | CleanBrowsing
+https://doh.opendns.com/dns-query | OpenDNS (имя)
+https://wikimedia-dns.org/dns-query | Wikimedia
+https://xbox-dns.ru/dns-query | xbox-dns.ru
+https://dns.bezmezhau.com/dns-query | bezmezhau (BY)
+https://dns.dns-ai.ru/dns-query | dns-ai.ru
+https://frd4wvnobp.cloudflare-gateway.com/dns-query | Cloudflare Gateway
+#
+# ---- публичные Smart DNS / DoH (обход геоблокировок: ИИ, Spotify и т.п.)
+# Доступность и обход зависят от самого сервера; проверяйте выбором
+# и диагностикой DNS.
+https://dns.geodema.love/dns-query | geodema.love
+https://d.webshiftvpn.ru/dns-query | WebShift VPN
+https://w.quic.best/dns-query | quic.best
+https://dns.zombiez.ru/dns-query | zombiez.ru
+https://dns.commonnet.work/dns-query | commonnet.work
+https://eu.geohide.ru/dns-query | GeoHide EU
+https://dns.semqka.xyz/dns-query | semqka.xyz
+https://tamaev-gifts.xyz/dns-query | tamaev-gifts.xyz
+https://api.magicinfo.art/dns-query | MagicInfo
+https://de.magicdns.ru/dns-query | MagicDNS DE
+https://dns-ai.ru/dns-query | dns-ai.ru

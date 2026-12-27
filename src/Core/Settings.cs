@@ -37,6 +37,8 @@ namespace AutoZapret.Core
         public bool AutoStart = false;             // включать обход при запуске приложения
         public bool AutoStartMigrated = false;     // разовая миграция: раньше было true
         public bool SystemDns = false;             // локальный DoH-резолвер для всей системы
+        public string DohServer = "";              // выбранный DoH-сервер; пусто — по умолчанию
+        public bool OwnFakeSwap = true;            // свой движок: менять QUIC-фейк на каждый поток
         public bool GameFilterMigrated = false;    // разовая миграция: игровой фильтр был включён
         public bool ReconnectOnStrategy = true;    // перезапускать обход при смене стратегии
         public bool ServiceMode = false;           // запускать как службу, а не как процесс
@@ -334,6 +336,7 @@ namespace AutoZapret.Core
                 s.ReconnectOnStrategy = Json.GetBool(zapret, "reconnectOnStrategy", s.ReconnectOnStrategy);
                 s.ServiceRestartOnStrategy = Json.GetBool(zapret, "serviceRestartOnStrategy", s.ServiceRestartOnStrategy);
                 s.SystemDns = Json.GetBool(zapret, "systemDns", s.SystemDns);
+                s.OwnFakeSwap = Json.GetBool(zapret, "ownFakeSwap", s.OwnFakeSwap);
 
                 // Разовая миграция: раньше «включать обход при старте» было
                 // включено по умолчанию, и приложение само лезло в сеть при
@@ -378,6 +381,12 @@ namespace AutoZapret.Core
                     else
                         s.StrategyIdV1 = s.StrategyId;
                 }
+            }
+
+            Dictionary<string, object> dns = Json.GetObject(map, "dns");
+            if (dns != null)
+            {
+                s.DohServer = Json.GetString(dns, "dohServer", s.DohServer);
             }
 
             Dictionary<string, object> proxy = Json.GetObject(map, "proxy");
@@ -485,6 +494,7 @@ namespace AutoZapret.Core
                 "reconnectOnStrategy", ReconnectOnStrategy,
                 "serviceRestartOnStrategy", ServiceRestartOnStrategy,
                 "systemDns", SystemDns,
+                "ownFakeSwap", OwnFakeSwap,
                 "serviceMode", ServiceMode,
                 "autoPilot", AutoPilot,
                 "autoPilotCooldown", AutoPilotCooldownMinutes,
@@ -492,6 +502,9 @@ namespace AutoZapret.Core
                 "autoPilotMinTargets", AutoPilotMinTargets,
                 "processPresets", ProcessPresets,
                 "probeOwnList", ProbeOwnList);
+
+            root["dns"] = Map(
+                "dohServer", DohServer);
 
             root["proxy"] = Map(
                 "enabled", ProxyEnabled,
@@ -553,6 +566,10 @@ namespace AutoZapret.Core
             UpdateChannel = OneOf(UpdateChannel, "stable", "beta");
 
             if (string.IsNullOrWhiteSpace(StrategyId)) StrategyId = "flowseal.general";
+
+            // Выбранный DoH-сервер: пусто — по умолчанию; мусор из правки
+            // руками не должен попасть в HttpClient, поэтому нормализуем.
+            DohServer = DohServers.NormalizeUri(DohServer);
 
             if (string.IsNullOrWhiteSpace(ProxyHost)) ProxyHost = "127.0.0.1";
             if (ProxyPort < 1 || ProxyPort > 65535) ProxyPort = 1443;

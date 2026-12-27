@@ -467,5 +467,12 @@
   "YouTube и видео": "YouTube and video",
   "Общий обход": "General bypass",
   "стратегий: {0}": "strategies: {0}",
-  "Выбрать": "Select"
+  "Выбрать": "Select",
+  "DoH-сервер": "DoH server",
+  "Какой сервер спрашивает локальный DNS-прокси и браузеры. Публичные Smart DNS / DoH (в том числе для обхода геоблокировки ИИ, Spotify и т.п.) помогают, только если сам сервер это умеет; доступность зависит от провайдера": "Which server the local DNS proxy and browsers query. Public Smart DNS / DoH servers (including ones used to bypass geoblocks for AI, Spotify, etc.) only help if the server supports it; availability depends on your ISP",
+  "Личный список DoH": "Personal DoH list",
+  "Одна строка — один сервер: URL https://…/dns-query или просто домен (тогда путь /dns-query подставится сам). Строки с # — комментарии. Сохраняется в data/state/doh-user.txt и переживает обновления": "One line per server: a full https://…/dns-query URL or just a domain (the /dns-query path is added automatically). Lines starting with # are comments. Saved to data/state/doh-user.txt and survives updates",
+  "Сохранить список": "Save list",
+  "Менять QUIC-фейк": "Rotate QUIC fake",
+  "Экспериментально: на каждый новый QUIC-поток брать следующий валидный QUIC Initial из библиотеки, а не один и тот же. DPI не запоминает подстановку, соединения не рвутся": "Experimental: use the next valid QUIC Initial from the library for every new QUIC flow instead of the same one. DPI does not memorize the fake, and connections are not interrupted"
 }

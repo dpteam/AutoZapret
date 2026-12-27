@@ -42,11 +42,11 @@ namespace AutoZapret.Core
     /// </summary>
     public static class BrowserDoh
     {
-        /// <summary>Куда браузеры будут ходить. IP, поэтому bootstrap не нужен.</summary>
-        public static string Template = "https://1.1.1.1/dns-query";
-
-        /// <summary>Firefox без этого не сможет разрешить сам DoH-сервер.</summary>
-        private const string FirefoxBootstrap = "1.1.1.1";
+        /// <summary>
+        /// Куда браузеры будут ходить. Ставится выбранным DoH-сервером;
+        /// по умолчанию — IP-адрес, которому bootstrap не нужен.
+        /// </summary>
+        public static volatile string Template = DohServers.Recommended();
 
         private sealed class ChromiumBrowser
         {
@@ -301,7 +301,9 @@ namespace AutoZapret.Core
                     {
                         if (key == null) continue;
 
-                        bool ours = key.GetValue("DnsOverHttpsTemplates") as string == Template;
+                        string existing = key.GetValue("DnsOverHttpsTemplates") as string;
+                        bool ours = string.Equals(existing, Template, StringComparison.OrdinalIgnoreCase) ||
+                                    DohServers.Find(existing) != null;
 
                         key.DeleteValue("DnsOverHttpsTemplates", false);
                         key.DeleteValue("DnsOverHttpsMode", false);
@@ -378,11 +380,19 @@ namespace AutoZapret.Core
                 begin,
                 "user_pref(\"network.trr.mode\", 3);",
                 "user_pref(\"network.trr.uri\", \"" + Template + "\");",
-                "user_pref(\"network.trr.custom_uri\", \"" + Template + "\");",
-                "user_pref(\"network.trr.bootstrapAddress\", \"" + FirefoxBootstrap + "\");",
-                "user_pref(\"network.trr.confirmationNS\", \"\") ;",
-                end
+                "user_pref(\"network.trr.custom_uri\", \"" + Template + "\");"
             };
+
+            // Firefox должен знать IP DoH-сервера, иначе сам не разрешит имя.
+            // Для IP-шаблона это сам адрес; для имени — bootstrap через
+            // IP-серверы списка. Если адреса нет, строку не пишем вовсе:
+            // чужой 1.1.1.1 с сертификатом другого домена сломал бы DoH.
+            string bootstrap = BootstrapAddress(Template);
+            if (bootstrap.Length > 0)
+                block.Add("user_pref(\"network.trr.bootstrapAddress\", \"" + bootstrap + "\");");
+
+            block.Add("user_pref(\"network.trr.confirmationNS\", \"\") ;");
+            block.Add(end);
 
             string result = existing.Length > 0
                 ? existing.TrimEnd() + Environment.NewLine + Environment.NewLine +
@@ -398,6 +408,24 @@ namespace AutoZapret.Core
             }
 
             File.WriteAllText(path, result, new System.Text.UTF8Encoding(false));
+        }
+
+        /// <summary>IP для Firefox bootstrap: адрес из URI или через DoH-bootstrap.</summary>
+        private static string BootstrapAddress(string template)
+        {
+            try
+            {
+                Uri uri = new Uri(template);
+                System.Net.IPAddress parsed;
+                if (System.Net.IPAddress.TryParse(uri.Host, out parsed)) return parsed.ToString();
+
+                string address;
+                return Doh.TryBootstrap(uri.Host, out address) ? address : "";
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         private static bool HasTrrModeOnly(string userJs)

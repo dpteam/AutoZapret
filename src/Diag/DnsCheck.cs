@@ -456,6 +456,10 @@ namespace AutoZapret.Diag
 
             if (hosts.Count == 0) hosts = DnsCheck.DefaultHosts();
 
+            // Выбранный в окне DoH-сервер уважаем и в консоли — иначе проверка
+            // показывала бы 1.1.1.1, хотя человек давно выбрал другой сервер.
+            try { Doh.Preferred = AutoZapret.Core.Settings.Current.DohServer; } catch { }
+
             Console.WriteLine("проверка DNS на подмену");
             Console.WriteLine("сравниваю ответ системного DNS с ответом DoH");
             Console.WriteLine("");

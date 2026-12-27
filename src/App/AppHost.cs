@@ -74,6 +74,11 @@ namespace AutoZapret.App
         {
             _settings = Settings.Current;
 
+            // Выбранный DoH-сервер — до первого обращения к DNS (в том числе
+            // до TryStartSystemDns): иначе локальный резолвер и браузеры
+            // начнут с 1.1.1.1, даже если человек выбрал другой сервер.
+            ApplyDohSelection(_settings.DohServer);
+
             // Свои домены CfProxy — в пул сразу, а не только при запуске
             // прокси: пул статический, через него ходит и диагностика,
             // и настраивать его в двух местах незачем.
@@ -1085,6 +1090,76 @@ namespace AutoZapret.App
             // на него адаптер с интернетом. Discord и прочие приложения перестают
             // попадать на заглушку 198.18.x.
             bridge.Register("sysdns.get", msg => SendSystemDns());
+
+            // ---- выбор DoH-сервера и личный список DoH
+            //
+            // Список из поставки лежит в assets/doh/servers.txt, личные строки —
+            // в data/state/doh-user.txt. Выбранный сервер становится первым для
+            // локального DNS-прокси, диагностики и браузерного Secure DNS.
+            bridge.Register("doh.get", msg =>
+            {
+                Core.DohServers.Invalidate();
+                SendDohState();
+            });
+
+            bridge.Register("doh.select", msg =>
+            {
+                string uri = Core.DohServers.NormalizeUri(Json.GetString(msg, "uri", ""));
+
+                if (uri.Length == 0)
+                {
+                    SendDohState("Не понял адрес DoH-сервера.");
+                    return;
+                }
+
+                RunInBackground("doh-select", () =>
+                {
+                    _settings.DohServer = uri;
+                    _settings.Save();
+
+                    ApplyDohSelection(uri);
+                    bool flushed = DnsCache.TryFlush();
+
+                    Log.Info("DNS", "выбран DoH-сервер: " + uri + (flushed ? ", кэш сброшен" : ""));
+
+                    // Если браузерный Secure DNS уже включён нами — перенастраиваем
+                    // его на новый адрес, иначе там остался бы старый шаблон.
+                    bool browsersOn = false;
+                    try
+                    {
+                        foreach (Core.BrowserInfo b in Core.BrowserDoh.Detect())
+                            if (b.Installed && b.DohOn) { browsersOn = true; break; }
+                    }
+                    catch { }
+
+                    string report = "";
+                    if (browsersOn)
+                    {
+                        try { report = Core.BrowserDoh.Enable(); } catch { }
+                        SendBrowserDoh();
+                    }
+
+                    SendDohState(report.Length > 0
+                        ? "Выбран " + uri + ". Браузеры перенастроены."
+                        : "Выбран " + uri + ".");
+                    SendSystemDns();
+                });
+            });
+
+            bridge.Register("doh.save", msg =>
+            {
+                string text = Json.GetString(msg, "text", "");
+                int ignored;
+                int count = Core.DohServers.SaveUserList(text, out ignored);
+
+                // Выбранный сервер мог исчезнуть из личного списка — тогда он
+                // остаётся допустимым URL и просто пробуется первым; список
+                // перечитываем сразу, чтобы UI не показывал старое.
+                Core.Doh.Reset();
+
+                SendDohState("Личный список DoH сохранён: серверов " + count +
+                    (ignored > 0 ? ", не распознано строк " + ignored : "") + ".");
+            });
 
             // Ручной сброс кэша DNS: после правки hosts, смены DNS или когда
             // сайт «не открывается» непонятно почему. Права не нужны.
@@ -4179,6 +4254,54 @@ namespace AutoZapret.App
             });
         }
 
+        /// <summary>
+        /// Применить выбранный DoH-сервер к резолверам и браузерам.
+        /// Пустая строка — сервер по умолчанию (1.1.1.1). Сеть не трогаем:
+        /// bootstrap и переключение браузеров происходят при первом запросе
+        /// или по кнопке.
+        /// </summary>
+        private void ApplyDohSelection(string uri)
+        {
+            string normalized = Core.DohServers.NormalizeUri(uri);
+
+            Core.Doh.Preferred = normalized;
+            _localDns.SetPreferred(normalized);
+            Core.BrowserDoh.Template = normalized.Length > 0 ? normalized : Core.DohServers.Recommended();
+        }
+
+        /// <summary>Состояние списка DoH и выбранного сервера — для карточки DNS.</summary>
+        private void SendDohState(string report = null)
+        {
+            string selected = Core.DohServers.NormalizeUri(_settings.DohServer);
+            if (selected.Length == 0) selected = Core.DohServers.Recommended();
+
+            List<object> items = new List<object>();
+
+            foreach (Core.DohServer server in Core.DohServers.All())
+            {
+                items.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "uri", server.Uri },
+                    { "title", server.Title },
+                    { "byIp", server.ByIp },
+                    { "selected", string.Equals(server.Uri, selected, StringComparison.OrdinalIgnoreCase) }
+                });
+            }
+
+            string userText = "";
+            try { userText = Core.DohServers.UserText(); } catch { }
+
+            _form.Bridge.Send(WebBridge.Msg("doh",
+                "ok", true,
+                "items", items,
+                "selected", selected,
+                "userText", userText,
+                "userFile", Core.DohServers.UserFile,
+                "upstream", _localDns.Upstream,
+                "template", Core.BrowserDoh.Template,
+                "report", report ?? ""));
+        }
+
         /// <summary>Состояние Secure DNS по браузерам — для карточки на экране «Диагностика».</summary>
         private void SendBrowserDoh()
         {
@@ -4919,7 +5042,8 @@ namespace AutoZapret.App
             {
                 Profiles = compat.Profiles,
                 Seconds = 0,            // до остановки кнопкой
-                DryRun = false
+                DryRun = false,
+                FakeSwap = _settings.OwnFakeSwap
             };
 
             return StartOwnCore(options, strategy.Id, strategy.Name);
@@ -5193,12 +5317,20 @@ namespace AutoZapret.App
             // Включаются по умолчанию — это не отдельный режим, а уточнение
             // уже выбранной техники: для «остального» остаётся ровно она.
             bool useProfiles = Json.GetBool(msg, "profiles", true);
+            bool fakeSwap = Json.GetBool(msg, "fakeswap", _settings.OwnFakeSwap);
+
+            if (fakeSwap != _settings.OwnFakeSwap)
+            {
+                _settings.OwnFakeSwap = fakeSwap;
+                _settings.Save();
+            }
 
             Zapret.Own.OwnEngineOptions options = new Zapret.Own.OwnEngineOptions
             {
                 Technique = technique,
                 Seconds = seconds,
                 DryRun = Json.GetBool(msg, "dry", false),
+                FakeSwap = fakeSwap,
                 // Списки читаем только когда они реально нужны: 33 000 подсетей
                 // строятся заметное время, а в режиме проверки техники они
                 // наоборот мешают — надо видеть весь трафик.

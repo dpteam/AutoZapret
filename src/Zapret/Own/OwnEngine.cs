@@ -74,6 +74,17 @@ namespace AutoZapret.Zapret.Own
         /// и сделаем переключатель, а не заранее.
         /// </summary>
         public bool BlockDpiReset = true;
+
+        /// <summary>
+        /// Экспериментально: менять QUIC-фейк на каждый новый поток.
+        ///
+        /// Зачем: DPI/TSPU может запомнить один и тот же подставной QUIC Initial
+        /// и начать пропускать его как «знакомый». Для QUIC у нас уже есть
+        /// библиотека из сотен валидных `quic_initial_*.bin`; движок берёт
+        /// следующий файл по кругу при каждом новом потоке, без перезапуска и
+        /// без разрыва соединений. Для STUN/DTLS поведение прежнее.
+        /// </summary>
+        public bool FakeSwap = true;
     }
 
     /// <summary>Что движок сделал — для лога и отчёта.</summary>
@@ -118,6 +129,19 @@ namespace AutoZapret.Zapret.Own
     {
         private readonly OwnEngineOptions _options;
         private readonly OwnEngineStats _stats = new OwnEngineStats();
+
+        // ---- смена QUIC-фейка (экспериментально, см. OwnEngineOptions.FakeSwap)
+        private sealed class FakeItem
+        {
+            public byte[] Data;
+            public string Source;
+            public string FullPath;
+        }
+
+        private readonly object _quicPoolGate = new object();
+        private List<FakeItem> _quicFakePool;
+        private HashSet<string> _quicFakePaths;
+        private int _quicFakeIndex = -1;
 
         public OwnEngine(OwnEngineOptions options)
         {
@@ -1057,8 +1081,19 @@ namespace AutoZapret.Zapret.Own
 
             // `fake` для UDP — это поддельный payload, а не «сдвиг seq»:
             // в UDP его нет. `udplen` — игра с полем длины.
+            //
+            // Для QUIC при включённой смене фейка подставляем следующий
+            // валидный quic_initial_*.bin из библиотеки (или сгенерированный
+            // QUIC Initial, если библиотеки нет). STUN/DTLS не трогаем.
+            byte[] fakeOverride = null;
+            string fakeSource = "";
+
+            if (_options.FakeSwap && technique.Kind == Technique.Fake && quic)
+                fakeOverride = NextQuicFake(technique.FakeFile, out fakeSource);
+
             string error;
-            List<Desync.Outgoing> outgoing = Desync.BuildUdp(udp, technique, out error);
+            List<Desync.Outgoing> outgoing = Desync.BuildUdp(udp, technique,
+                fakeOverride, fakeSource, out error);
 
             if (outgoing.Count == 0)
             {
@@ -1117,6 +1152,120 @@ namespace AutoZapret.Zapret.Own
             // каждую копию, пока не кончался бюджет. Со стороны: «показ экрана
             // не подключается», «голос хандрит».
             return false;
+        }
+
+        /// <summary>
+        /// Следующий QUIC-фейк из пула. Пул строится один раз: все валидные
+        /// quic_initial_*.bin из библиотеки (assets/fakes + engine/bin) плюс
+        /// профильный файл, если он не попал в библиотеку. Если библиотеки нет
+        /// (сборка без assets), генерируем несколько QUIC Initial — этого
+        /// достаточно, чтобы смена работала и в selftest/на чистом клоне.
+        /// </summary>
+        internal byte[] NextQuicFake(string preferredFile, out string source)
+        {
+            source = "";
+
+            lock (_quicPoolGate)
+            {
+                if (_quicFakePool == null)
+                {
+                    _quicFakePool = new List<FakeItem>();
+                    _quicFakePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    try
+                    {
+                        Payloads.PayloadLibrary library = Payloads.PayloadLibrary.Shared();
+
+                        foreach (Payloads.Payload payload in library.ByKind(Payloads.PayloadKind.QuicInitial))
+                        {
+                            AddQuicFake(payload.FullPath, "библиотека: " + payload.File);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("OWN", "пул QUIC-фейков не собран: " + ex.Message);
+                    }
+
+                    // Профильный файл мог быть сгенерирован уже после сканирования
+                    // библиотеки; добавляем его отдельно, если он валидный QUIC.
+                    AddQuicFake(preferredFile, null);
+
+                    if (_quicFakePool.Count == 0)
+                    {
+                        for (int i = 0; i < 8; i++)
+                        {
+                            Payloads.GeneratedFake generated = Payloads.FakeGenerator.QuicInitial();
+
+                            if (generated != null && generated.Valid && generated.Data != null)
+                            {
+                                _quicFakePool.Add(new FakeItem
+                                {
+                                    Data = generated.Data,
+                                    Source = "сгенерирован #" + (i + 1),
+                                    FullPath = ""
+                                });
+                            }
+                        }
+                    }
+
+                    Log.Info("OWN", "пул QUIC-фейков: " + _quicFakePool.Count + " шт.");
+                }
+                else if (!string.IsNullOrEmpty(preferredFile))
+                {
+                    AddQuicFake(preferredFile, null);
+                }
+
+                if (_quicFakePool.Count == 0) return null;
+
+                _quicFakeIndex = (_quicFakeIndex + 1) % _quicFakePool.Count;
+                FakeItem item = _quicFakePool[_quicFakeIndex];
+                source = item.Source;
+
+                // Не засоряем журнал на каждом потоке: показываем смену в
+                // первых 20 потоках и дальше каждую сотню.
+                int seen = _stats.ClientHellos;
+
+                if (seen <= 20 || seen % 100 == 0 || _quicFakePool.Count == 1)
+                {
+                    Log.Info("OWN", "QUIC-фейк " + (_quicFakeIndex + 1) + "/" + _quicFakePool.Count +
+                                    ": " + item.Source);
+                }
+
+                return item.Data;
+            }
+        }
+
+        private void AddQuicFake(string path, string label)
+        {
+            if (string.IsNullOrEmpty(path) || _quicFakePaths.Contains(path)) return;
+            if (!System.IO.File.Exists(path)) return;
+
+            try
+            {
+                byte[] data = System.IO.File.ReadAllBytes(path);
+
+                string reason;
+                if (Payloads.PayloadValidator.DetectKind(data, out reason) != Payloads.PayloadKind.QuicInitial)
+                    return;
+
+                // Совсем огромные файлы не нужны: фейк должен быть одним
+                // QUIC Initial, а не чем-то на сотни килобайт.
+                if (data.Length > 8192) return;
+
+                _quicFakePaths.Add(path);
+                _quicFakePool.Add(new FakeItem
+                {
+                    Data = data,
+                    Source = string.IsNullOrEmpty(label)
+                        ? "файл " + System.IO.Path.GetFileName(path)
+                        : label,
+                    FullPath = path
+                });
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("OWN", "QUIC-фейк " + path + ": " + ex.Message);
+            }
         }
 
         private bool Send(IntPtr handle, IntPtr addressPtr, byte[] data, int length)
