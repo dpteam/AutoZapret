@@ -8322,6 +8322,43 @@ namespace AutoZapret.App
             Check("off: пакетов нет",
                 AutoZapret.Zapret.Own.Desync.Build(tcp, off, out error).Count == 0, "ok");
 
+            // ---- uppersni: меняется только регистр имени в SNI, размер и seq те же
+            byte[] upperSource = SynthTlsPacketWithSni(400, 0x22113344, "www.example.com");
+            AutoZapret.Zapret.Own.TcpPacket upperTcp =
+                AutoZapret.Zapret.Own.TcpPacket.Parse(upperSource, upperSource.Length);
+            AutoZapret.Zapret.Own.TechniqueOptions upper =
+                new AutoZapret.Zapret.Own.TechniqueOptions
+                {
+                    Kind = AutoZapret.Zapret.Own.Technique.SniUpper
+                };
+            System.Collections.Generic.List<AutoZapret.Zapret.Own.Desync.Outgoing> upperParts =
+                AutoZapret.Zapret.Own.Desync.Build(upperTcp, upper, out error);
+
+            Check("uppersni: один пакет", upperParts.Count == 1, upperParts.Count + " шт.");
+
+            if (upperParts.Count == 1 && upperTcp != null)
+            {
+                AutoZapret.Zapret.Own.TcpPacket changed =
+                    AutoZapret.Zapret.Own.TcpPacket.Parse(upperParts[0].Data, upperParts[0].Length);
+                string changedSni = changed == null ? "" : AutoZapret.Payloads.PayloadValidator.ExtractSni(
+                    changed.PayloadCopy(), AutoZapret.Payloads.PayloadKind.TlsClientHello);
+                string originalSni = AutoZapret.Payloads.PayloadValidator.ExtractSni(
+                    upperTcp.PayloadCopy(), AutoZapret.Payloads.PayloadKind.TlsClientHello);
+
+                Check("uppersni: SNI в верхнем регистре", changedSni == "WWW.EXAMPLE.COM", changedSni);
+                Check("uppersni: размер и seq не изменились",
+                    changed != null && changed.PayloadLength == upperTcp.PayloadLength &&
+                    changed.Seq == upperTcp.Seq, changed == null ? "?" : changed.PayloadLength + " байт");
+                Check("uppersni: сумма верна",
+                    changed != null && AutoZapret.Zapret.Own.TcpPacket.VerifyIpChecksum(upperParts[0].Data, upperParts[0].Length) &&
+                    AutoZapret.Zapret.Own.TcpPacket.VerifyTcpChecksum(upperParts[0].Data, changed.TcpOffset,
+                        upperParts[0].Length - changed.TcpOffset), "ok");
+                Check("uppersni: исходный пакет не изменён", originalSni == "www.example.com", originalSni);
+            }
+
+            Check("uppersni: без SNI пакет не трогается",
+                AutoZapret.Zapret.Own.Desync.Build(tcp, upper, out error).Count == 0 && error.Length > 0, error);
+
             // ---- не ClientHello: пакет не наш, техника не применяется
             byte[] notTls = SynthTlsPacket(600, 0x11223344);
             notTls[40] = 0x17;   // application data вместо handshake

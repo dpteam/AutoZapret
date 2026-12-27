@@ -39,7 +39,17 @@ namespace AutoZapret.Zapret.Own
         WindowSize = 9,
 
         /// <summary>Изменить длину UDP в заголовке: DPI ошибается с разбором QUIC.</summary>
-        UdpLen = 10
+        UdpLen = 10,
+
+        /// <summary>
+        /// Перевести имя сайта в SNI в верхний регистр (тот же размер).
+        ///
+        /// Часть DPI сравнивает SNI с учётом регистра, а TLS-серверы обычно
+        /// принимают имя в любом регистре. В отличие от MITM-прокси это правка
+        /// одного и того же ClientHello без установки сертификата и без
+        /// расшифровки трафика.
+        /// </summary>
+        SniUpper = 11
     }
 
     /// <summary>
@@ -132,6 +142,7 @@ namespace AutoZapret.Zapret.Own
                 case Technique.Oob: return prefix + "oob";
                 case Technique.WindowSize: return prefix + "wsize";
                 case Technique.UdpLen: return "udplen";
+                case Technique.SniUpper: return prefix + "uppersni";
                 case Technique.Fake:
                     return prefix + "fake seq=" + FakeSeqOffset + " x" + Repeats + fooling;
                 case Technique.FakeSplit:
@@ -387,6 +398,45 @@ namespace AutoZapret.Zapret.Own
 
                     result.Add(new Outgoing { Data = tiny, Length = winLen, Note = "окно 1" });
                     result.Add(Segment(tcp, 0, tcp.PayloadLength, 0, "настоящий"));
+                    break;
+                }
+
+                case Technique.SniUpper:
+                {
+                    int sniOffset, sniLength;
+                    if (!TryFindSni(tcp, out sniOffset, out sniLength))
+                    {
+                        error = "SNI не найден";
+                        break;
+                    }
+
+                    byte[] payload = tcp.PayloadCopy();
+                    bool changed = false;
+
+                    for (int i = 0; i < sniLength; i++)
+                    {
+                        byte b = payload[sniOffset + i];
+                        if (b >= (byte)'a' && b <= (byte)'z')
+                        {
+                            payload[sniOffset + i] = (byte)(b - 32);
+                            changed = true;
+                        }
+                    }
+
+                    if (!changed)
+                    {
+                        error = "SNI уже заглавными";
+                        break;
+                    }
+
+                    int modifiedLength;
+                    byte[] modified = tcp.BuildWithPayload(payload, 0, out modifiedLength);
+                    result.Add(new Outgoing
+                    {
+                        Data = modified,
+                        Length = modifiedLength,
+                        Note = "SNI заглавными"
+                    });
                     break;
                 }
             }
@@ -683,52 +733,79 @@ namespace AutoZapret.Zapret.Own
         /// </summary>
         public static int FindSniOffset(TcpPacket tcp)
         {
-            if (tcp == null || !tcp.HasPayload) return -1;
+            int offset, length;
+            return TryFindSni(tcp, out offset, out length) ? offset : -1;
+        }
+
+        /// <summary>
+        /// Найти границы имени в SNI: позиция относительно payload и длина.
+        ///
+        /// У разбора проверяются все длины, чтобы битый пакет не превратился
+        /// в правку соседних байтов. false — это не ClientHello с SNI либо
+        /// структура повреждена; техника тогда ничего не делает.
+        /// </summary>
+        public static bool TryFindSni(TcpPacket tcp, out int offset, out int length)
+        {
+            offset = -1;
+            length = 0;
+
+            if (tcp == null || !tcp.HasPayload) return false;
 
             byte[] data = tcp.Buffer;
             int start = tcp.PayloadOffset;
-            int length = tcp.PayloadLength;
+            int total = tcp.PayloadLength;
 
-            if (data == null || length < 43) return -1;
+            if (data == null || total < 43) return false;
 
             try
             {
-                int pos = start + 5 + 4;              // record header + handshake header
+                int end = start + total;
+                int pos = start + 5;                  // record header
+                if (pos + 4 > end || data[pos] != 0x01) return false;
+
+                pos += 4;                             // handshake type + length
                 pos += 2 + 32;                        // version + random
 
                 int sessionLen = data[pos];
-                pos += 1 + sessionLen;
+                pos += 1;
+                if (pos + sessionLen + 2 > end) return false;
+                pos += sessionLen;
 
                 int cipherLen = (data[pos] << 8) | data[pos + 1];
-                pos += 2 + cipherLen;
+                pos += 2;
+                if (pos + cipherLen + 1 > end) return false;
+                pos += cipherLen;
 
                 int compLen = data[pos];
-                pos += 1 + compLen;
+                pos += 1;
+                if (pos + compLen + 2 > end) return false;
+                pos += compLen;
 
                 int extTotal = (data[pos] << 8) | data[pos + 1];
                 pos += 2;
+                int extensionsEnd = Math.Min(pos + extTotal, end);
 
-                int end = Math.Min(pos + extTotal, start + length);
-
-                while (pos + 4 <= end)
+                while (pos + 4 <= extensionsEnd)
                 {
                     int extType = (data[pos] << 8) | data[pos + 1];
                     int extLen = (data[pos + 2] << 8) | data[pos + 3];
                     pos += 4;
+                    if (pos + extLen > extensionsEnd) return false;
 
-                    if (extType == 0x0000 && pos + extLen <= start + length)
+                    if (extType == 0x0000)
                     {
-                        int p = pos + 2;
-                        if (p + 3 > start + length) return -1;
+                        // server_name: list_len(2), type(1), name_len(2), name
+                        if (extLen < 5) return false;
+                        int listLen = (data[pos] << 8) | data[pos + 1];
+                        if (listLen < 3 || 2 + listLen > extLen) return false;
 
-                        int nameLen = (data[p + 1] << 8) | data[p + 2];
-                        p += 3;
+                        int type = data[pos + 2];
+                        int nameLen = (data[pos + 3] << 8) | data[pos + 4];
+                        if (type != 0 || nameLen == 0 || 5 + nameLen > extLen) return false;
 
-                        if (p + nameLen > start + length) return -1;
-
-                        // позиция относительно начала payload — именно её
-                        // понимает BuildSegment
-                        return p - start;
+                        offset = pos + 5 - start;
+                        length = nameLen;
+                        return true;
                     }
 
                     pos += extLen;
@@ -736,7 +813,7 @@ namespace AutoZapret.Zapret.Own
             }
             catch { }
 
-            return -1;
+            return false;
         }
 
         /// <summary>Позиция разреза внутри payload. 0 и весь payload бессмысленны:

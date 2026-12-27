@@ -74,6 +74,7 @@ namespace AutoZapret.Diag
             list.Add(new KeyValuePair<string, Technique>("oob", Technique.Oob));
             list.Add(new KeyValuePair<string, Technique>("wsize", Technique.WindowSize));
             list.Add(new KeyValuePair<string, Technique>("udplen", Technique.UdpLen));
+            list.Add(new KeyValuePair<string, Technique>("uppersni", Technique.SniUpper));
 
             return list;
         }
@@ -92,6 +93,7 @@ namespace AutoZapret.Diag
                 case Technique.Oob: return "oob";
                 case Technique.WindowSize: return "wsize";
                 case Technique.UdpLen: return "udplen";
+                case Technique.SniUpper: return "uppersni";
                 default: return kind.ToString().ToLowerInvariant();
             }
         }

@@ -906,7 +906,7 @@ namespace AutoZapret.Diag
                     continue;
                 }
 
-                // --tech split|multisplit|fake|fakedsplit
+                // --tech split|multisplit|fake|fakedsplit|uppersni
                 if (string.Equals(a, "--tech", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
                     string name = args[i + 1].Trim().ToLowerInvariant();
@@ -918,6 +918,7 @@ namespace AutoZapret.Diag
                     else if (name == "oob") options.Technique.Kind = AutoZapret.Zapret.Own.Technique.Oob;
                     else if (name == "wsize") options.Technique.Kind = AutoZapret.Zapret.Own.Technique.WindowSize;
                     else if (name == "udplen") options.Technique.Kind = AutoZapret.Zapret.Own.Technique.UdpLen;
+                    else if (name == "uppersni") options.Technique.Kind = AutoZapret.Zapret.Own.Technique.SniUpper;
                     else if (name == "fake") options.Technique.Kind = AutoZapret.Zapret.Own.Technique.Fake;
                     else if (name == "fakedsplit") options.Technique.Kind = AutoZapret.Zapret.Own.Technique.FakeSplit;
                     else if (name == "off") options.Technique.Kind = AutoZapret.Zapret.Own.Technique.Off;
