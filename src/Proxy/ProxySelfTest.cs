@@ -27,8 +27,16 @@ namespace AutoZapret.Proxy
             try
             {
                 var watch = System.Diagnostics.Stopwatch.StartNew();
+                var liveAddress = IPAddress.Loopback;
+                if (live != null && !string.IsNullOrEmpty(live.Host))
+                {
+                    IPAddress parsed;
+                    if (IPAddress.TryParse(live.Host, out parsed)) liveAddress = parsed;
+                    if (liveAddress.Equals(IPAddress.Any)) liveAddress = IPAddress.Loopback;
+                    else if (liveAddress.Equals(IPAddress.IPv6Any)) liveAddress = IPAddress.IPv6Loopback;
+                }
                 string error = live == null ? TelegramRoundtrip.Temporary(dc, relay, cfProxy, token: token)
-                    : TelegramRoundtrip.Check(live.Port, secret, dc, token, IPAddress.Parse(live.Host));
+                    : TelegramRoundtrip.Check(live.Port, secret, dc, token, liveAddress);
                 var step = new Step {
                     Name = live == null ? "Временный прокси → Telegram" : "Прокси на порту " + live.Port + " → Telegram",
                     Roundtrip = true, Ok = error == null,

@@ -140,9 +140,44 @@ function run() {
     deliver({type:'error',action:'engine-download',message:'ошибка скачивания'});
     assert(!app.disabled && !engine.disabled && !download.disabled, 'ошибка скачивания');
     el('btn-secret-show').click(); deliver({type:'proxy.secret',value:'demo'});
-    assert(el('set-proxy-secret').textContent === 'demo', 'показ секрета');
+    assert(el('set-proxy-secret').value === 'demo' && el('set-proxy-secret').type === 'text', 'показ секрета');
     document.querySelector('[data-screen=home]').click(); deliver({type:'proxy.secret',value:'late'});
-    assert(el('set-proxy-secret').textContent === '••••••••', 'секрет при уходе с экрана');
+    assert(el('set-proxy-secret').value === '' && el('set-proxy-secret').type === 'password', 'секрет при уходе с экрана');
+
+    // ручной ключ и свободный порт для Telegram-прокси
+    el('set-proxy-secret').value = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    el('btn-secret-apply').click();
+    assert(sent('secret.set').length === 1 && sent('secret.set')[0].value === 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'ручной секрет');
+    deliver({type:'proxy.secretResult',ok:true,value:'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'});
+    assert(el('set-proxy-secret').value === '', 'поле секрета очищено после сохранения');
+    el('btn-proxy-free-port').click();
+    assert(sent('proxy.freePort').length === 1, 'поиск свободного порта');
+    deliver({type:'proxy.freePortResult',ok:true,port:1444,host:'127.0.0.1'});
+    assert(el('set-proxy-port').value === '1444', 'порт применён');
+    const hostField = el('set-proxy-host');
+    hostField.value = '0.0.0.0'; hostField.dispatchEvent(new Event('input'));
+    assert(el('proxy-host-warn').style.display !== 'none', 'предупреждение о доступности из сети');
+    hostField.value = '127.0.0.1'; hostField.dispatchEvent(new Event('input'));
+    assert(el('proxy-host-warn').style.display === 'none', 'предупреждение скрыто для localhost');
+
+    // выбор стратегий для перебора галочками: категория, подкатегория, список id
+    deliver({type:'diag.targets',engine:'v1',strategies:3,customStrategies:0,own:false,count:4,usable:4,
+      items:[
+        {id:'flowseal.general',name:'general',targets:['youtube','discord','games'],group:'flowseal',custom:false},
+        {id:'stressozz.Yv01',name:'Yv01',targets:['youtube'],group:'stressozz',custom:false},
+        {id:'youtube.quic-fake',name:'YouTube QUIC (fake)',targets:['youtube'],group:'youtube',custom:false}
+      ]});
+    assert(el('diag-test-groups').querySelectorAll('input[data-strategy]').length === 3, 'галочки стратегий');
+    assert(el('diag-test-selected-hint').textContent.includes('3 из 3'), 'выбрано всё');
+    const groupCheck = el('diag-test-groups').querySelector('input[data-group="stressozz"]');
+    groupCheck.checked = false;
+    groupCheck.dispatchEvent(new Event('change', {bubbles:true}));
+    assert(el('diag-test-selected-hint').textContent.includes('2 из 3'), 'снятие категории');
+    el('btn-diag-test').click();
+    const testMsg = sent('diag.test').at(-1);
+    assert(testMsg && Array.isArray(testMsg.ids) && testMsg.ids.length === 2 && testMsg.ids.indexOf('stressozz.Yv01') < 0, 'выбор галочек уходит списком');
+    deliver({type:'diag.test',items:[],summary:'ok',cancelled:false});
+
     deliver({...state,protection:'on',activeStrategy:'General',activeStrategyId:'general',activeEngineKind:'v1',uptimeSec:162,proxyRunning:true});
     assert(el('connection-card').scrollWidth <= el('connection-card').clientWidth, 'горизонтальное переполнение главной');
     assert(document.querySelector('.content').scrollWidth <= document.querySelector('.content').clientWidth, 'горизонтальная прокрутка главной');

@@ -786,6 +786,78 @@ namespace AutoZapret.Zapret
             return ordered;
         }
 
+        /// <summary>
+        /// Перебор только выбранных стратегий (галочки в интерфейсе).
+        ///
+        /// Порядок тот же, что у SweepOrder: свои первыми, дальше каталог.
+        /// Неизвестные и чужие для движка id молча пропускаются — список мог
+        /// устареть, пока человек отмечал галочки, а падать из-за этого нельзя.
+        /// </summary>
+        public List<Strategy> SweepSelection(string engine, IList<string> ids)
+        {
+            EnsureStrategies();
+
+            HashSet<string> wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (ids != null)
+                foreach (string id in ids)
+                    if (!string.IsNullOrWhiteSpace(id)) wanted.Add(id.Trim());
+
+            List<Strategy> result = new List<Strategy>();
+            if (wanted.Count == 0) return result;
+
+            List<Strategy> pool = _store.ByEngine(engine);
+
+            foreach (Strategy s in pool) if (s.Custom && wanted.Contains(s.Id)) result.Add(s);
+            foreach (Strategy s in pool) if (!s.Custom && wanted.Contains(s.Id)) result.Add(s);
+
+            return result;
+        }
+
+        /// <summary>
+        /// Семейство стратегии для группировки в выборе для перебора.
+        ///
+        /// Правило живёт здесь, а не в JS: по нему строится дерево галочек,
+        /// и расхождение «в списке одна группа, в переборе другая» искать
+        /// было бы негде. Префикс id — это источник набора (flowseal, stressozz…).
+        /// </summary>
+        public static string StrategyGroupKey(Strategy s)
+        {
+            if (s == null) return "other";
+            if (s.Custom) return "custom";
+
+            string id = s.Id ?? "";
+            int dot = id.IndexOf('.');
+            string prefix = dot > 0 ? id.Substring(0, dot).ToLowerInvariant() : "";
+
+            switch (prefix)
+            {
+                case "flowseal": return "flowseal";
+                case "stressozz": return "stressozz";
+                case "mods": return "mods";
+                case "ganwo": return "ganwo";
+                case "youtube": return "youtube";
+                case "zapret2": return "zapret2";
+                case "zapret": return "zapret";
+                default: return "other";
+            }
+        }
+
+        public static string StrategyGroupTitle(string key)
+        {
+            switch (key)
+            {
+                case "custom": return "Свои стратегии";
+                case "flowseal": return "Flowseal (zapret 1)";
+                case "stressozz": return "StressOzz";
+                case "mods": return "Zapret-Mods";
+                case "ganwo": return "DNS GANWO";
+                case "youtube": return "YouTube QUIC";
+                case "zapret2": return "Flowseal (zapret 2)";
+                case "zapret": return "Zapret";
+                default: return "Прочие";
+            }
+        }
+
         public List<Dictionary<string, object>> DescribeStrategies(string engine = null)
         {
             EnsureStrategies();
@@ -800,6 +872,8 @@ namespace AutoZapret.Zapret
                 List<object> targets = new List<object>();
                 foreach (string t in s.Targets) targets.Add(t);
 
+                string group = StrategyGroupKey(s);
+
                 result.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "id", s.Id },
@@ -809,7 +883,9 @@ namespace AutoZapret.Zapret
                     { "recommended", s.Recommended },
                     { "targets", targets },
                     { "profiles", (long)s.Profiles.Count },
-                    { "custom", s.Custom }
+                    { "custom", s.Custom },
+                    { "group", group },
+                    { "groupTitle", StrategyGroupTitle(group) }
                 });
             }
             return result;

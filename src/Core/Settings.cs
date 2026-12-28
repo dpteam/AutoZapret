@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Net;
 using System.Text;
 
 namespace AutoZapret.Core
@@ -598,7 +599,7 @@ namespace AutoZapret.Core
             // руками не должен попасть в HttpClient, поэтому нормализуем.
             DohServer = DohServers.NormalizeUri(DohServer);
 
-            if (string.IsNullOrWhiteSpace(ProxyHost)) ProxyHost = "127.0.0.1";
+            ProxyHost = NormalizeHost(ProxyHost);
             if (ProxyPort < 1 || ProxyPort > 65535) ProxyPort = 1443;
             ProxySecret = NormalizeSecret(ProxySecret);
             if (ProxySecret.Length == 0) ProxySecret = NewSecret();
@@ -690,6 +691,39 @@ namespace AutoZapret.Core
         }
 
         /// <summary>
+        /// Адрес прослушивания прокси: пусто или мусор — 127.0.0.1.
+        ///
+        /// Принимаем IP-литерал (в том числе 0.0.0.0 и ::) и localhost:
+        /// TcpListener умеет слушать только адрес, а не имя, поэтому имя
+        /// резолвить в настройках нельзя. Скобки IPv6 [::1] снимаем.
+        /// </summary>
+        public static string NormalizeHost(string value)
+        {
+            string host = (value ?? "").Trim();
+            if (host.Length == 0) return "127.0.0.1";
+
+            if (host.Length > 2 && host[0] == '[' && host[host.Length - 1] == ']')
+                host = host.Substring(1, host.Length - 2);
+
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+                return "127.0.0.1";
+
+            IPAddress parsed;
+            if (!IPAddress.TryParse(host, out parsed)) return "127.0.0.1";
+
+            return parsed.ToString();
+        }
+
+        /// <summary>Адрес, по которому локальный клиент дотягивается до прокси.</summary>
+        public static string ProxyClientHost(string host)
+        {
+            string value = NormalizeHost(host);
+            if (value == "0.0.0.0") return "127.0.0.1";
+            if (value == "::") return "::1";
+            return value;
+        }
+
+        /// <summary>
         /// 16 случайных байт в hex = 32 символа. Ровно столько требует MTProto-прокси.
         /// Префикс dd хранится отдельно, в ссылке tg://proxy.
         /// </summary>
@@ -729,7 +763,7 @@ namespace AutoZapret.Core
         /// <summary>Ссылка для Telegram. Всегда dd-префикс: обычная обфускация без Fake-TLS.</summary>
         public string BuildProxyLink(int? listeningPort = null)
         {
-            string host = ProxyHost == "0.0.0.0" ? "127.0.0.1" : ProxyHost;
+            string host = ProxyClientHost(ProxyHost);
             return "tg://proxy?server=" + host + "&port=" + (listeningPort ?? ProxyPort).ToString(CultureInfo.InvariantCulture) +
                    "&secret=dd" + ProxySecret;
         }

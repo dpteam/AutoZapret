@@ -726,6 +726,5 @@ jobs:
             checksums.txt
           generate_release_notes: true
           draft: false
-          # Пока проект до 1.0.0, каждый релиз помечается пререлизом: обещать
-          # «стабильно» на 0.x нельзя. На 1.0.0 флаг снимается.
-          prerelease: true
+          # Обычный релиз (не prerelease): с 0.6.1 выпуски считаются стабильными.
+          prerelease: false

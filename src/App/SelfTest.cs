@@ -188,6 +188,9 @@ namespace AutoZapret.App
                 Section("счёт стратегий");
                 TestStrategyScoring();
 
+                Section("выбор стратегий галочками");
+                TestSweepSelection();
+
                 Section("сниффер трафика");
                 TestSniffResult();
 
@@ -653,6 +656,35 @@ namespace AutoZapret.App
             string url = link.BuildProxyLink();
             Check("ссылка tg://proxy", url == "tg://proxy?server=127.0.0.1&port=1443&secret=dd" + new string('a', 32), "порт 1443");
             Check("Telegram: ссылка использует работающий порт до перезапуска", link.BuildProxyLink(15443).Contains("&port=15443&") && link.ProxyPort == 1443, "порт 15443");
+
+            // адрес прослушивания: 0.0.0.0 — доступ из сети, в ссылке всё равно
+            // 127.0.0.1 (локальный клиент не ходит на 0.0.0.0), а свой IP
+            // попадает в ссылку как есть. Мусор не должен ломать запуск.
+            Settings hostAny = new Settings { ProxyHost = "0.0.0.0", ProxyPort = 1443, ProxySecret = new string('b', 32) };
+            Check("адрес 0.0.0.0: ссылка на 127.0.0.1",
+                hostAny.BuildProxyLink().Contains("server=127.0.0.1&"),
+                hostAny.BuildProxyLink());
+            Check("адрес 0.0.0.0 сохраняется в настройках",
+                hostAny.ProxyHost == "0.0.0.0", hostAny.ProxyHost);
+            Settings hostLan = new Settings { ProxyHost = " 192.168.1.50 ", ProxyPort = 1443, ProxySecret = new string('c', 32) };
+            hostLan.Normalize();
+            Check("свой IP нормализован и попал в ссылку",
+                hostLan.ProxyHost == "192.168.1.50" && hostLan.BuildProxyLink().Contains("server=192.168.1.50&"),
+                hostLan.BuildProxyLink());
+            Settings hostBad = new Settings { ProxyHost = "не адрес", ProxyPort = 1443, ProxySecret = new string('d', 32) };
+            hostBad.Normalize();
+            Check("неверный адрес прослушивания откатывается на 127.0.0.1",
+                hostBad.ProxyHost == "127.0.0.1", hostBad.ProxyHost);
+            Check("IPv6 и localhost нормализуются",
+                Settings.NormalizeHost("[::1]") == "::1" && Settings.NormalizeHost("localhost") == "127.0.0.1",
+                Settings.NormalizeHost("[::1]") + " / " + Settings.NormalizeHost("localhost"));
+
+            // Подбор свободного порта для прокси: пробует реальным bind, поэтому
+            // отсеивает и зарезервированные Windows порты, которых нет в netstat.
+            int freePort = AutoZapret.Proxy.TgProxyServer.FindFreePort("127.0.0.1", 0);
+            Check("свободный порт для прокси найден",
+                freePort >= 1024 && freePort <= 65535,
+                freePort.ToString(CultureInfo.InvariantCulture));
 
             // ---- миграция игрового фильтра: агрессивный default не должен остаться
             //      у старых установок (перехват всего трафика рвёт соединения)
@@ -7192,6 +7224,72 @@ namespace AutoZapret.App
 
             preset.Processes.AddRange(processes);
             return preset;
+        }
+
+        /// <summary>
+        /// Выбор стратегий для перебора галочками: в списке должны быть ВСЕ
+        /// стратегии движка, а выбранные id — дойти до тестера в понятном
+        /// порядке (свои первыми), без чужих и несуществующих.
+        /// </summary>
+        private static void TestSweepSelection()
+        {
+            try
+            {
+                using (AutoZapret.Zapret.ZapretService svc = new AutoZapret.Zapret.ZapretService())
+                {
+                    svc.EnsureStrategies();
+
+                    List<AutoZapret.Zapret.Strategy> allV1 = svc.Strategies.ByEngine("v1");
+                    List<Dictionary<string, object>> described = svc.DescribeStrategies("v1");
+
+                    Check("галочки: список v1 содержит все стратегии",
+                        described.Count == allV1.Count && described.Count >= 150,
+                        described.Count + " из " + allV1.Count);
+
+                    bool allGrouped = true;
+                    foreach (Dictionary<string, object> item in described)
+                        if (!item.ContainsKey("group") || string.IsNullOrEmpty(item["group"] as string)) allGrouped = false;
+
+                    Check("галочки: у каждой стратегии есть группа", allGrouped, allGrouped ? "ok" : "без группы");
+
+                    List<string> allIds = new List<string>();
+                    foreach (AutoZapret.Zapret.Strategy s in allV1) allIds.Add(s.Id);
+
+                    List<AutoZapret.Zapret.Strategy> selectedAll = svc.SweepSelection("v1", allIds);
+                    Check("галочки: выбор всех = все стратегии",
+                        selectedAll.Count == allV1.Count, selectedAll.Count + " из " + allV1.Count);
+
+                    AutoZapret.Zapret.Strategy yv = svc.Strategies.Find("stressozz.Yv01");
+                    AutoZapret.Zapret.Strategy gen = svc.Strategies.Find("flowseal.general");
+
+                    if (yv != null && gen != null)
+                    {
+                        List<AutoZapret.Zapret.Strategy> two = svc.SweepSelection("v1",
+                            new List<string> { yv.Id, "нет-такой", gen.Id });
+                        Check("галочки: выбранные проверяются, чужие пропущены",
+                            two.Count == 2 && two.Exists(s => s.Id == yv.Id) && two.Exists(s => s.Id == gen.Id),
+                            two.Count + " шт.");
+                    }
+
+                    Check("галочки: пустой выбор = пусто",
+                        svc.SweepSelection("v1", new List<string>()).Count == 0, "ok");
+
+                    Check("галочки: группы по семействам",
+                        AutoZapret.Zapret.ZapretService.StrategyGroupKey(svc.Strategies.Find("flowseal.general")) == "flowseal" &&
+                        AutoZapret.Zapret.ZapretService.StrategyGroupKey(svc.Strategies.Find("ganwo.dns-ganwo-general-alt0v1")) == "ganwo" &&
+                        AutoZapret.Zapret.ZapretService.StrategyGroupKey(svc.Strategies.Find("youtube.quic-fake")) == "youtube",
+                        "flowseal/ganwo/youtube");
+
+                    List<Dictionary<string, object>> v2 = svc.DescribeStrategies("v2");
+                    Check("галочки: список v2 содержит все стратегии v2",
+                        v2.Count == svc.Strategies.ByEngine("v2").Count && v2.Count >= 20,
+                        v2.Count + " шт.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Check("галочки: без исключения", false, ex.Message);
+            }
         }
 
         private static void TestStrategyScoring()

@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <!--
     AutoZapret для Linux.
@@ -31,9 +31,9 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
 
-    <Version>0.6.0</Version>
-    <FileVersion>0.6.0.0</FileVersion>
-    <AssemblyVersion>0.6.0.0</AssemblyVersion>
+    <Version>0.6.1</Version>
+    <FileVersion>0.6.1.0</FileVersion>
+    <AssemblyVersion>0.6.1.0</AssemblyVersion>
   </PropertyGroup>
 
   <ItemGroup>

@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <!--
     AutoZapret - .NET 9 / x64 / WinForms-хост + WebView2 UI.
@@ -41,9 +41,9 @@
     <ApplicationIcon>assets\AutoZapret.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
-    <Version>0.6.0</Version>
-    <FileVersion>0.6.0.0</FileVersion>
-    <AssemblyVersion>0.6.0.0</AssemblyVersion>
+    <Version>0.6.1</Version>
+    <FileVersion>0.6.1.0</FileVersion>
+    <AssemblyVersion>0.6.1.0</AssemblyVersion>
     <Product>AutoZapret</Product>
     <Company>DPT</Company>
     <Copyright>MIT. Обёртка над zapret (bol-van), конфиги Flowseal.</Copyright>

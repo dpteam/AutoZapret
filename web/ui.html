@@ -569,19 +569,13 @@
         <div class="row">
           <div>
             <div class="row-label">Перебрать стратегии</div>
-            <div class="row-hint">Проверяются только заблокированные цели <span class="dim">· 2–5 min</span></div>
+            <div class="row-hint">Отметьте галочками, какие стратегии проверять. Проверяются только заблокированные цели <span class="dim">· 2–5 min</span></div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
             <select id="diag-test-engine" title="Каким движком проверять стратегии">
               <option value="" selected>движок как в настройках</option>
               <option value="v1">winws (zapret 1)</option>
               <option value="v2">winws2 (zapret 2, lua)</option>
-            </select>
-            <select id="diag-test-count">
-              <option value="5">5 стратегий</option>
-              <option value="10">10 стратегий</option>
-              <option value="25">25 стратегий</option>
-              <option value="0" selected>все</option>
             </select>
             <button class="btn primary diag-run-btn" id="btn-diag-test">Подобрать</button>
             <button class="btn diag-run-btn" id="btn-diag-explain" title="Запустить выбранную стратегию с отладочным выводом winws">Объяснить выбранную</button>
@@ -592,6 +586,21 @@
           наборы стратегий, и рабочая на одном может не работать на другом.
           «Объяснить» запускает одну стратегию с отладочным выводом winws и показывает,
           что он сделал с соединениями. Полезно, когда все стратегии дают нули
+        </div>
+
+        <div style="margin-top:12px">
+          <div class="row" style="align-items:flex-start">
+            <div>
+              <div class="row-label">Какие стратегии проверять</div>
+              <div class="row-hint" id="diag-test-selected-hint">Загружаю список стратегий…</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input id="diag-test-search" type="search" placeholder="Поиск по названию или ID" aria-label="Поиск стратегии для проверки" autocomplete="off">
+              <button class="btn" id="btn-diag-test-all" type="button">Все</button>
+              <button class="btn" id="btn-diag-test-none" type="button">Снять все</button>
+            </div>
+          </div>
+          <div id="diag-test-groups" class="strategy-picker" role="group" aria-label="Стратегии для проверки"></div>
         </div>
         <div id="diag-explain-result" style="display:none;margin-top:12px">
           <div class="row-hint mono" id="diag-explain-summary"></div>
@@ -1373,18 +1382,35 @@
 
         <div class="row">
           <div>
-            <div class="row-label">Порт</div>
-            <div class="row-hint">Локальный порт прослушивания</div>
+            <div class="row-label">Адрес прослушивания</div>
+            <div class="row-hint">127.0.0.1 — только этот компьютер, 0.0.0.0 — вся локальная сеть, или IP этого компьютера</div>
+            <div class="row-hint diag-warn" id="proxy-host-warn" style="display:none">
+              Будет доступен всей локальной сети: любой в ней со ссылкой и секретом сможет подключиться к прокси
+            </div>
           </div>
-          <input type="number" id="set-proxy-port" min="1" max="65535" value="1443">
+          <input type="text" id="set-proxy-host" placeholder="127.0.0.1" spellcheck="false" autocomplete="off" aria-label="Адрес прослушивания Telegram-прокси" style="width:150px">
         </div>
 
         <div class="row">
           <div>
-            <div class="row-label">Секрет</div>
-            <div class="row-hint mono" id="set-proxy-secret">••••••••</div>
+            <div class="row-label">Порт</div>
+            <div class="row-hint">Локальный порт прослушивания. Если Windows его зарезервировала (в netstat пусто, а запуск не идёт) — нажмите «Свободный»</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="number" id="set-proxy-port" min="1" max="65535" value="1443" style="width:90px">
+            <button class="btn" id="btn-proxy-free-port" title="Найти свободный порт и применить">Свободный</button>
+          </div>
+        </div>
+
+        <div class="row" style="align-items:flex-start">
+          <div>
+            <div class="row-label">Секрет (ключ)</div>
+            <div class="row-hint">32 hex-символа (16 байт). Входит в ссылку — после смены старые ссылки перестанут работать</div>
+            <div class="row-hint" id="proxy-secret-status"></div>
           </div>
           <div class="secret-actions">
+            <input type="password" id="set-proxy-secret" placeholder="••••••••" spellcheck="false" autocomplete="off" aria-label="Секрет Telegram-прокси" style="width:170px">
+            <button class="btn" id="btn-secret-apply" title="Сохранить введённый ключ">Применить</button>
             <button class="btn" id="btn-secret-show" aria-pressed="false">Показать</button>
             <button class="btn" id="btn-secret-regen">Новый</button>
           </div>

@@ -401,6 +401,7 @@
             send("diag.state");
             send("own.state");
             send("own.compat");
+            send("diag.targets", { engine: diagTestEngineKey() });
         }
 
         // скорость сети нужна только на главной: опрос раз в секунду
@@ -796,8 +797,11 @@
         setSelect("set-engine", s.engineKind);
         if (pendingSettings.autoStart === undefined) setSwitch("set-auto-start", s.autoStartProtect);
         if (s.platform === "linux") {
-            ["proxy-toggle", "btn-proxy-test", "btn-secret-show", "btn-proxy-copy", "btn-proxy-open", "btn-secret-regen", "set-cf-proxy"].forEach(function (id) {
-                document.getElementById(id).disabled = true;
+            ["proxy-toggle", "btn-proxy-test", "btn-secret-show", "btn-secret-regen", "set-cf-proxy",
+             "btn-secret-apply", "btn-proxy-free-port", "set-proxy-host", "set-proxy-secret",
+             "btn-proxy-copy", "btn-proxy-open"].forEach(function (id) {
+                var linuxEl = document.getElementById(id);
+                if (linuxEl) linuxEl.disabled = true;
             });
             text("proxy-status-line", t("На Linux недоступно"));
         }
@@ -822,6 +826,11 @@
         }
         setSelect("set-game-filter", s.gameFilter);
         setSelect("set-ipset-mode", s.ipsetMode);
+        var hostEl = document.getElementById("set-proxy-host");
+        if (hostEl && pendingSettings.proxyHost === undefined && document.activeElement !== hostEl)
+            hostEl.value = s.proxyHost || "127.0.0.1";
+        applyProxyHostWarning();
+
         var portEl = document.getElementById("set-proxy-port");
         if (portEl && pendingSettings.proxyPort === undefined && document.activeElement !== portEl) portEl.value = s.proxyPort;
         if (pendingSettings.cfProxy === undefined) setSwitch("set-cf-proxy", s.cfProxy);
@@ -864,7 +873,7 @@
 
         // Цели проверки: переключатель + сколько доменов реально проверятся.
         setSwitch("diag-own-targets", s.probeOwnList === true);
-        send("diag.targets");
+        send("diag.targets", { engine: diagTestEngineKey() });
 
         // Пороги автопилота. Значение пишем и в value, и не трогаем, если
         // человек как раз редактирует поле (иначе ввод затирается каждым
@@ -1865,6 +1874,12 @@
     // отрисовки, а translateDom переводит только текстовые узлы разметки.
     var strategySections = [];
 
+    // Выбор стратегий для перебора галочками: список приходит из C# для
+    // выбранного движка (diag.targets), здесь только отметки.
+    var diagStrategies = { engine: "", items: [], selected: {}, loaded: false };
+    var diagStrategyFilter = "";
+    var diagPickerBusy = false;
+
     // ------------------------------------------------------------ служба
 
     function bindService() {
@@ -2147,6 +2162,57 @@
             });
         }
 
+        var hostField = document.getElementById("set-proxy-host");
+        if (hostField) {
+            hostField.addEventListener("input", applyProxyHostWarning);
+            hostField.addEventListener("change", function () {
+                var value = hostField.value.trim() || "127.0.0.1";
+
+                if (!validProxyHost(value)) {
+                    showToast(t("Введите IP-адрес, например 127.0.0.1 или 0.0.0.0"));
+                    hostField.value = state.proxyHost || "127.0.0.1";
+                    applyProxyHostWarning();
+                    return;
+                }
+
+                hostField.value = value;
+                applyProxyHostWarning();
+                queueSave({ proxyHost: value });
+            });
+        }
+
+        var freePort = document.getElementById("btn-proxy-free-port");
+        if (freePort) freePort.addEventListener("click", function () {
+            var hostValue = hostField ? hostField.value.trim() : "";
+            var portValue = port ? parseInt(port.value, 10) : NaN;
+
+            busyBtn("btn-proxy-free-port", t("Ищу…"), 10000);
+            send("proxy.freePort", {
+                host: hostValue || state.proxyHost || "127.0.0.1",
+                from: isNaN(portValue) ? (state.proxyPort || 1443) : portValue
+            });
+        });
+
+        var secretInput = document.getElementById("set-proxy-secret");
+
+        function applySecretInput() {
+            if (!secretInput) return;
+
+            var value = secretInput.value.trim();
+            if (!value) {
+                showToast(t("Введите секрет из 32 hex-символов"));
+                return;
+            }
+
+            send("secret.set", { value: value });
+        }
+
+        var secretApply = document.getElementById("btn-secret-apply");
+        if (secretApply) secretApply.addEventListener("click", applySecretInput);
+        if (secretInput) secretInput.addEventListener("keydown", function (ev) {
+            if (ev.key === "Enter") applySecretInput();
+        });
+
         var relay = document.getElementById("set-proxy-relay");
         if (relay) relay.addEventListener("change", function () {
             // пробелы и переводы строк — почти всегда «скопировал с хвостом»
@@ -2256,13 +2322,53 @@
         });
     }
 
+    function validProxyHost(value) {
+        var host = (value || "").trim();
+        if (!host) return false;
+        if (host.toLowerCase() === "localhost") return true;
+
+        if (host.length > 2 && host[0] === "[" && host[host.length - 1] === "]")
+            host = host.substring(1, host.length - 1);
+
+        var ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (ipv4) {
+            for (var i = 1; i <= 4; i++) {
+                if (parseInt(ipv4[i], 10) > 255) return false;
+            }
+            return true;
+        }
+
+        return host.indexOf(":") >= 0 && /^[0-9a-fA-F:.]+$/.test(host);
+    }
+
+    function applyProxyHostWarning() {
+        var box = document.getElementById("proxy-host-warn");
+        if (!box) return;
+
+        var el = document.getElementById("set-proxy-host");
+        var host = el ? el.value.trim() : (state.proxyHost || "127.0.0.1");
+        var local = host === "" || host === "127.0.0.1" || host === "localhost" ||
+                    host === "::1" || host === "[::1]";
+
+        box.style.display = local ? "none" : "";
+    }
+
     var secretTimer = null;
     function hideSecret() {
         clearTimeout(secretTimer);
-        text("set-proxy-secret", "••••••••");
+
+        var input = document.getElementById("set-proxy-secret");
+        if (input) {
+            input.type = "password";
+            input.value = "";
+            input.placeholder = "••••••••";
+        }
+
         var reveal = document.getElementById("btn-secret-show");
-        reveal.setAttribute("aria-pressed", "false");
-        reveal.textContent = t("Показать");
+        if (reveal) {
+            reveal.setAttribute("aria-pressed", "false");
+            reveal.textContent = t("Показать");
+        }
     }
 
     function bindSwitch(id, field) {
@@ -2345,9 +2451,15 @@
 
         var test = document.getElementById("btn-diag-test");
         if (test) test.addEventListener("click", function () {
-            // 0 = «все»: пустой выбор означает именно это, а не «пять».
-            var raw = document.getElementById("diag-test-count").value;
-            var count = raw === "0" ? 0 : (parseInt(raw, 10) || 5);
+            if (diagSelectedCount() === 0) {
+                showToast(t("Отметьте хотя бы одну стратегию"));
+                return;
+            }
+
+            var ids = [];
+            for (var i = 0; i < diagStrategies.items.length; i++) {
+                if (diagStrategies.selected[diagStrategies.items[i].id]) ids.push(diagStrategies.items[i].id);
+            }
 
             // Пустая строка — «как в настройках»: не навязываем движок тому,
             // кто его уже выбрал осознанно.
@@ -2355,10 +2467,65 @@
             var engine = engineSel ? engineSel.value : "";
 
             test.disabled = true;
-            test.textContent = "Идёт перебор…";
+            test.textContent = t("Идёт перебор…");
             document.getElementById("diag-test-progress").style.display = "";
             document.getElementById("diag-test-result").style.display = "none";
-            send("diag.test", { count: count, engine: engine });
+            send("diag.test", { ids: ids, engine: engine });
+        });
+
+        var testEngine = document.getElementById("diag-test-engine");
+        if (testEngine) testEngine.addEventListener("change", function () {
+            diagStrategies.loaded = false;
+            renderDiagPicker();
+            send("diag.targets", { engine: diagTestEngineKey() });
+        });
+
+        var testSearch = document.getElementById("diag-test-search");
+        if (testSearch) testSearch.addEventListener("input", function () {
+            diagStrategyFilter = testSearch.value;
+            renderDiagPicker();
+        });
+
+        var testAll = document.getElementById("btn-diag-test-all");
+        if (testAll) testAll.addEventListener("click", function () {
+            diagStrategies.items.forEach(function (item) { diagStrategies.selected[item.id] = true; });
+            syncDiagPickerStates();
+            updateDiagSelectedHint();
+            updateDiagTestButton();
+        });
+
+        var testNone = document.getElementById("btn-diag-test-none");
+        if (testNone) testNone.addEventListener("click", function () {
+            diagStrategies.selected = {};
+            syncDiagPickerStates();
+            updateDiagSelectedHint();
+            updateDiagTestButton();
+        });
+
+        var testGroups = document.getElementById("diag-test-groups");
+        if (testGroups) testGroups.addEventListener("change", function (ev) {
+            var target = ev.target;
+            if (!target || target.type !== "checkbox") return;
+
+            var id = target.getAttribute("data-strategy");
+            if (id) {
+                if (target.checked) diagStrategies.selected[id] = true;
+                else delete diagStrategies.selected[id];
+            } else {
+                var groupKey = target.getAttribute("data-group");
+                var purpose = target.getAttribute("data-purpose");
+                var checked = target.checked;
+                diagStrategies.items.forEach(function (item) {
+                    if ((item.group || "other") !== groupKey) return;
+                    if (purpose && strategyPurpose(item) !== purpose) return;
+                    if (checked) diagStrategies.selected[item.id] = true;
+                    else delete diagStrategies.selected[item.id];
+                });
+            }
+
+            syncDiagPickerStates();
+            updateDiagSelectedHint();
+            updateDiagTestButton();
         });
 
         // Цели для проверки: свои домены или встроенный набор.
@@ -2376,7 +2543,7 @@
 
             // Спрашиваем заново: число доменов и предупреждения считает C#,
             // и после переключения они другие.
-            send("diag.targets");
+            send("diag.targets", { engine: diagTestEngineKey() });
         });
 
         var netcap = document.getElementById("btn-diag-netcap");
@@ -2859,22 +3026,289 @@
      * мы здесь второй раз — цифра в подсказке разошлась бы с тем, что реально
      * проверяется.
      */
-    function renderDiagTargets(msg) {
-        var hint = document.getElementById("diag-own-targets-hint");
+    function diagTestEngineKey() {
+        var sel = document.getElementById("diag-test-engine");
+        var raw = sel ? sel.value : "";
+        if (raw === "v2") return "v2";
+        if (raw === "v1") return "v1";
+        return state.engineKind === "v2" ? "v2" : "v1";
+    }
 
-        // Сколько стратегий есть — в подпись пункта «все», иначе слово «все»
-        // ничего не значит: у одного движка 141, у другого 22.
-        var select = document.getElementById("diag-test-count");
+    /** К какой узкой цели относится стратегия — то же правило, что у sectionOf. */
+    function strategyPurpose(item) {
+        var targets = (item && item.targets) || [];
+        var has = function (name) { return targets.indexOf(name) >= 0; };
 
-        if (select && msg.strategies > 0) {
-            for (var i = 0; i < select.options.length; i++) {
-                if (select.options[i].value !== "0") continue;
+        if (has("games") || has("general")) return "general";
+        if (has("youtube") || has("video")) return "video";
+        if (has("discord")) return "discord";
+        return "general";
+    }
 
-                select.options[i].textContent = "все (" + msg.strategies +
-                    (msg.customStrategies > 0 ? ", своих " + msg.customStrategies : "") + ")";
-            }
+    function strategyGroupTitle(key) {
+        if (key === "custom") return t("Свои стратегии");
+        if (key === "flowseal") return "Flowseal (zapret 1)";
+        if (key === "stressozz") return "StressOzz";
+        if (key === "mods") return "Zapret-Mods";
+        if (key === "ganwo") return "DNS GANWO";
+        if (key === "youtube") return "YouTube QUIC";
+        if (key === "zapret2") return "Flowseal (zapret 2)";
+        if (key === "zapret") return "Zapret";
+        return t("Прочие");
+    }
+
+    function strategyPurposeTitle(purpose) {
+        if (purpose === "video") return t("YouTube и видео");
+        if (purpose === "discord") return t("Discord");
+        return t("Общий обход");
+    }
+
+    function diagSelectedCount() {
+        var data = diagStrategies;
+        var count = 0;
+        for (var i = 0; i < data.items.length; i++) {
+            if (data.selected[data.items[i].id]) count++;
+        }
+        return count;
+    }
+
+    function updateDiagSelectedHint() {
+        var hint = document.getElementById("diag-test-selected-hint");
+        if (!hint) return;
+
+        var data = diagStrategies;
+        var total = data.items.length;
+        var selected = diagSelectedCount();
+
+        if (!data.loaded) {
+            hint.textContent = t("Загружаю список стратегий…");
+            hint.className = "row-hint";
+            return;
         }
 
+        if (total === 0) {
+            hint.textContent = t("Для этого движка нет стратегий");
+            hint.className = "row-hint diag-warn";
+            return;
+        }
+
+        hint.className = "row-hint" + (selected === 0 ? " diag-warn" : "");
+        hint.textContent = selected === 0
+            ? tf("Ничего не выбрано — отметьте хотя бы одну стратегию (всего {0})", total)
+            : tf("Выбрано: {0} из {1} · движок {2}", selected, total, data.engine === "v2" ? "zapret 2" : "zapret 1");
+    }
+
+    function updateDiagTestButton() {
+        var btn = document.getElementById("btn-diag-test");
+        if (!btn || diagPickerBusy) return;
+        btn.disabled = diagSelectedCount() === 0;
+    }
+
+    function syncDiagPickerStates() {
+        var box = document.getElementById("diag-test-groups");
+        if (!box) return;
+
+        var checks = box.querySelectorAll('input[type="checkbox"]');
+        for (var i = 0; i < checks.length; i++) {
+            var check = checks[i];
+            var id = check.getAttribute("data-strategy");
+
+            if (id) {
+                check.checked = !!diagStrategies.selected[id];
+                continue;
+            }
+
+            var groupKey = check.getAttribute("data-group");
+            var purpose = check.getAttribute("data-purpose");
+            var total = 0;
+            var on = 0;
+
+            for (var j = 0; j < diagStrategies.items.length; j++) {
+                var item = diagStrategies.items[j];
+                if ((item.group || "other") !== groupKey) continue;
+                if (purpose && strategyPurpose(item) !== purpose) continue;
+                total++;
+                if (diagStrategies.selected[item.id]) on++;
+            }
+
+            check.checked = total > 0 && on === total;
+            check.indeterminate = on > 0 && on < total;
+        }
+    }
+
+    function renderDiagPicker() {
+        var box = document.getElementById("diag-test-groups");
+        if (!box) return;
+        box.innerHTML = "";
+
+        var data = diagStrategies;
+        var query = (diagStrategyFilter || "").trim().toLowerCase();
+
+        if (!data.loaded) {
+            var loading = document.createElement("div");
+            loading.className = "strategy-empty";
+            loading.textContent = t("Загружаю список стратегий…");
+            box.appendChild(loading);
+            updateDiagSelectedHint();
+            updateDiagTestButton();
+            return;
+        }
+
+        var items = data.items.filter(function (item) {
+            if (!query) return true;
+            return [item.name, item.id, item.note, (item.targets || []).join(" ")]
+                .join(" ").toLowerCase().indexOf(query) >= 0;
+        });
+
+        if (items.length === 0) {
+            var empty = document.createElement("div");
+            empty.className = "strategy-empty";
+            empty.textContent = t("Нет совпадений");
+            box.appendChild(empty);
+            updateDiagSelectedHint();
+            updateDiagTestButton();
+            return;
+        }
+
+        var groupOrder = ["custom", "flowseal", "stressozz", "mods", "ganwo", "youtube", "zapret2", "zapret", "other"];
+        var groups = {};
+
+        items.forEach(function (item) {
+            var key = item.group || "other";
+            if (!groups[key]) groups[key] = { key: key, items: [] };
+            groups[key].items.push(item);
+        });
+
+        var orderedKeys = groupOrder.slice();
+        Object.keys(groups).forEach(function (key) {
+            if (orderedKeys.indexOf(key) < 0) orderedKeys.push(key);
+        });
+
+        orderedKeys.forEach(function (key) {
+            var group = groups[key];
+            if (!group) return;
+
+            var groupBox = document.createElement("div");
+            groupBox.className = "strategy-group";
+
+            var head = document.createElement("label");
+            head.className = "strategy-group-head";
+
+            var groupCheck = document.createElement("input");
+            groupCheck.type = "checkbox";
+            groupCheck.setAttribute("data-group", key);
+            head.appendChild(groupCheck);
+
+            var title = document.createElement("span");
+            title.textContent = strategyGroupTitle(key);
+            head.appendChild(title);
+
+            var count = document.createElement("span");
+            count.className = "strategy-group-count";
+            count.textContent = String(group.items.length);
+            head.appendChild(count);
+
+            groupBox.appendChild(head);
+
+            var byPurpose = { video: [], discord: [], general: [] };
+            group.items.forEach(function (item) {
+                var p = strategyPurpose(item);
+                if (!byPurpose[p]) byPurpose[p] = [];
+                byPurpose[p].push(item);
+            });
+
+            ["video", "discord", "general"].forEach(function (purpose) {
+                var subItems = byPurpose[purpose];
+                if (!subItems || subItems.length === 0) return;
+
+                var sub = document.createElement("div");
+                sub.className = "strategy-sub";
+
+                var subHead = document.createElement("label");
+                subHead.className = "strategy-sub-head";
+
+                var subCheck = document.createElement("input");
+                subCheck.type = "checkbox";
+                subCheck.setAttribute("data-group", key);
+                subCheck.setAttribute("data-purpose", purpose);
+                subHead.appendChild(subCheck);
+
+                var subTitle = document.createElement("span");
+                subTitle.textContent = strategyPurposeTitle(purpose);
+                subHead.appendChild(subTitle);
+
+                var subCount = document.createElement("span");
+                subCount.className = "strategy-group-count";
+                subCount.textContent = String(subItems.length);
+                subHead.appendChild(subCount);
+
+                sub.appendChild(subHead);
+
+                var list = document.createElement("div");
+                list.className = "strategy-items";
+
+                subItems.forEach(function (item) {
+                    var label = document.createElement("label");
+                    label.className = "strategy-item";
+                    label.title = item.note || item.id;
+
+                    var check = document.createElement("input");
+                    check.type = "checkbox";
+                    check.setAttribute("data-strategy", item.id);
+                    label.appendChild(check);
+
+                    var name = document.createElement("span");
+                    name.textContent = (item.recommended ? "★ " : "") + item.name;
+                    if (item.custom) name.className = "strategy-custom";
+                    label.appendChild(name);
+
+                    list.appendChild(label);
+                });
+
+                sub.appendChild(list);
+                groupBox.appendChild(sub);
+            });
+
+            box.appendChild(groupBox);
+        });
+
+        syncDiagPickerStates();
+        updateDiagSelectedHint();
+        updateDiagTestButton();
+    }
+
+    function renderDiagTargets(msg) {
+        // Список стратегий для галочек приходит тем же сообщением. Сверяем
+        // движок: ответ на смену выбора мог прийти уже после переключения,
+        // и чужой список заменил бы отмеченные галочки.
+        if (msg && msg.items && typeof msg.engine === "string" && msg.engine === diagTestEngineKey()) {
+            var data = diagStrategies;
+            var incoming = msg.items || [];
+            var same = data.loaded && data.engine === msg.engine && data.items.length === incoming.length;
+
+            if (same) {
+                for (var k = 0; k < incoming.length; k++) {
+                    if (data.items[k].id !== incoming[k].id) { same = false; break; }
+                }
+            }
+
+            data.engine = msg.engine;
+            data.items = incoming;
+            data.loaded = true;
+
+            if (!same) {
+                data.selected = {};
+                data.items.forEach(function (item) { data.selected[item.id] = true; });
+            } else {
+                data.items.forEach(function (item) {
+                    if (data.selected[item.id] === undefined) data.selected[item.id] = true;
+                });
+            }
+
+            renderDiagPicker();
+        }
+
+        var hint = document.getElementById("diag-own-targets-hint");
         if (!hint) return;
 
         if (!msg.own) {
@@ -2917,10 +3351,14 @@
 
         if (running) text("diag-run-title", "Идёт проверка: " + (title || ""));
 
+        diagPickerBusy = !!running;
+
         diagRunIds.forEach(function (id) {
             var b = document.getElementById(id);
             if (b) b.disabled = !!running;
         });
+
+        if (!running) updateDiagTestButton();
 
         var cancel = document.getElementById("btn-diag-cancel");
         if (cancel) {
@@ -3398,7 +3836,8 @@
 
     function renderTestResult(msg) {
         var btn = document.getElementById("btn-diag-test");
-        if (btn) { btn.disabled = false; btn.textContent = "Подобрать"; }
+        diagPickerBusy = false;
+        if (btn) { btn.textContent = t("Подобрать"); updateDiagTestButton(); }
 
         document.getElementById("diag-test-progress").style.display = "none";
         var box = document.getElementById("diag-test-result");
@@ -4899,8 +5338,6 @@
         document.getElementById("proxy-toggle").disabled = !!msg.busy;
         text("proxy-state", t(running ? "включён" : "выключен"));
         document.getElementById("proxy-status-line").className = "row-hint" + (running ? " diag-ok" : "");
-        document.getElementById("proxy-port-note").textContent = running && msg.configuredPort && msg.configuredPort !== msg.port ?
-            tf("Порт {0} применится после перезапуска прокси. Ссылка использует текущий порт.", msg.configuredPort) : "";
 
         text("proxy-status-line", msg.statusLine || (running ? "работает" : "выключен"));
         text("proxy-address", (msg.host || "127.0.0.1") + ":" + (msg.port || 1443));
@@ -4908,6 +5345,17 @@
         text("proxy-total", msg.total || 0);
         text("proxy-failed", msg.failed || 0);
         text("proxy-rejected", msg.rejected || 0);
+
+        // Сменили адрес или порт, пока прокси работает: говорим, что новая
+        // пара применится после перезапуска (обычно ядро уже перезапускает
+        // само, но при занятом порте показывает ошибку и старую пару).
+        var portChanged = running && msg.configuredPort && msg.configuredPort !== msg.port;
+        var hostChanged = running && msg.configuredHost && msg.host && msg.configuredHost !== msg.host;
+        document.getElementById("proxy-port-note").textContent = (portChanged || hostChanged)
+            ? tf("Будет применено после перезапуска прокси: {0}:{1}",
+                 msg.configuredHost || msg.host || "127.0.0.1",
+                 msg.configuredPort || msg.port || 1443)
+            : "";
 
         // Подсказка важнее счётчика: «отказов 2» ничего не говорит,
         // а «ссылка устарела» — говорит всё.
@@ -5868,9 +6316,51 @@
                 break;
 
             case "proxy.secret":
-                if (document.getElementById("btn-secret-show").getAttribute("aria-pressed") === "true")
-                    text("set-proxy-secret", msg.value || "—");
+                if (document.getElementById("btn-secret-show").getAttribute("aria-pressed") === "true") {
+                    var secretEl = document.getElementById("set-proxy-secret");
+                    if (secretEl) {
+                        secretEl.type = "text";
+                        secretEl.value = msg.value || "";
+                    }
+                }
                 break;
+
+            case "proxy.secretResult":
+            {
+                var secretStatus = document.getElementById("proxy-secret-status");
+                if (msg.ok) {
+                    hideSecret();
+                    if (secretStatus) {
+                        secretStatus.textContent = t("Секрет обновлён");
+                        secretStatus.className = "row-hint diag-ok";
+                    }
+                    showToast(msg.regenerated ? t("Новый секрет сгенерирован") : t("Секрет сохранён"));
+                } else {
+                    if (secretStatus) {
+                        secretStatus.textContent = msg.error || t("Не удалось изменить секрет");
+                        secretStatus.className = "row-hint diag-bad";
+                    }
+                    showToast(msg.error || t("Не удалось изменить секрет"));
+                }
+                break;
+            }
+
+            case "proxy.freePortResult":
+            {
+                idleBtn("btn-proxy-free-port");
+                if (msg.ok) {
+                    var freePortEl = document.getElementById("set-proxy-port");
+                    if (freePortEl) freePortEl.value = msg.port;
+                    var freeHostEl = document.getElementById("set-proxy-host");
+                    if (freeHostEl && msg.host && document.activeElement !== freeHostEl)
+                        freeHostEl.value = msg.host;
+                    applyProxyHostWarning();
+                    showToast(tf("Порт изменён на {0}", msg.port));
+                } else {
+                    showToast(msg.error || t("Не нашёл свободный порт"));
+                }
+                break;
+            }
 
             case "httpproxy":
                 renderHttpProxy(msg);

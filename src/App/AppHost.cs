@@ -848,29 +848,38 @@ namespace AutoZapret.App
             bridge.Register("secret.regenerate", msg =>
             {
                 _settings.ProxySecret = Settings.NewSecret();
-                _settings.Save();
+                ApplyProxySecretChange(null);
+                _form.Bridge.Send(WebBridge.Msg("proxy.secretResult",
+                    "ok", true,
+                    "regenerated", true,
+                    "value", ""));
+            });
 
-                // Работающий прокси обязан перейти на новый секрет СРАЗУ.
-                //
-                // Иначе получается худший вариант: в интерфейсе новая ссылка,
-                // а слушает прокси старый секрет. Человек копирует ссылку
-                // в Telegram, клиент приходит с новым секретом — и получает
-                // отказ «неизвестный proto tag», то есть «прокси сломался».
-                string error = _proxy.UpdateSecret(_settings.ProxySecret);
+            // Ручной ввод ключа: человек вставил свой 32-hex секрет (или
+            // поправил сгенерированный). Как и «Новый», сохраняем и сразу
+            // подменяем секрет у работающего прокси — иначе ссылка в Telegram
+            // и прокси разойдутся, и клиент получит «неизвестный proto tag».
+            bridge.Register("secret.set", msg =>
+            {
+                string raw = Json.GetString(msg, "value", "");
+                string normalized = Settings.NormalizeSecret(raw);
 
-                if (error != null)
+                if (normalized.Length != 32)
                 {
-                    Log.Warn("PROXY", "секрет не сменился на ходу: " + error);
-                }
-                else if (_proxy.IsRunning)
-                {
-                    _tray.Notify(AppInfo.Name,
-                        "Секрет изменён. Старая ссылка в Telegram больше не работает — добавьте прокси заново",
-                        ToolTipIcon.Info);
+                    _form.Bridge.Send(WebBridge.Msg("proxy.secretResult",
+                        "ok", false,
+                        "error", "Секрет должен быть 32 hex-символа (16 байт)"));
+                    return;
                 }
 
-                PushState();
-                SendProxyState();
+                _settings.ProxySecret = normalized;
+                string error = ApplyProxySecretChange(normalized);
+
+                _form.Bridge.Send(WebBridge.Msg("proxy.secretResult",
+                    "ok", error == null,
+                    "regenerated", false,
+                    "value", normalized,
+                    "error", error ?? ""));
             });
 
             // ---- диагностика
@@ -918,7 +927,21 @@ namespace AutoZapret.App
 
             bridge.Register("diag.test", msg =>
             {
-                int count = Json.GetInt(msg, "count", 5);
+                int count = Json.GetInt(msg, "count", 0);
+
+                // Выбор галочками: пришёл массив id — проверяем ровно его.
+                // Без массива (старый вызов/консоль) работает прежний лимит count.
+                List<string> selectedIds = null;
+                List<object> rawIds = Json.GetArray(msg, "ids");
+                if (rawIds != null)
+                {
+                    selectedIds = new List<string>();
+                    foreach (object item in rawIds)
+                    {
+                        string id = item as string;
+                        if (!string.IsNullOrWhiteSpace(id)) selectedIds.Add(id.Trim());
+                    }
+                }
 
                 // Движок для перебора: пусто — «как в настройках».
                 //
@@ -928,7 +951,7 @@ namespace AutoZapret.App
                 // настройках и запускать перебор заново.
                 string engine = Json.GetString(msg, "engine", "");
 
-                RunDiag("test", "подбор стратегий", ct => RunTestUi(count, engine, ct), true);
+                RunDiag("test", "подбор стратегий", ct => RunTestUi(selectedIds, count, engine, ct), true);
             });
 
             // Сколько целей будет проверяться и по какому списку.
@@ -946,15 +969,22 @@ namespace AutoZapret.App
 
                 foreach (ProbeTarget t in targets) names.Add(t.Name);
 
-                // Сколько стратегий вообще есть у текущего движка и сколько из
-                // них свои. Нужно интерфейсу: «все (141)» вместо «все», иначе
-                // человек не знает, что значит «все».
+                // Список стратегий для галочек — для ТОГО движка, которым
+                // собираемся перебирать (engine в запросе), а не для того,
+                // что выбран в настройках. Иначе при переключении на zapret 2
+                // в списке оставались бы 154 стратегии v1, которых движок v2
+                // не исполнит, и человек отмечал бы заведомо нерабочие.
+                string overrideKind = Json.GetString(msg, "engine", "");
+                string requestedKind = string.IsNullOrEmpty(overrideKind) ? _settings.EngineKind : overrideKind;
+                string engine = StrategyEngine(requestedKind);
+
                 _zapret.EnsureStrategies();
 
-                List<Strategy> pool = _zapret.Strategies.ByEngine(StrategyEngine(_settings.EngineKind));
+                List<Dictionary<string, object>> items = _zapret.DescribeStrategies(engine);
 
                 int custom = 0;
-                foreach (Strategy s in pool) if (s.Custom) custom++;
+                foreach (Dictionary<string, object> item in items)
+                    if (item.ContainsKey("custom") && item["custom"] is bool && (bool)item["custom"]) custom++;
 
                 _form.Bridge.Send(WebBridge.Msg("diag.targets",
                     "own", _settings.ProbeOwnList,
@@ -963,7 +993,9 @@ namespace AutoZapret.App
                     "max", (long)ProbeTargets.MaxOwn,
                     "note", note,
                     "names", names,
-                    "strategies", (long)pool.Count,
+                    "engine", engine,
+                    "items", items,
+                    "strategies", (long)items.Count,
                     "customStrategies", (long)custom));
             });
 
@@ -2290,6 +2322,51 @@ namespace AutoZapret.App
 
             // ---- прокси
             bridge.Register("proxy.state", msg => SendProxyState());
+
+            // Подобрать свободный порт рядом с текущим. Нужен, когда Windows
+            // зарезервировала порт (Hyper-V/WinNAT): в netstat пусто, а bind
+            // отвечает «Доступ запрещён». Пробуем реальным bind и сразу
+            // применяем (работающий прокси перезапускается на новом порту).
+            bridge.Register("proxy.freePort", msg =>
+            {
+                RunInBackground("proxy-free-port", () =>
+                {
+                    string host = Settings.NormalizeHost(
+                        Json.GetString(msg, "host", _settings.ProxyHost));
+                    int from = (int)Json.GetInt(msg, "from", _settings.ProxyPort);
+
+                    int port = TgProxyServer.FindFreePort(host, from);
+
+                    if (port <= 0)
+                    {
+                        if (!_exiting)
+                            _form.Bridge.Send(WebBridge.Msg("proxy.freePortResult",
+                                "ok", false,
+                                "error", "Не нашёл свободный порт в диапазоне 1024-65535"));
+                        return;
+                    }
+
+                    bool endpointChanged = port != _settings.ProxyPort || host != _settings.ProxyHost;
+                    bool wasRunning = _proxy.IsRunning;
+
+                    _settings.ProxyPort = port;
+                    _settings.ProxyHost = host;
+                    _settings.Save();
+
+                    if (endpointChanged && wasRunning) RestartProxyForEndpoint();
+
+                    if (!_exiting)
+                    {
+                        _form.Bridge.Send(WebBridge.Msg("proxy.freePortResult",
+                            "ok", true,
+                            "port", (long)port,
+                            "host", host));
+                        PushState();
+                        SendProxyState();
+                    }
+                });
+            });
+
             bridge.Register("proxy.toggle", msg =>
             {
                 if (Interlocked.CompareExchange(ref _proxyChanging, 1, 0) != 0) return;
@@ -2845,6 +2922,73 @@ namespace AutoZapret.App
 
         // ---------------------------------------------------------------- proxy
 
+        /// <summary>
+        /// Сохранить секрет и (если прокси запущен) подменить его на ходу.
+        /// Возвращает ошибку подмены или null. Чистая часть смены секрета:
+        /// вызывается и кнопкой «Новый», и ручным вводом ключа.
+        /// </summary>
+        private string ApplyProxySecretChange(string secretForLink)
+        {
+            _settings.Save();
+
+            string error = _proxy.UpdateSecret(_settings.ProxySecret);
+
+            if (error != null)
+            {
+                Log.Warn("PROXY", "секрет не сменился на ходу: " + error);
+            }
+            else if (_proxy.IsRunning)
+            {
+                _tray.Notify(AppInfo.Name,
+                    "Секрет изменён. Старая ссылка в Telegram больше не работает — добавьте прокси заново",
+                    ToolTipIcon.Info);
+
+                Log.Info("PROXY", "секрет изменён" + (secretForLink == null ? " (новый)" : " (введён вручную)"));
+            }
+
+            PushState();
+            SendProxyState();
+            return error;
+        }
+
+        /// <summary>
+        /// Перезапустить работающий прокси после смены адреса/порта.
+        ///
+        /// Менять настройки и ждать, пока человек сам выключит и включит
+        /// прокси, — тот самый случай «порт поменял, а не работает». Гасим и
+        /// поднимаем в фоне; при ошибке нового bind она остаётся в LastError
+        /// и видна в статусе прокси.
+        /// </summary>
+        private void RestartProxyForEndpoint()
+        {
+            if (Interlocked.CompareExchange(ref _proxyChanging, 1, 0) != 0) return;
+
+            RunInBackground("proxy-rebind", () =>
+            {
+                try
+                {
+                    if (_proxy.IsRunning || _proxy.State == ProxyState.Starting)
+                    {
+                        _proxy.Stop();
+                        // Сокет закрывается не мгновенно — без паузы новый bind
+                        // на тот же порт может ответить «уже занят» самому себе.
+                        Thread.Sleep(200);
+                    }
+
+                    if (!_exiting) StartProxy();
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _proxyChanging, 0);
+                    if (!_exiting)
+                    {
+                        SendProxyState();
+                        PushState();
+                    }
+                }
+            });
+        }
+
         private void StartProxy()
         {
             string error = _proxy.Start(_settings.ProxyHost, _settings.ProxyPort,
@@ -2886,6 +3030,7 @@ namespace AutoZapret.App
                 "busy", Volatile.Read(ref _proxyChanging) != 0 || _proxy.State == ProxyState.Starting || _proxy.State == ProxyState.Stopping,
                 "host", _proxy.IsRunning ? _proxy.Host : _settings.ProxyHost,
                 "port", (long)(_proxy.IsRunning ? _proxy.Port : _settings.ProxyPort),
+                "configuredHost", _settings.ProxyHost,
                 "configuredPort", (long)_settings.ProxyPort,
                 "statusLine", _proxy.StatusLine(),
                 "active", (long)_proxy.Stats.Active,
@@ -6857,7 +7002,7 @@ namespace AutoZapret.App
                 "summary", reason));
         }
 
-        private void RunTestUi(int count, string engineOverride, CancellationToken token)
+        private void RunTestUi(List<string> selectedIds, int count, string engineOverride, CancellationToken token)
         {
             // Подбор стратегий запускает winws для каждой стратегии — без прав
             // это падало сырым Win32Exception, и выглядело как «подбор сломан».
@@ -6950,10 +7095,33 @@ namespace AutoZapret.App
                 return;
             }
 
-            // Порядок: СНАЧАЛА свои, потом остальные (см. SweepOrder).
-            // count <= 0 — «все»: молча проверить 22 из 141 значит соврать
-            // про результат.
-            List<Strategy> ordered = _zapret.SweepOrder(engine, count);
+            // Выбор галочками: проверяем ровно отмеченные (свои первыми, как
+            // в SweepOrder). Без выбора — прежний лимит count (0 = все).
+            List<Strategy> ordered;
+
+            if (selectedIds != null)
+            {
+                if (selectedIds.Count == 0)
+                {
+                    AbortTest("не выбраны стратегии для проверки");
+                    return;
+                }
+
+                ordered = _zapret.SweepSelection(engine, selectedIds);
+
+                if (ordered.Count == 0)
+                {
+                    AbortTest("выбранные стратегии не найдены для движка " + engine);
+                    return;
+                }
+            }
+            else
+            {
+                // Порядок: СНАЧАЛА свои, потом остальные (см. SweepOrder).
+                // count <= 0 — «все»: молча проверить 22 из 141 значит соврать
+                // про результат.
+                ordered = _zapret.SweepOrder(engine, count);
+            }
 
             List<string> ids = new List<string>();
 
@@ -6970,6 +7138,9 @@ namespace AutoZapret.App
             int totalAvailable = all.Count;
             int customAvailable = 0;
             foreach (Strategy s in all) if (s.Custom) customAvailable++;
+
+            int customSelected = 0;
+            foreach (Strategy s in ordered) if (s.Custom) customSelected++;
 
             StrategyTester tester = new StrategyTester(_zapret, new ConnectivityProbe());
 
@@ -7103,11 +7274,10 @@ namespace AutoZapret.App
                 // читается как «проверено всё», и человек делает вывод о
                 // стратегиях, которых даже не запускали.
                 if (scores.Count < totalAvailable)
-                    summary += " (из " + totalAvailable + " доступных: поднять число в списке слева)";
+                    summary += " (проверено " + scores.Count + " из " + totalAvailable + " доступных)";
 
-                if (customAvailable > 0)
-                    summary += ". Своих стратегий проверено: " +
-                               Math.Min(scores.Count, customAvailable) + " из " + customAvailable;
+                if (customAvailable > 0 && customSelected > 0)
+                    summary += ". Своих в выборке: " + customSelected + " из " + customAvailable;
             }
 
             // Если ни одна стратегия не дала ни одной успешной пробы — это не
@@ -8077,9 +8247,14 @@ namespace AutoZapret.App
         private void ApplySettings(Dictionary<string, object> msg)
         {
             string oldFilter = _settings.GameFilter;
+            string oldProxyHost = _settings.ProxyHost;
+            int oldProxyPort = _settings.ProxyPort;
+
             _settings.GameFilter = Json.GetString(msg, "gameFilter", _settings.GameFilter);
             _settings.IpsetMode = Json.GetString(msg, "ipsetMode", _settings.IpsetMode);
             _settings.ProxyEnabled = Json.GetBool(msg, "proxyEnabled", _settings.ProxyEnabled);
+            if (msg.ContainsKey("proxyHost"))
+                _settings.ProxyHost = Settings.NormalizeHost(Json.GetString(msg, "proxyHost", _settings.ProxyHost));
             _settings.ProxyPort = Json.GetInt(msg, "proxyPort", _settings.ProxyPort);
             _settings.Theme = Json.GetString(msg, "theme", _settings.Theme);
             _settings.ProxyRelay = (Json.GetString(msg, "proxyRelay", _settings.ProxyRelay) ?? "").Trim();
@@ -8127,6 +8302,12 @@ namespace AutoZapret.App
             // Настройки могли изменить транспорт на ходу: прокси читает релей
             // на каждом соединении, поэтому перезапуск не нужен.
             _proxy.UpdateRelay(_settings.ProxyRelay, _settings.ProxyCfProxy);
+
+            // А вот адрес и порт на ходу не меняются — их слушает уже открытый
+            // TcpListener. Работающий прокси перезапускаем, чтобы «поменял
+            // порт» не значило «работает старый до перезапуска вручную».
+            bool proxyEndpointChanged = oldProxyHost != _settings.ProxyHost || oldProxyPort != _settings.ProxyPort;
+            if (proxyEndpointChanged && _proxy.IsRunning) RestartProxyForEndpoint();
 
             // То же со своими доменами CfProxy: пул читает их на каждом
             // соединении, и вписанный домен обязан начать работать без

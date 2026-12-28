@@ -219,7 +219,7 @@ namespace AutoZapret.Proxy
             }
             catch (SocketException ex)
             {
-                string message = ExplainBindError(ex);
+                string message = ExplainBindError(ex, address.ToString(), port);
                 Log.Error("PROXY", message);
                 SetState(ProxyState.Error, message);
                 return message;
@@ -232,19 +232,58 @@ namespace AutoZapret.Proxy
             }
         }
 
+        /// <summary>
+        /// Подобрать свободный порт для прослушивания рядом с текущим.
+        ///
+        /// Пробуем реальным bind, а не «netstat не показал»: Windows отдаёт
+        /// WSAEACCES на порт из зарезервированного диапазона Hyper-V/WinNAT,
+        /// и в netstat такого порта нет вовсе — по netstat он выглядит свободным,
+        /// а запуск падает с «Доступ запрещён». Bind отсеивает и это.
+        /// Возвращает 0, если свободного порта не нашлось.
+        /// </summary>
+        public static int FindFreePort(string host, int preferred)
+        {
+            IPAddress address;
+            if (!IPAddress.TryParse(string.IsNullOrEmpty(host) ? "127.0.0.1" : host, out address))
+                address = IPAddress.Loopback;
+
+            int start = preferred < 1024 || preferred > 65535 ? 1443 : preferred;
+            const int low = 1024;
+            const int count = 65535 - low + 1;
+
+            for (int offset = 1; offset <= count; offset++)
+            {
+                int candidate = low + ((start - low + offset) % count);
+
+                try
+                {
+                    TcpListener probe = new TcpListener(address, candidate);
+                    probe.Start();
+                    probe.Stop();
+                    return candidate;
+                }
+                catch (SocketException) { }
+                catch (Exception) { }
+            }
+
+            return 0;
+        }
+
         /// <summary>Понятное объяснение ошибки bind — иначе пользователь видит «10048».</summary>
-        private static string ExplainBindError(SocketException ex)
+        private static string ExplainBindError(SocketException ex, string host, int port)
         {
             switch (ex.SocketErrorCode)
             {
                 case SocketError.AddressAlreadyInUse:
-                    return "Порт уже занят. Закройте tg-ws-proxy/другой прокси или смените порт.";
+                    return "Порт " + port + " уже занят. Закройте tg-ws-proxy/другой прокси или нажмите «Свободный».";
                 case SocketError.AccessDenied:
-                    return "Доступ запрещён: порт занят системой, антивирусом или нужны права.";
+                    return "Доступ запрещён на " + host + ":" + port +
+                           ": порт зарезервирован системой (Hyper-V/WinNAT) или заблокирован антивирусом. " +
+                           "В netstat его не видно — нажмите «Свободный» или выберите другой порт.";
                 case SocketError.AddressNotAvailable:
-                    return "Такого адреса нет на этом компьютере.";
+                    return "Адрес " + host + " не принадлежит этому компьютеру.";
                 default:
-                    return "Не удалось занять порт: " + ex.SocketErrorCode;
+                    return "Не удалось занять порт " + port + ": " + ex.SocketErrorCode;
             }
         }
 
@@ -554,7 +593,7 @@ namespace AutoZapret.Proxy
                 {
                     if (fresh != null) { try { fresh.Stop(); } catch { } }
 
-                    error = ExplainBindError(ex);
+                    error = ExplainBindError(ex, host, port);
                 }
                 catch (Exception ex)
                 {

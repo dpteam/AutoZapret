@@ -1201,3 +1201,105 @@ textarea.list-input::placeholder { color: var(--text-dim); }
 body.simple [data-advanced] {
     display: none !important;
 }
+
+/* Выбор стратегий для перебора: дерево галочек «категория → подкатегория → стратегия».
+   Высота ограничена, чтобы кнопка «Подобрать» не уезжала за экран на 154 строках. */
+.strategy-picker {
+    max-height: 360px;
+    overflow-y: auto;
+    margin-top: 8px;
+    padding: 4px 6px 4px 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-light) transparent;
+}
+
+.strategy-picker::-webkit-scrollbar { width: 8px; }
+.strategy-picker::-webkit-scrollbar-thumb {
+    background: var(--border-light);
+    border-radius: 4px;
+}
+.strategy-picker::-webkit-scrollbar-thumb:hover { background: var(--scroll-hover); }
+
+.strategy-group {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+}
+.strategy-group:last-child { border-bottom: none; }
+
+.strategy-group-head,
+.strategy-sub-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.strategy-group-head {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.strategy-sub {
+    margin: 6px 0 0 18px;
+    padding-left: 10px;
+    border-left: 2px solid var(--border);
+}
+
+.strategy-sub-head {
+    margin-bottom: 4px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+}
+
+.strategy-items {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 2px 12px;
+    margin: 0 0 2px 18px;
+}
+
+.strategy-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 3px 4px;
+    border-radius: 4px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.strategy-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+.strategy-item span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.strategy-item .strategy-rec { color: var(--accent-yellow); }
+.strategy-item .strategy-custom { color: var(--accent-blue); }
+
+.strategy-picker input[type="checkbox"] {
+    flex: 0 0 auto;
+    margin: 0;
+    accent-color: var(--accent-blue);
+}
+
+.strategy-group-count {
+    margin-left: auto;
+    font-weight: 400;
+    font-size: 12px;
+    color: var(--text-dim);
+}
+
+.strategy-empty {
+    padding: 12px;
+    font-size: 12.5px;
+    color: var(--text-dim);
+}

@@ -3105,8 +3105,11 @@ namespace AutoZapret.Diag
                 }
                 else
                 {
-                    // только стратегии текущего движка: у v2 свой exe и lua
-                    foreach (Strategy s in svc.Strategies.ByEngine(Settings.Current.EngineKind))
+                    // только стратегии текущего движка: у v2 свой exe и lua;
+                    // «свой» движок исполняет те же стратегии, что v1
+                    string sweepEngine = AutoZapret.Zapret.ZapretService.StrategyEngineFor(
+                        Settings.Current.EngineKind);
+                    foreach (Strategy s in svc.Strategies.ByEngine(sweepEngine))
                     {
                         ids.Add(s.Id);
                         if (ids.Count >= limit) break;
