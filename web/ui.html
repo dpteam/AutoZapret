@@ -742,6 +742,19 @@
 
         <div class="row">
           <div>
+            <div class="row-label">Свой QUIC-фейк</div>
+            <div class="row-hint">
+              Всегда слать выбранный QUIC Initial вместо ротации. Явный выбор
+              сильнее переключателя «Менять QUIC-фейк»
+            </div>
+          </div>
+          <select id="own-quic-fake">
+            <option value="">— ротация из библиотеки —</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <div>
             <div class="row-label">Запуск</div>
             <div class="row-hint" id="own-status">не запускался</div>
           </div>
@@ -1063,22 +1076,52 @@
 
         <div class="row" style="margin-top:14px;align-items:flex-start">
           <div style="flex:1">
-            <div class="row-label">Собрать фейк под свой домен</div>
+            <div class="row-label">Фейк под свой домен</div>
             <div class="row-hint">
-              Синтетический ClientHello с настоящим ключом ECDH. Не слепок браузера —
-              но для DPI выглядит как обычный TLS
+              «Собрать» — синтетический ClientHello с настоящим ключом ECDH.
+              «Снять с сайта» — настоящий TLS ClientHello от Windows или QUIC Initial
+              с живого запроса. Файлы сохраняются в data/state/fakes-user
             </div>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <input type="text" id="fake-sni" placeholder="example.com" style="min-width:170px">
             <select id="fake-type">
               <option value="tls">TLS</option>
               <option value="quic">QUIC</option>
             </select>
             <button class="btn primary" id="btn-fake-generate">Собрать</button>
+            <button class="btn" id="btn-fake-capture">Снять с сайта</button>
           </div>
         </div>
         <div id="fake-result" class="row-hint" style="margin-top:8px;display:none"></div>
+
+        <div class="row" style="margin-top:16px;align-items:flex-start">
+          <div style="flex:1">
+            <div class="row-label">Проверить фейк по сайтам</div>
+            <div class="row-hint">
+              Домен или имя .bin из библиотеки. Сначала замер без обхода, потом
+              прогон с этим фейком: покажет, сколько сайтов доступно и какие пробило
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+            <input type="text" id="fake-check-target" placeholder="example.com или tls_clienthello_….bin" style="min-width:220px">
+            <select id="fake-check-type">
+              <option value="auto">Авто</option>
+              <option value="tls">TLS</option>
+              <option value="quic">QUIC</option>
+            </select>
+            <button class="btn primary" id="btn-fake-check">Проверить</button>
+            <button class="btn" id="btn-fake-check-cancel" style="display:none">Остановить</button>
+          </div>
+        </div>
+        <div id="fake-check-status" class="row-hint" style="margin-top:8px;display:none"></div>
+        <div id="fake-check-result" style="margin-top:10px;display:none">
+          <table class="rank">
+            <thead><tr><th></th><th>Сайт</th><th>Без обхода</th><th>С фейком</th><th>Вердикт</th></tr></thead>
+            <tbody id="fake-check-body"></tbody>
+          </table>
+          <div class="row-hint" id="fake-check-summary" style="margin-top:10px"></div>
+        </div>
       </div>
     </section>
 
@@ -1262,6 +1305,18 @@
             </div>
           </div>
           <div class="switch" id="set-reconnect"></div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Снимать фейки в фоне</div>
+            <div class="row-hint">
+              Копировать настоящие TLS ClientHello и QUIC Initial с посещаемых
+              сайтов в data/state/fakes-user. Нужны права администратора
+            </div>
+            <div class="row-hint" id="capture-fakes-status"></div>
+          </div>
+          <div class="switch" id="set-capture-fakes"></div>
         </div>
 
         <div id="auto-status" class="row-hint" style="margin-top:10px;display:none"></div>

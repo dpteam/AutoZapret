@@ -354,6 +354,9 @@
         document.querySelector(".content").scrollTop = 0;
 
         // экраны с данными подтягивают их при открытии
+        if (name === "diag") {
+            send("fakes.quic");
+        }
         if (name === "lists") {
             send("lists.get", { kind: "general" });
             send("lists.get", { kind: "exclude" });
@@ -829,6 +832,20 @@
         applySimpleMode(s.simpleMode);
         setSwitch("set-minimize-to-tray", s.minimizeToTray);
         setSwitch("set-start-minimized", s.startMinimized);
+        if (pendingSettings.captureFakes === undefined) setSwitch("set-capture-fakes", s.captureFakes === true);
+        var captureStatus = document.getElementById("capture-fakes-status");
+        if (captureStatus) {
+            captureStatus.textContent = s.captureFakesStatus || "";
+            captureStatus.className = "row-hint " +
+                (s.captureFakes && s.captureFakesStatus && s.captureFakesStatus.indexOf("работает") === 0
+                    ? "diag-ok"
+                    : (s.captureFakes ? "diag-warn" : ""));
+        }
+
+        var quicSelect = document.getElementById("own-quic-fake");
+        if (quicSelect && s.ownQuicFake !== undefined && hasOption(quicSelect, s.ownQuicFake))
+            quicSelect.value = s.ownQuicFake;
+
         setSwitch("set-update-engine", s.updateEngine);
         setSwitch("set-update-app", s.updateApp);
         setSwitch("set-update-lists", s.updateLists);
@@ -2215,6 +2232,7 @@
         bindSwitch("set-update-app", "updateApp");
         bindSwitch("set-update-lists", "updateLists");
         bindSwitch("set-cf-proxy", "cfProxy");
+        bindSwitch("set-capture-fakes", "captureFakes");
 
         var reveal = document.getElementById("btn-secret-show");
         reveal.addEventListener("click", function () {
@@ -2417,7 +2435,8 @@
                     !!document.getElementById("own-profiles") &&
                     document.getElementById("own-profiles").classList.contains("on"),
                 fakeswap: !document.getElementById("own-fakeswap") ||
-                    document.getElementById("own-fakeswap").classList.contains("on")
+                    document.getElementById("own-fakeswap").classList.contains("on"),
+                quicFake: (document.getElementById("own-quic-fake") || { value: "" }).value
             });
         });
 
@@ -2437,6 +2456,11 @@
         ["own-badsum", "own-badseq", "own-md5sig", "own-datanoack", "own-fakeswap"].forEach(function (id) {
             var el = document.getElementById(id);
             if (el) el.addEventListener("click", function () { el.classList.toggle("on"); });
+        });
+
+        var quicFake = document.getElementById("own-quic-fake");
+        if (quicFake) quicFake.addEventListener("change", function () {
+            queueSave({ ownQuicFake: quicFake.value });
         });
 
         var ownFilter = document.getElementById("own-filter");
@@ -3490,6 +3514,77 @@
             send("fakes.generate", { sni: sni.value, type: type ? type.value : "tls" });
         });
 
+        var captureButton = document.getElementById("btn-fake-capture");
+        if (captureButton) captureButton.addEventListener("click", function () {
+            var sni = document.getElementById("fake-sni");
+            var type = document.getElementById("fake-type");
+            var box = document.getElementById("fake-result");
+
+            if (!sni || sni.value.trim().length === 0) {
+                if (box) {
+                    box.textContent = "Введите домен, например example.com";
+                    box.className = "row-hint diag-bad";
+                    box.style.display = "";
+                }
+                if (sni) sni.focus();
+                return;
+            }
+
+            captureButton.disabled = true;
+            captureButton.textContent = "Снимаю…";
+            if (box) box.style.display = "none";
+
+            send("fakes.capture", { sni: sni.value, type: type ? type.value : "tls" });
+        });
+
+        var checkButton = document.getElementById("btn-fake-check");
+        if (checkButton) checkButton.addEventListener("click", function () {
+            var target = document.getElementById("fake-check-target");
+            var type = document.getElementById("fake-check-type");
+            var status = document.getElementById("fake-check-status");
+
+            if (!target || target.value.trim().length === 0) {
+                if (status) {
+                    status.textContent = "Укажите домен или имя .bin из библиотеки";
+                    status.className = "row-hint diag-bad";
+                    status.style.display = "";
+                }
+                if (target) target.focus();
+                return;
+            }
+
+            checkButton.disabled = true;
+            checkButton.textContent = "Проверяю…";
+
+            var cancelBtn = document.getElementById("btn-fake-check-cancel");
+            if (cancelBtn) {
+                cancelBtn.style.display = "";
+                cancelBtn.disabled = false;
+                cancelBtn.textContent = "Остановить";
+            }
+
+            var result = document.getElementById("fake-check-result");
+            if (result) result.style.display = "none";
+
+            if (status) {
+                status.textContent = "запускаю проверку…";
+                status.className = "row-hint";
+                status.style.display = "";
+            }
+
+            send("fakes.check", {
+                target: target.value.trim(),
+                type: type ? type.value : "auto"
+            });
+        });
+
+        var checkCancel = document.getElementById("btn-fake-check-cancel");
+        if (checkCancel) checkCancel.addEventListener("click", function () {
+            checkCancel.disabled = true;
+            checkCancel.textContent = "Останавливаю…";
+            send("fakes.check.cancel");
+        });
+
         var search = document.getElementById("fakes-search");
         if (search) {
             var timer = null;
@@ -3560,6 +3655,9 @@
         var button = document.getElementById("btn-fake-generate");
         if (button) { button.disabled = false; button.textContent = "Собрать"; }
 
+        var captureButton = document.getElementById("btn-fake-capture");
+        if (captureButton) { captureButton.disabled = false; captureButton.textContent = "Снять с сайта"; }
+
         var box = document.getElementById("fake-result");
         if (!box) return;
 
@@ -3571,14 +3669,128 @@
             return;
         }
 
+        var parts = ["Готово: " + msg.file,
+            (msg.type === "quic" ? "QUIC Initial" : "TLS ClientHello") + ", " + msg.size + " Б"];
+
+        if (msg.sni) parts.push("SNI " + msg.sni);
+
+        if (msg.source) parts.push(msg.source);
+        else if (msg.keyShare) parts.push("ключ " + msg.keyShare);
+
+        if (msg.folder) parts.push("сохранено: " + msg.folder);
+
         box.className = "row-hint diag-ok";
-        box.textContent = "Готово: " + msg.file + " · " + (msg.type === "quic" ? "QUIC Initial" : "TLS ClientHello") +
-            ", " + msg.size + " Б" +
-            (msg.sni ? " · SNI " + msg.sni : "") +
-            (msg.keyShare ? " · ключ " + msg.keyShare : "");
+        box.textContent = parts.join(" · ");
+
+        if (msg.detail) {
+            box.textContent += " · " + msg.detail;
+        }
 
         // список фейков устарел — обновим, чтобы новый файл был виден
         send("fakes.scan");
+    }
+
+    /// Список QUIC-фейков для ручного выбора в карточке своего движка.
+    /// Строится из того же ответа библиотеки, без отдельного запроса.
+    function populateQuicFakes(items, forced) {
+        var select = document.getElementById("own-quic-fake");
+        if (!select) return;
+
+        var current = forced !== undefined && forced !== null && forced !== ""
+            ? forced
+            : (select.value || state.ownQuicFake || "");
+        var quic = (items || []).filter(function (p) {
+            return p.valid && (p.kindCode === "QuicInitial" || p.kind === "QUIC");
+        });
+
+        select.innerHTML = "";
+        var base = document.createElement("option");
+        base.value = "";
+        base.textContent = "— ротация из библиотеки —";
+        select.appendChild(base);
+
+        quic.forEach(function (p) {
+            var opt = document.createElement("option");
+            opt.value = p.file;
+            opt.textContent = p.file + (p.sni ? " · " + p.sni : "") + (p.source === "user" ? " · свой" : "");
+            select.appendChild(opt);
+        });
+
+        if (current && !hasOption(select, current)) {
+            var extra = document.createElement("option");
+            extra.value = current;
+            extra.textContent = current + " · выбран";
+            select.appendChild(extra);
+        }
+
+        select.value = hasOption(select, current) ? current : "";
+    }
+
+    function renderFakeCheck(msg) {
+        var button = document.getElementById("btn-fake-check");
+        var cancelBtn = document.getElementById("btn-fake-check-cancel");
+        var status = document.getElementById("fake-check-status");
+        var box = document.getElementById("fake-check-result");
+        var body = document.getElementById("fake-check-body");
+
+        if (msg.running) {
+            if (button) { button.disabled = true; button.textContent = "Проверяю…"; }
+            if (cancelBtn) { cancelBtn.style.display = ""; cancelBtn.disabled = false; cancelBtn.textContent = "Остановить"; }
+            if (status) {
+                status.style.display = "";
+                status.className = "row-hint";
+                status.textContent = msg.line || "проверка идёт…";
+            }
+            return;
+        }
+
+        if (button) { button.disabled = false; button.textContent = "Проверить"; }
+        if (cancelBtn) { cancelBtn.style.display = "none"; }
+
+        if (!status || !box || !body) return;
+
+        status.style.display = "";
+
+        if (msg.error) {
+            status.textContent = msg.error;
+            status.className = "row-hint " + (msg.cancelled ? "diag-warn" : "diag-bad");
+            box.style.display = "none";
+            return;
+        }
+
+        status.textContent = msg.summary || "";
+        status.className = "row-hint diag-ok";
+
+        body.innerHTML = "";
+
+        (msg.items || []).forEach(function (item) {
+            var tr = document.createElement("tr");
+            var mark = item.verdict === "пробит" ? "🟢" :
+                (item.verdict === "не пробит" ? "🔴" : (item.verdict === "сломался" ? "🟠" : "⚪"));
+            var verdictCls = item.verdict === "пробит" ? "diag-ok" :
+                (item.verdict === "не пробит" || item.verdict === "сломался" ? "diag-bad" : "");
+            var before = item.beforeOk ? "открыт" : ("нет" + (item.beforeError ? ": " + item.beforeError : ""));
+            var after = item.afterOk ? "открыт" : ("нет" + (item.afterError ? ": " + item.afterError : ""));
+
+            tr.innerHTML =
+                "<td>" + mark + "</td>" +
+                "<td>" + escapeHtml(item.name) + '<div class="detail">' + escapeHtml(item.url || "") + "</div></td>" +
+                "<td>" + escapeHtml(before) + "</td>" +
+                "<td>" + escapeHtml(after) + "</td>" +
+                "<td class=\"" + verdictCls + "\"><b>" + escapeHtml(item.verdict || "") + "</b></td>";
+
+            body.appendChild(tr);
+        });
+
+        var summaryEl = document.getElementById("fake-check-summary");
+        if (summaryEl) {
+            summaryEl.textContent = (msg.summary || "") +
+                (msg.fake ? " · фейк: " + msg.fake : "") +
+                (msg.source ? " · источник: " + msg.source : "");
+            summaryEl.className = "row-hint";
+        }
+
+        box.style.display = "";
     }
 
     function renderFakes(msg) {
@@ -3594,6 +3806,9 @@
         if (shown < total) text += " · показано " + shown;
         if (msg.query) text += " · поиск: «" + msg.query + "»";
         summary.textContent = text;
+
+        // Ручной выбор QUIC-фейка наполняется отдельным полным списком
+        // (fakes.quic), а не результатами поиска: поиск сузил бы выбор до одного.
 
         list.innerHTML = "";
 
@@ -5694,6 +5909,14 @@
 
             case "fakes.generated":
                 renderFakeGenerated(msg);
+                break;
+
+            case "fakes.check":
+                renderFakeCheck(msg);
+                break;
+
+            case "fakes.quic":
+                populateQuicFakes(msg.items || [], msg.selected || "");
                 break;
 
             case "i18n":

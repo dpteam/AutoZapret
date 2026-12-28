@@ -64,6 +64,7 @@ namespace AutoZapret.App
         private readonly AutoPilot _autoPilot;
         private readonly ScoreStore _scores;
         private readonly ProcessPresetWatcher _presets;
+        private readonly BackgroundFakeCapture _fakeCapture = new BackgroundFakeCapture();
         private bool _disposed;
         private volatile bool _exiting;
         private bool _startedMinimized;
@@ -102,6 +103,13 @@ namespace AutoZapret.App
             WireHttpProxy();
             WireAutoPilot();
             WirePresets();
+
+            // Новый снятый в фоне .bin обязан появиться в библиотеке при
+            // следующем открытии экрана. Кеш сбрасываем один раз на факт
+            // снятия, а не при каждом открытии списка (иначе 1700 файлов
+            // пересканировались бы на каждый заход).
+            _fakeCapture.Captured += delegate(string capturedName) { PayloadLibrary.Invalidate(); };
+
             RegisterBridgeHandlers();
 
             _tray.SetState(TrayState.Off);
@@ -131,6 +139,11 @@ namespace AutoZapret.App
                 _form.ShowInTaskbar = false;
                 _form.Opacity = 0;
             }
+
+            // Фоновое снятие фейков — только если человек включил галочку.
+            // Запуск в фоне: без прав драйвер не откроется, и это не должно
+            // задерживать появление окна.
+            SyncFakeCapture();
 
             Application.Run(_form);
         }
@@ -1385,8 +1398,10 @@ namespace AutoZapret.App
                     return;
                 }
 
+                // Свои фейки — в data/state, а не в assets: обновление
+                // программы перезаписывает assets целиком.
                 string error;
-                string path = FakeGenerator.Save(fake, Paths.FakesDir, out error);
+                string path = FakeGenerator.Save(fake, Paths.UserFakesDir, out error);
 
                 if (path == null)
                 {
@@ -1398,7 +1413,7 @@ namespace AutoZapret.App
                 // библиотека кеширует индекс — иначе новый файл не появится в списке
                 PayloadLibrary.Invalidate();
 
-                Payload check = PayloadValidator.Inspect(path);
+                Payload check = PayloadValidator.Inspect(path, "user");
 
                 Log.Info("FAKE", "создан фейк " + System.IO.Path.GetFileName(path) + ": " + fake.Describe());
 
@@ -1409,8 +1424,81 @@ namespace AutoZapret.App
                     "sni", fake.Sni,
                     "keyShare", fake.KeyShare ?? "",
                     "type", fake.Kind == PayloadKind.QuicInitial ? "quic" : "tls",
+                    "source", "сгенерирован",
+                    "folder", "data/state/fakes-user",
                     "reason", check.Valid ? "" : check.InvalidReason));
             }));
+
+            // ---- снять настоящий ClientHello / QUIC Initial с сайта
+            bridge.Register("fakes.capture", msg => RunInBackground("capturefake", () =>
+            {
+                string sni = Json.GetString(msg, "sni", "");
+                string type = Json.GetString(msg, "type", "tls");
+
+                CaptureResult capture = FakeCapture.Capture(sni, type);
+
+                if (!capture.Ok)
+                {
+                    _form.Bridge.Send(WebBridge.Msg("fakes.generated",
+                        "ok", false,
+                        "error", capture.Error ?? "не удалось снять фейк"));
+                    return;
+                }
+
+                string error;
+                string path = FakeCapture.SaveToUserFakes(capture, out error);
+
+                if (path == null)
+                {
+                    _form.Bridge.Send(WebBridge.Msg("fakes.generated",
+                        "ok", false, "error", error));
+                    return;
+                }
+
+                PayloadLibrary.Invalidate();
+                Payload check = PayloadValidator.Inspect(path, "user");
+
+                Log.Info("FAKE", "снят фейк " + System.IO.Path.GetFileName(path) +
+                                 ": " + capture.Source +
+                                 (capture.Detail.Length > 0 ? " (" + capture.Detail + ")" : ""));
+
+                _form.Bridge.Send(WebBridge.Msg("fakes.generated",
+                    "ok", check.Valid,
+                    "captured", true,
+                    "file", System.IO.Path.GetFileName(path),
+                    "size", (long)capture.Data.Length,
+                    "sni", capture.Sni ?? "",
+                    "keyShare", "",
+                    "type", capture.Kind == PayloadKind.QuicInitial ? "quic" : "tls",
+                    "source", capture.Source ?? "",
+                    "detail", capture.Detail ?? "",
+                    "folder", "data/state/fakes-user",
+                    "reason", check.Valid ? "" : check.InvalidReason));
+            }));
+
+            // ---- проверка «фейк/домен → какие сайты доступны»
+            bridge.Register("fakes.check", msg =>
+            {
+                if (!EnsureElevation())
+                {
+                    _form.Bridge.Send(WebBridge.Msg("fakes.check",
+                        "running", false, "ok", false,
+                        "error", "проверка поднимает свой движок и нужны права администратора"));
+                    return;
+                }
+
+                if (OwnEngineRunning())
+                {
+                    _form.Bridge.Send(WebBridge.Msg("fakes.check",
+                        "running", false, "ok", false,
+                        "error", "сначала остановите свой движок — проверка запускает его сама"));
+                    return;
+                }
+
+                RunDiag("fake-check", "проверка фейка",
+                    ct => RunFakeCheckUi(msg, ct), true);
+            });
+            bridge.Register("fakes.check.cancel", msg => CancelDiag());
 
             // ---- списки
             bridge.Register("lists.get", msg =>
@@ -1572,6 +1660,39 @@ namespace AutoZapret.App
                 string query = Json.GetString(msg, "query", "");
                 SendFakesSearch(query);
             });
+
+            // Список QUIC-фейков для ручного выбора в карточке своего движка.
+            // Без пересканирования: библиотека уже в кеше, а полный скан 1700
+            // файлов при каждом открытии экрана недопустим.
+            bridge.Register("fakes.quic", msg => RunInBackground("fakes-quic", () =>
+            {
+                List<object> items = new List<object>();
+
+                try
+                {
+                    foreach (Payload p in PayloadLibrary.Shared().ByKind(PayloadKind.QuicInitial))
+                    {
+                        items.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                        {
+                            { "file", p.File },
+                            { "sni", p.Sni ?? "" },
+                            { "source", p.Source ?? "" },
+                            { "valid", p.Valid },
+                            { "kindCode", p.Kind.ToString() },
+                            { "kind", Payload.KindName(p.Kind) }
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("FAKE", "список QUIC-фейков: " + ex.Message);
+                }
+
+                _form.Bridge.Send(WebBridge.Msg("fakes.quic",
+                    "items", items,
+                    "selected", _settings.OwnQuicFake,
+                    "total", (long)items.Count));
+            }));
 
             // ---- hosts
             bridge.Register("hosts.apply", msg =>
@@ -3890,9 +4011,11 @@ namespace AutoZapret.App
                 {
                     { "file", p.File },
                     { "kind", Payload.KindName(p.Kind) },
+                    { "kindCode", p.Kind.ToString() },
                     { "sni", p.Sni ?? "" },
                     { "size", (long)p.Size },
                     { "valid", p.Valid },
+                    { "source", p.Source ?? "" },
                     { "reason", p.InvalidReason ?? "" }
                 });
             }
@@ -3917,9 +4040,11 @@ namespace AutoZapret.App
                 {
                     { "file", p.File },
                     { "kind", Payload.KindName(p.Kind) },
+                    { "kindCode", p.Kind.ToString() },
                     { "sni", p.Sni ?? "" },
                     { "size", (long)p.Size },
                     { "valid", p.Valid },
+                    { "source", p.Source ?? "" },
                     { "reason", p.InvalidReason ?? "" }
                 });
             }
@@ -3930,6 +4055,298 @@ namespace AutoZapret.App
                 "total", (long)library.Count,
                 "shown", (long)found.Count,
                 "query", query ?? ""));
+        }
+
+        // ---------------------------------------------------- проверка фейка по сайтам
+
+        /// <summary>Путь к фейку по имени из библиотеки (свои фейки — первыми).</summary>
+        private string ResolveFakePath(string fileName)
+        {
+            string name = Settings.NormalizeFakeFileName(fileName);
+            if (name.Length == 0) return "";
+
+            try
+            {
+                Payload found = PayloadLibrary.Shared().Find(name);
+                if (found != null && found.Valid && System.IO.File.Exists(found.FullPath))
+                    return found.FullPath;
+            }
+            catch { }
+
+            string[] dirs = { Paths.UserFakesDir, Paths.FakesDir, Paths.EngineBinDir };
+
+            foreach (string dir in dirs)
+            {
+                try
+                {
+                    string path = System.IO.Path.Combine(dir, name);
+                    if (System.IO.File.Exists(path)) return path;
+                }
+                catch { }
+            }
+
+            return "";
+        }
+
+        private void SendFakeCheckProgress(string line)
+        {
+            _form.Bridge.Send(WebBridge.Msg("fakes.check",
+                "running", true, "ok", true, "line", line ?? ""));
+        }
+
+        private void SendFakeCheckTerminal(bool ok, bool cancelled, string error,
+                                           FakeCheckResult result, string label, string source)
+        {
+            if (cancelled)
+            {
+                _form.Bridge.Send(WebBridge.Msg("fakes.check",
+                    "running", false, "ok", false, "cancelled", true,
+                    "error", "проверка отменена", "summary", "отменено",
+                    "fake", label ?? "", "source", source ?? ""));
+                return;
+            }
+
+            if (!ok || result == null)
+            {
+                _form.Bridge.Send(WebBridge.Msg("fakes.check",
+                    "running", false, "ok", false, "cancelled", false,
+                    "error", error ?? "проверка не удалась",
+                    "fake", label ?? "", "source", source ?? ""));
+                return;
+            }
+
+            List<object> items = new List<object>();
+
+            foreach (FakeCheckItem item in result.Items)
+            {
+                items.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "name", item.Name },
+                    { "url", item.Url },
+                    { "beforeOk", item.BeforeOk },
+                    { "afterOk", item.AfterOk },
+                    { "verdict", item.Verdict },
+                    { "beforeError", item.BeforeError ?? "" },
+                    { "afterError", item.AfterError ?? "" },
+                    { "passed", item.Passed },
+                    { "broke", item.Broke },
+                    { "passive", item.Passive }
+                });
+            }
+
+            _form.Bridge.Send(WebBridge.Msg("fakes.check",
+                "running", false, "ok", true, "cancelled", false,
+                "items", items,
+                "summary", result.Summary(),
+                "total", (long)result.Total,
+                "baselineOk", (long)result.BaselineOk,
+                "afterOk", (long)result.AfterOk,
+                "passed", (long)result.Passed,
+                "broke", (long)result.Broke,
+                "fake", label ?? "",
+                "source", source ?? ""));
+        }
+
+        /// <summary>
+        /// Проверка «домен или .bin → сколько сайтов доступно и какие пробило».
+        /// Идёт в фоне через RunDiag: обход winws выключается на время замера,
+        /// свой движок поднимается с одним выбранным фейком и гасится обратно.
+        /// </summary>
+        private void RunFakeCheckUi(Dictionary<string, object> msg, CancellationToken token)
+        {
+            string target = (Json.GetString(msg, "target", "") ?? "").Trim();
+            string type = (Json.GetString(msg, "type", "auto") ?? "auto").Trim().ToLowerInvariant();
+
+            if (target.Length == 0)
+            {
+                SendFakeCheckTerminal(false, false, "укажите домен или имя .bin", null, "", "");
+                return;
+            }
+
+            string fakePath = null;
+            string tempPath = null;
+            string label = "";
+            string source = "";
+            PayloadKind kind = PayloadKind.Unknown;
+
+            try
+            {
+                // Имя файла: из библиотеки (включая data/state/fakes-user).
+                // Пути наружу не принимаем — только имя .bin.
+                string baseName = target;
+                int slash = Math.Max(baseName.LastIndexOf('\\'), baseName.LastIndexOf('/'));
+                if (slash >= 0) baseName = baseName.Substring(slash + 1);
+
+                Payload found = null;
+                try { found = PayloadLibrary.Shared().Find(baseName); } catch { }
+
+                bool looksBin = baseName.EndsWith(".bin", StringComparison.OrdinalIgnoreCase);
+
+                if (found == null && looksBin)
+                {
+                    string resolved = ResolveFakePath(baseName);
+                    if (resolved.Length > 0)
+                        found = PayloadValidator.Inspect(resolved, "user");
+                }
+
+                if (found != null || looksBin)
+                {
+                    if (found == null)
+                    {
+                        SendFakeCheckTerminal(false, false,
+                            "файл не найден в библиотеке: " + baseName, null, baseName, "");
+                        return;
+                    }
+
+                    Payload check = FakeChecker.InspectFake(found.FullPath);
+
+                    if (!check.Valid)
+                    {
+                        SendFakeCheckTerminal(false, false,
+                            check.File + ": " + check.InvalidReason, null, check.File, "");
+                        return;
+                    }
+
+                    fakePath = found.FullPath;
+                    kind = check.Kind;
+                    label = check.File;
+                    source = check.Source ?? "";
+                }
+                else
+                {
+                    string host = FakeGenerator.NormalizeHost(target);
+
+                    if (host.Length == 0)
+                    {
+                        SendFakeCheckTerminal(false, false,
+                            "это не домен и не имя .bin: " + target, null, "", "");
+                        return;
+                    }
+
+                    bool quic = type == "quic";
+
+                    SendFakeCheckProgress("снимаю " +
+                        (quic ? "QUIC Initial" : "TLS ClientHello") + " для " + host + "…");
+
+                    CaptureResult capture = FakeCapture.Capture(host, quic ? "quic" : "tls");
+
+                    if (!capture.Ok || capture.Data == null)
+                    {
+                        SendFakeCheckTerminal(false, false,
+                            capture.Error ?? "не удалось получить фейк для " + host,
+                            null, host, "");
+                        return;
+                    }
+
+                    kind = capture.Kind;
+                    label = host + " (" + capture.Source + ")";
+                    source = capture.Source ?? "";
+
+                    System.IO.Directory.CreateDirectory(Paths.StateDir);
+
+                    tempPath = System.IO.Path.Combine(Paths.StateDir,
+                        "fakecheck-" + Guid.NewGuid().ToString("N") + ".bin");
+                    System.IO.File.WriteAllBytes(tempPath, capture.Data);
+                    fakePath = tempPath;
+                }
+
+                List<ProbeTarget> targets = FakeChecker.Targets();
+
+                SendFakeCheckProgress("целей: " + targets.Count +
+                                      " · замер без обхода (базовая линия)…");
+
+                FakeCheckResult result = FakeChecker.MeasureBaseline(
+                    new ConnectivityProbe(), targets, FakeChecker.DefaultTimeoutSec,
+                    token, SendFakeCheckProgress);
+
+                if (token.IsCancellationRequested)
+                {
+                    SendFakeCheckTerminal(false, true, "", result, label, source);
+                    return;
+                }
+
+                SendFakeCheckProgress("прогон с фейком: " + label + "…");
+
+                string error;
+                ProbeReport after = FakeChecker.RunWithFake(
+                    fakePath, kind, targets, FakeChecker.DefaultTimeoutSec,
+                    token, SendFakeCheckProgress, out error);
+
+                if (token.IsCancellationRequested)
+                {
+                    SendFakeCheckTerminal(false, true, "", result, label, source);
+                    return;
+                }
+
+                if (error.Length > 0)
+                {
+                    SendFakeCheckTerminal(false, false, error, null, label, source);
+                    return;
+                }
+
+                FakeChecker.ApplyAfter(result, after);
+
+                Log.Info("FAKE", "проверка фейка " + label + ": " + result.Summary());
+
+                SendFakeCheckTerminal(true, false, "", result, label, source);
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("FAKE", "проверка фейка", ex);
+                SendFakeCheckTerminal(false, false, ex.Message, null, label, source);
+            }
+            finally
+            {
+                if (tempPath != null)
+                {
+                    try { System.IO.File.Delete(tempPath); } catch { }
+                }
+            }
+        }
+
+        // ---------------------------------------------------- фоновое снятие фейков
+
+        /// <summary>
+        /// Включить/выключить фоновое снятие фейков по галочке в настройках.
+        /// Без прав администратора сервис честно запишет причину в LastError,
+        /// а не будет молча «работать».
+        /// </summary>
+        private void SyncFakeCapture()
+        {
+            try
+            {
+                if (_settings.CaptureFakes && !_fakeCapture.IsRunning)
+                {
+                    Log.Info("CAP", "фоновое снятие фейков включено");
+                    _fakeCapture.Start();
+                }
+                else if (!_settings.CaptureFakes && _fakeCapture.IsRunning)
+                {
+                    Log.Info("CAP", "фоновое снятие фейков остановлено");
+                    _fakeCapture.Stop();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("CAP", "фоновое снятие фейков", ex);
+            }
+        }
+
+        private string FakeCaptureStatus()
+        {
+            if (!_settings.CaptureFakes) return "";
+
+            if (!Elevation.IsElevated)
+                return "нужны права администратора — без них WinDivert не перехватывает";
+
+            if (_fakeCapture.IsRunning)
+                return _fakeCapture.LastError.Length > 0
+                    ? _fakeCapture.LastError
+                    : "работает: снимаю TLS/QUIC с посещаемых сайтов";
+
+            return _fakeCapture.LastError.Length > 0
+                ? _fakeCapture.LastError
+                : (_fakeCapture.Status ?? "");
         }
 
         // ---------------------------------------------------------------- lists
@@ -5279,7 +5696,8 @@ namespace AutoZapret.App
                 Profiles = compat.Profiles,
                 Seconds = 0,            // до остановки кнопкой
                 DryRun = false,
-                FakeSwap = _settings.OwnFakeSwap
+                FakeSwap = _settings.OwnFakeSwap,
+                QuicFakeFile = ResolveFakePath(_settings.OwnQuicFake)
             };
 
             return StartOwnCore(options, strategy.Id, strategy.Name);
@@ -5561,12 +5979,30 @@ namespace AutoZapret.App
                 _settings.Save();
             }
 
+            if (msg.ContainsKey("quicFake"))
+            {
+                string chosen = Settings.NormalizeFakeFileName(Json.GetString(msg, "quicFake", ""));
+
+                if (chosen != _settings.OwnQuicFake)
+                {
+                    _settings.OwnQuicFake = chosen;
+                    _settings.Save();
+                }
+            }
+
+            string quicFakePath = ResolveFakePath(_settings.OwnQuicFake);
+
+            if (_settings.OwnQuicFake.Length > 0 && quicFakePath.Length == 0)
+                Log.Warn("OWN", "выбранный QUIC-фейк не найден: " + _settings.OwnQuicFake +
+                                " — будет ротация из библиотеки");
+
             Zapret.Own.OwnEngineOptions options = new Zapret.Own.OwnEngineOptions
             {
                 Technique = technique,
                 Seconds = seconds,
                 DryRun = Json.GetBool(msg, "dry", false),
                 FakeSwap = fakeSwap,
+                QuicFakeFile = quicFakePath,
                 // Списки читаем только когда они реально нужны: 33 000 подсетей
                 // строятся заметное время, а в режиме проверки техники они
                 // наоборот мешают — надо видеть весь трафик.
@@ -7409,6 +7845,10 @@ namespace AutoZapret.App
                 "simpleMode", _settings.SimpleMode,
                 "minimizeToTray", _settings.MinimizeToTray,
                 "startMinimized", _settings.StartMinimized,
+                "ownQuicFake", _settings.OwnQuicFake,
+                "captureFakes", _settings.CaptureFakes,
+                "captureFakesRunning", _fakeCapture.IsRunning,
+                "captureFakesStatus", FakeCaptureStatus(),
                 "updateEngine", _settings.UpdateEngine,
                 "updateApp", _settings.UpdateApp,
                 "updateLists", _settings.UpdateLists,
@@ -7648,6 +8088,14 @@ namespace AutoZapret.App
             _settings.AutoPilotMaxPerHour = Json.GetInt(msg, "autoPilotMaxPerHour", _settings.AutoPilotMaxPerHour);
             _settings.AutoPilotMinTargets = Json.GetInt(msg, "autoPilotMinTargets", _settings.AutoPilotMinTargets);
             _settings.Language = NormalizeLanguage(Json.GetString(msg, "language", _settings.Language));
+
+            if (msg.ContainsKey("captureFakes"))
+                _settings.CaptureFakes = Json.GetBool(msg, "captureFakes", _settings.CaptureFakes);
+
+            if (msg.ContainsKey("ownQuicFake"))
+                _settings.OwnQuicFake = Settings.NormalizeFakeFileName(
+                    Json.GetString(msg, "ownQuicFake", _settings.OwnQuicFake));
+
             _settings.UpdateEngine = Json.GetBool(msg, "updateEngine", _settings.UpdateEngine);
             _settings.UpdateApp = Json.GetBool(msg, "updateApp", _settings.UpdateApp);
             _settings.UpdateLists = Json.GetBool(msg, "updateLists", _settings.UpdateLists);
@@ -7656,6 +8104,9 @@ namespace AutoZapret.App
                 _settings.UpdateChannel = "stable";
 
             _settings.Save();
+
+            // Галочка фонового снятия фейков применяется сразу, без перезапуска.
+            SyncFakeCapture();
 
             // Пороги автопилота могли измениться — применяем сразу, иначе
             // «сохранил, а не действует» до перезапуска программы.
@@ -7688,6 +8139,8 @@ namespace AutoZapret.App
             // запущенным и перехватывает трафик, а выход должен быть быстрым.
             // Ждать его окончания нельзя — впереди полный перебор.
             CancelFakeTune();
+
+            try { _fakeCapture.Stop(); } catch { }
 
             // ---- DNS: СНАЧАЛА вернуть системе прежние серверы, только потом
             // гасить свой резолвер.
@@ -7759,6 +8212,7 @@ namespace AutoZapret.App
 
             try { _autoPilot.Dispose(); } catch { }
             try { _presets.Dispose(); } catch { }
+            try { _fakeCapture.Stop(); } catch { }
 
             // Последний рубеж: если выход пошёл не через RequestExit (аварийное
             // закрытие, исключение в UI), система не должна остаться с DNS,

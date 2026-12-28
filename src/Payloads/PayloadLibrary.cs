@@ -315,6 +315,9 @@ namespace AutoZapret.Payloads
         {
             List<Payload> found = new List<Payload>();
 
+            // Пользовательские фейки идут ПЕРВЫМИ: если человек снял свою
+            // версию для того же домена, она должна перекрывать поставку.
+            ScanDirectory(Paths.UserFakesDir, "user", found);
             ScanDirectory(Paths.EngineBinDir, "flowseal", found);
             ScanDirectory(Paths.FakesDir, "own", found);
 

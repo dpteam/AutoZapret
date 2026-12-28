@@ -61,6 +61,13 @@ namespace AutoZapret.Core
         public static string FakesDir { get { return Path.Combine(BaseDir, "assets", "fakes"); } }
 
         /// <summary>
+        /// Пользовательские фейки: сгенерированные, снятые с сайтов и выбранные
+        /// вручную. Лежат в data/state, а не в assets: обновление программы
+        /// перезаписывает assets целиком, и свои .bin иначе терялись бы.
+        /// </summary>
+        public static string UserFakesDir { get { return Path.Combine(StateDir, "fakes-user"); } }
+
+        /// <summary>
         /// Свои наборы hosts — отдельно от поставки.
         ///
         /// В `assets/hosts/fixes.json` лежат фиксы, которые проверяли мы; файл
@@ -114,6 +121,7 @@ namespace AutoZapret.Core
             SafeCreate(DataDir);
             SafeCreate(StateDir);
             SafeCreate(LogDir);
+            SafeCreate(Path.Combine(StateDir, "fakes-user"));
         }
 
         /// <summary>Сбросить кэш (нужно тестам, которые подменяют окружение).</summary>

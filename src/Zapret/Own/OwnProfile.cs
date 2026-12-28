@@ -304,7 +304,8 @@ namespace AutoZapret.Zapret.Own
                 Technique = technique,
                 Filter = filter,
                 TcpPorts = new List<int> { 443 },
-                UdpPorts = technique != null && technique.Kind == Technique.UdpLen
+                UdpPorts = technique != null &&
+                           (technique.Kind == Technique.UdpLen || technique.Kind == Technique.Fake)
                     ? new List<int> { 443 }
                     : new List<int>()
             });
@@ -378,7 +379,8 @@ namespace AutoZapret.Zapret.Own
                 Technique = fallback,
                 Filter = general,
                 TcpPorts = new List<int> { 443 },
-                UdpPorts = fallback != null && fallback.Kind == Technique.UdpLen
+                UdpPorts = fallback != null &&
+                           (fallback.Kind == Technique.UdpLen || fallback.Kind == Technique.Fake)
                     ? new List<int> { 443 }
                     : new List<int>()
             });

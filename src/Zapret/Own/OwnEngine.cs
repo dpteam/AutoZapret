@@ -85,6 +85,13 @@ namespace AutoZapret.Zapret.Own
         /// без разрыва соединений. Для STUN/DTLS поведение прежнее.
         /// </summary>
         public bool FakeSwap = true;
+
+        /// <summary>
+        /// Ручной выбор QUIC-фейка: полный путь к .bin. Если задан и валиден
+        /// (QUIC Initial), используется на каждый поток вместо ротации.
+        /// Пусто — прежнее поведение (FakeSwap / профильный файл).
+        /// </summary>
+        public string QuicFakeFile = "";
     }
 
     /// <summary>Что движок сделал — для лога и отчёта.</summary>
@@ -142,6 +149,8 @@ namespace AutoZapret.Zapret.Own
         private List<FakeItem> _quicFakePool;
         private HashSet<string> _quicFakePaths;
         private int _quicFakeIndex = -1;
+        private bool _fixedQuicLogged;
+        private bool _fixedQuicWarned;
 
         public OwnEngine(OwnEngineOptions options)
         {
@@ -356,7 +365,8 @@ namespace AutoZapret.Zapret.Own
 
             bool udpWanted = _options.Profiles != null
                 ? _options.Profiles.HasUdp
-                : (_options.Technique != null && _options.Technique.Kind == Technique.UdpLen);
+                : (_options.Technique != null &&
+                   (_options.Technique.Kind == Technique.UdpLen || _options.Technique.Kind == Technique.Fake));
 
             if (protocol == 17) return udpWanted && HandleUdp(handle, addressPtr, packet, length);
 
@@ -521,19 +531,29 @@ namespace AutoZapret.Zapret.Own
             else
             {
                 bool udpMode = _options.Technique != null && _options.Technique.Kind == Technique.UdpLen;
+                bool udpFake = _options.Technique != null && _options.Technique.Kind == Technique.Fake;
 
                 // Без профилей — только ClientHello, если это не UDP-режим и не
                 // any-protocol. Тот же принцип, что и у профилей: ловим ровно
                 // один пакет на соединение, а не весь исходящий поток.
+                //
+                // Для fake добавляем UDP/443: QUIC-фейк — часть той же техники,
+                // и без UDP в фильтре выбранный вручную QUIC-файл не дошёл бы
+                // до движка никогда (ядро просто не отдаёт эти пакеты).
                 bool anyProtocol = _options.Technique != null && _options.Technique.AnyProtocol;
 
+                string tcpExpr = anyProtocol
+                    ? "tcp.DstPort == " + _options.Port + " and tcp.PayloadLength > 40"
+                    : "tcp.DstPort == " + _options.Port +
+                      " and tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and " +
+                      "tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01";
+
                 inner = udpMode
-                    ? "udp.DstPort == " + _options.Port + " and udp.PayloadLength >= 20"
-                    : (anyProtocol
-                        ? "tcp.DstPort == " + _options.Port + " and tcp.PayloadLength > 40"
-                        : "tcp.DstPort == " + _options.Port +
-                          " and tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and " +
-                          "tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01");
+                    ? "udp.DstPort == " + _options.UdpPort + " and udp.PayloadLength >= 20"
+                    : (udpFake
+                        ? "(" + tcpExpr + ") or (udp.DstPort == " + _options.UdpPort +
+                          " and udp.PayloadLength >= 20)"
+                        : tcpExpr);
             }
 
             if (inner.Length == 0) return "";
@@ -1088,7 +1108,11 @@ namespace AutoZapret.Zapret.Own
             byte[] fakeOverride = null;
             string fakeSource = "";
 
-            if (_options.FakeSwap && technique.Kind == Technique.Fake && quic)
+            // Ручной выбор QUIC-фейка действует даже при выключенной ротации:
+            // явное «всегда этот файл» сильнее автоматики.
+            bool fixedQuic = !string.IsNullOrEmpty(_options.QuicFakeFile);
+
+            if (technique.Kind == Technique.Fake && quic && (_options.FakeSwap || fixedQuic))
                 fakeOverride = NextQuicFake(technique.FakeFile, out fakeSource);
 
             string error;
@@ -1167,6 +1191,35 @@ namespace AutoZapret.Zapret.Own
 
             lock (_quicPoolGate)
             {
+                // Ручной выбор: один и тот же файл на каждый QUIC-поток.
+                // Файл мог исчезнуть или оказаться не QUIC — тогда честно
+                // пишем в лог и откатываемся на обычную ротацию.
+                if (!string.IsNullOrEmpty(_options.QuicFakeFile))
+                {
+                    byte[] fixedData = LoadFixedQuicFake(_options.QuicFakeFile,
+                        out string fixedSource, out string fixedError);
+
+                    if (fixedData != null)
+                    {
+                        source = fixedSource;
+
+                        if (!_fixedQuicLogged || _stats.ClientHellos <= 20 || _stats.ClientHellos % 100 == 0)
+                        {
+                            _fixedQuicLogged = true;
+                            Log.Info("OWN", "QUIC-фейк выбран вручную: " + fixedSource);
+                        }
+
+                        return fixedData;
+                    }
+
+                    if (!_fixedQuicWarned)
+                    {
+                        _fixedQuicWarned = true;
+                        Log.Warn("OWN", "выбранный QUIC-фейк не подошёл (" + fixedError +
+                                        ") — беру из ротации");
+                    }
+                }
+
                 if (_quicFakePool == null)
                 {
                     _quicFakePool = new List<FakeItem>();
@@ -1232,6 +1285,44 @@ namespace AutoZapret.Zapret.Own
                 }
 
                 return item.Data;
+            }
+        }
+
+        private byte[] LoadFixedQuicFake(string path, out string source, out string error)
+        {
+            source = "";
+            error = "";
+
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path))
+                {
+                    error = "файл не найден";
+                    return null;
+                }
+
+                byte[] data = System.IO.File.ReadAllBytes(path);
+
+                if (data.Length < 1200 || data.Length > 8192)
+                {
+                    error = "размер " + data.Length + " Б";
+                    return null;
+                }
+
+                string reason;
+                if (Payloads.PayloadValidator.DetectKind(data, out reason) != Payloads.PayloadKind.QuicInitial)
+                {
+                    error = reason;
+                    return null;
+                }
+
+                source = "выбран вручную: " + System.IO.Path.GetFileName(path);
+                return data;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return null;
             }
         }
 

@@ -20,3 +20,6 @@ mediafilez.forgecdn.net
 soundcloud.com
 sndcdn.com
 soundcloud.cloud
+huggingface.co
+hf.co
+hf.space

@@ -39,6 +39,19 @@ namespace AutoZapret.Core
         public bool SystemDns = false;             // локальный DoH-резолвер для всей системы
         public string DohServer = "";              // выбранный DoH-сервер; пусто — по умолчанию
         public bool OwnFakeSwap = true;            // свой движок: менять QUIC-фейк на каждый поток
+
+        /// <summary>
+        /// Ручной выбор QUIC-фейка для своего движка (имя .bin из библиотеки).
+        /// Пусто — ротация как раньше. Задан и валиден — используется всегда,
+        /// даже при включённой смене фейка: явный выбор человека важнее ротации.
+        /// </summary>
+        public string OwnQuicFake = "";
+
+        /// <summary>
+        /// Фоновое снятие TLS/QUIC фейков с посещаемых сайтов (WinDivert sniff).
+        /// По умолчанию выключено: это лишний перехват пакетов и запись файлов.
+        /// </summary>
+        public bool CaptureFakes = false;
         public bool GameFilterMigrated = false;    // разовая миграция: игровой фильтр был включён
         public bool ReconnectOnStrategy = true;    // перезапускать обход при смене стратегии
         public bool ServiceMode = false;           // запускать как службу, а не как процесс
@@ -338,6 +351,8 @@ namespace AutoZapret.Core
                 s.ServiceRestartOnStrategy = Json.GetBool(zapret, "serviceRestartOnStrategy", s.ServiceRestartOnStrategy);
                 s.SystemDns = Json.GetBool(zapret, "systemDns", s.SystemDns);
                 s.OwnFakeSwap = Json.GetBool(zapret, "ownFakeSwap", s.OwnFakeSwap);
+                s.OwnQuicFake = Json.GetString(zapret, "ownQuicFake", s.OwnQuicFake);
+                s.CaptureFakes = Json.GetBool(zapret, "captureFakes", s.CaptureFakes);
 
                 // Разовая миграция: раньше «включать обход при старте» было
                 // включено по умолчанию, и приложение само лезло в сеть при
@@ -504,6 +519,8 @@ namespace AutoZapret.Core
                 "serviceRestartOnStrategy", ServiceRestartOnStrategy,
                 "systemDns", SystemDns,
                 "ownFakeSwap", OwnFakeSwap,
+                "ownQuicFake", OwnQuicFake,
+                "captureFakes", CaptureFakes,
                 "serviceMode", ServiceMode,
                 "autoPilot", AutoPilot,
                 "autoPilotCooldown", AutoPilotCooldownMinutes,
@@ -645,6 +662,31 @@ namespace AutoZapret.Core
             if (AutoPilotMinTargets > 10) AutoPilotMinTargets = 10;
 
             if (string.IsNullOrEmpty(EngineVersion)) EngineVersion = "";
+
+            // Имя фейка — только имя файла, без путей: значение приходит из UI
+            // и из settings.json, который можно поправить руками. Путь наружу
+            // (.., абсолютный путь) иначе увёл бы выбор в произвольный файл.
+            OwnQuicFake = NormalizeFakeFileName(OwnQuicFake);
+        }
+
+        /// <summary>
+        /// Оставляет от строки только безопасное имя .bin (без каталогов).
+        /// Пустая строка означает «выбор не задан».
+        /// </summary>
+        public static string NormalizeFakeFileName(string value)
+        {
+            string name = (value ?? "").Trim();
+            if (name.Length == 0) return "";
+
+            int slash = name.LastIndexOfAny(new[] { '\\', '/' });
+            if (slash >= 0) name = name.Substring(slash + 1);
+
+            name = name.Trim();
+            if (name.Length == 0 || name == "." || name == "..") return "";
+            if (name.IndexOfAny(new[] { ':', '*', '?', '"', '<', '>', '|' }) >= 0) return "";
+            if (!name.EndsWith(".bin", StringComparison.OrdinalIgnoreCase)) return "";
+
+            return name;
         }
 
         /// <summary>

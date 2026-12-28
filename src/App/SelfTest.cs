@@ -274,6 +274,7 @@ namespace AutoZapret.App
                 Section("список DoH и смена QUIC-фейка");
                 TestDohList();
                 TestQuicFakeSwap();
+                TestFakeCaptureAndCheck();
 
                 Section("источники hosts");
                 TestHostsSources();
@@ -544,6 +545,30 @@ namespace AutoZapret.App
                 "[" + dohBack.DohServer + "]");
             Check("DoH: смена QUIC-фейка пережила сохранение",
                 !dohBack.OwnFakeSwap, dohBack.OwnFakeSwap.ToString());
+
+            // ---- ручной выбор QUIC-фейка и фоновое снятие
+            Check("QUIC-фейк: по умолчанию выбор не задан",
+                new Settings().OwnQuicFake.Length == 0, "[" + new Settings().OwnQuicFake + "]");
+            Check("фоновое снятие фейков: по умолчанию выключено",
+                !new Settings().CaptureFakes, new Settings().CaptureFakes.ToString());
+
+            probe.OwnQuicFake = "  C:\\temp\\quic_initial_custom.bin ";
+            probe.CaptureFakes = true;
+            probe.Save();
+
+            Settings fakeBack = Settings.Load();
+            Check("QUIC-фейк: ручной выбор пережил сохранение",
+                fakeBack.OwnQuicFake == "quic_initial_custom.bin",
+                "[" + fakeBack.OwnQuicFake + "]");
+            Check("фоновое снятие фейков: настройка пережила сохранение",
+                fakeBack.CaptureFakes, fakeBack.CaptureFakes.ToString());
+
+            Check("QUIC-фейк: не-.bin отбрасывается",
+                Settings.NormalizeFakeFileName("evil.exe").Length == 0,
+                Settings.NormalizeFakeFileName("evil.exe"));
+            Check("QUIC-фейк: путь от каталога не убегает",
+                Settings.NormalizeFakeFileName("../quic.bin") == "quic.bin",
+                Settings.NormalizeFakeFileName("../quic.bin"));
 
             Settings badDoh = new Settings { DohServer = "http://dns.example.org/dns-query" };
             badDoh.Normalize();
@@ -7761,6 +7786,185 @@ namespace AutoZapret.App
 
             Check("QUIC-фейк: следующий поток получает другой фейк",
                 different, source1 + " → " + source2);
+
+            // ---- ручной выбор: всегда один и тот же файл, даже при ротации
+            string fixedPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                "az-selftest-quic-" + Guid.NewGuid().ToString("N") + ".bin");
+
+            try
+            {
+                AutoZapret.Payloads.GeneratedFake chosen =
+                    AutoZapret.Payloads.FakeGenerator.QuicInitial(1280, "custom.example");
+                System.IO.File.WriteAllBytes(fixedPath, chosen.Data);
+
+                AutoZapret.Zapret.Own.OwnEngine fixedEngine =
+                    new AutoZapret.Zapret.Own.OwnEngine(new AutoZapret.Zapret.Own.OwnEngineOptions
+                    {
+                        FakeSwap = true,
+                        QuicFakeFile = fixedPath
+                    });
+
+                string fixedSource1, fixedSource2;
+                byte[] a = fixedEngine.NextQuicFake("", out fixedSource1);
+                byte[] b = fixedEngine.NextQuicFake("", out fixedSource2);
+
+                Check("QUIC-фейк: ручной выбор сильнее ротации",
+                    a != null && b != null && SameBytes(a, chosen.Data) && SameBytes(b, chosen.Data),
+                    fixedSource1 + " / " + fixedSource2);
+
+                Check("QUIC-фейк: источник назван как ручной",
+                    fixedSource1.IndexOf("вручную", StringComparison.Ordinal) >= 0, fixedSource1);
+
+                // Битый файл не ломает движок — честно откатывается на ротацию
+                System.IO.File.WriteAllBytes(fixedPath, new byte[] { 1, 2, 3, 4, 5 });
+
+                AutoZapret.Zapret.Own.OwnEngine badEngine =
+                    new AutoZapret.Zapret.Own.OwnEngine(new AutoZapret.Zapret.Own.OwnEngineOptions
+                    {
+                        FakeSwap = true,
+                        QuicFakeFile = fixedPath
+                    });
+
+                string fallbackSource;
+                byte[] fallback = badEngine.NextQuicFake("", out fallbackSource);
+
+                Check("QUIC-фейк: битый ручной файл откатывает на ротацию",
+                    fallback != null && fallback.Length >= 1200 &&
+                    fallbackSource.IndexOf("вручную", StringComparison.Ordinal) < 0,
+                    fallbackSource);
+            }
+            finally
+            {
+                try { System.IO.File.Delete(fixedPath); } catch { }
+            }
+
+            // ---- fake без профилей тоже обязан ловить UDP/443:
+            // иначе выбранный QUIC-фейк просто не доходит до движка.
+            AutoZapret.Zapret.Own.OwnProfileSet single =
+                AutoZapret.Zapret.Own.OwnProfileSet.Single(
+                    new AutoZapret.Zapret.Own.TechniqueOptions
+                    {
+                        Kind = AutoZapret.Zapret.Own.Technique.Fake
+                    }, null);
+
+            string udpFilter = single.FilterExpression(true);
+
+            Check("QUIC-фейк: техника fake ловит UDP/443",
+                single.HasUdp && udpFilter.IndexOf("udp.DstPort == 443", StringComparison.Ordinal) >= 0,
+                udpFilter);
+        }
+
+        /// <summary>
+        /// Снятие/проверка фейков: QUIC Initial с настоящим SNI и расшифровкой,
+        /// вердикты проверки «фейк → сайты», отбраковка не-TLS/QUIC файлов.
+        /// Сеть не нужна — всё на подготовленных данных.
+        /// </summary>
+        private static void TestFakeCaptureAndCheck()
+        {
+            // ---- настоящий QUIC Initial с SNI внутри (RFC 9000/9001)
+            byte[] quic = AutoZapret.Payloads.QuicCrypto.BuildInitialWithSni("www.youtube.com", 1200);
+            string reason;
+            AutoZapret.Payloads.PayloadKind kind =
+                AutoZapret.Payloads.PayloadValidator.DetectKind(quic, out reason);
+
+            Check("QUIC с SNI: валидатор принял",
+                kind == AutoZapret.Payloads.PayloadKind.QuicInitial && quic.Length >= 1200,
+                quic.Length + " Б, " + reason);
+
+            string sni = "";
+            bool extracted = AutoZapret.Payloads.QuicCrypto.TryExtractSni(quic, out sni);
+
+            Check("QUIC с SNI: SNI расшифрован из Initial",
+                extracted && sni == "www.youtube.com", extracted ? sni : "не извлёкся");
+
+            bool garbageSafe = !AutoZapret.Payloads.QuicCrypto.TryExtractSni(
+                new byte[] { 0xC0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8 }, out sni);
+
+            Check("QUIC с SNI: мусор не роняет разбор", garbageSafe, "ok");
+
+            // ---- вердикты проверки
+            Check("проверка фейка: пробит",
+                AutoZapret.Diag.FakeChecker.VerdictFor(false, true) == "пробит",
+                AutoZapret.Diag.FakeChecker.VerdictFor(false, true));
+            Check("проверка фейка: открывался и так",
+                AutoZapret.Diag.FakeChecker.VerdictFor(true, true) == "открывался и так",
+                AutoZapret.Diag.FakeChecker.VerdictFor(true, true));
+            Check("проверка фейка: не пробит",
+                AutoZapret.Diag.FakeChecker.VerdictFor(false, false) == "не пробит",
+                AutoZapret.Diag.FakeChecker.VerdictFor(false, false));
+            Check("проверка фейка: сломался",
+                AutoZapret.Diag.FakeChecker.VerdictFor(true, false) == "сломался",
+                AutoZapret.Diag.FakeChecker.VerdictFor(true, false));
+
+            AutoZapret.Diag.FakeCheckResult result = new AutoZapret.Diag.FakeCheckResult
+            {
+                Total = 3,
+                BaselineOk = 1,
+                Items =
+                {
+                    new AutoZapret.Diag.FakeCheckItem { Name = "youtube", BeforeOk = false },
+                    new AutoZapret.Diag.FakeCheckItem { Name = "discord", BeforeOk = false },
+                    new AutoZapret.Diag.FakeCheckItem { Name = "google", BeforeOk = true }
+                }
+            };
+
+            AutoZapret.Diag.ProbeReport after = new AutoZapret.Diag.ProbeReport { Total = 3 };
+            after.Results.Add(new AutoZapret.Diag.ProbeResult { Name = "youtube", Ok = true });
+            after.Results.Add(new AutoZapret.Diag.ProbeResult { Name = "discord", Ok = false, Error = "таймаут" });
+            after.Results.Add(new AutoZapret.Diag.ProbeResult { Name = "google", Ok = true });
+
+            AutoZapret.Diag.FakeChecker.ApplyAfter(result, after);
+
+            string summary = result.Summary();
+
+            Check("проверка фейка: доступно 2/3 и пробит 1",
+                result.AfterOk == 2 && result.Passed == 1 && result.Broke == 0 &&
+                summary.IndexOf("доступно с фейком 2/3", StringComparison.Ordinal) >= 0 &&
+                summary.IndexOf("пробито новых 1", StringComparison.Ordinal) >= 0,
+                summary);
+
+            Check("проверка фейка: причина непрошедшей цели сохранена",
+                result.Items[1].AfterError == "таймаут" && result.Items[1].Verdict == "не пробит",
+                result.Items[1].AfterError);
+
+            // ---- проверка файла: STUN/битый не годится, TLS/QUIC годится
+            string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+                "az-selftest-check-" + Guid.NewGuid().ToString("N") + ".bin");
+
+            try
+            {
+                AutoZapret.Payloads.GeneratedFake tls =
+                    AutoZapret.Payloads.FakeGenerator.TlsClientHello("example.com");
+                System.IO.File.WriteAllBytes(tmp, tls.Data);
+
+                AutoZapret.Payloads.Payload inspected = AutoZapret.Diag.FakeChecker.InspectFake(tmp);
+
+                Check("проверка фейка: TLS .bin принят",
+                    inspected.Valid && inspected.Kind == AutoZapret.Payloads.PayloadKind.TlsClientHello,
+                    inspected.InvalidReason);
+
+                byte[] stun = new byte[20];
+                stun[0] = 0x00; stun[1] = 0x01; stun[2] = 0x00; stun[3] = 0x00;
+                stun[4] = 0x21; stun[5] = 0x12; stun[6] = 0xA4; stun[7] = 0x42;
+                System.IO.File.WriteAllBytes(tmp, stun);
+
+                AutoZapret.Payloads.Payload stunPayload = AutoZapret.Diag.FakeChecker.InspectFake(tmp);
+
+                Check("проверка фейка: STUN .bin отклонён", !stunPayload.Valid,
+                    stunPayload.InvalidReason);
+            }
+            finally
+            {
+                try { System.IO.File.Delete(tmp); } catch { }
+            }
+
+            // ---- свои фейки живут вне assets (переживают обновление)
+            string userDir = Paths.UserFakesDir;
+
+            Check("свои фейки: каталог в data/state, вне assets",
+                userDir.IndexOf(Paths.StateDir, StringComparison.OrdinalIgnoreCase) == 0 &&
+                userDir.IndexOf("assets", StringComparison.OrdinalIgnoreCase) < 0,
+                userDir);
         }
 
         /// <summary>
@@ -8259,6 +8463,24 @@ namespace AutoZapret.App
 
                 Check("стартовый набор: gofile.io включён", hasGofile,
                     "записей " + startEntries.Count);
+
+                bool hasHuggingFace = false, hasHfCo = false, hasHfSpace = false;
+
+                foreach (AutoZapret.Lists.ListEntry entry in startEntries)
+                {
+                    if (!entry.Enabled) continue;
+
+                    string value = entry.Value.ToLowerInvariant();
+                    if (value == "huggingface.co") hasHuggingFace = true;
+                    if (value == "hf.co") hasHfCo = true;
+                    if (value == "hf.space") hasHfSpace = true;
+                }
+
+                Check("стартовый набор: домены Hugging Face включены",
+                    hasHuggingFace && hasHfCo && hasHfSpace,
+                    (hasHuggingFace ? "huggingface.co " : "") +
+                    (hasHfCo ? "hf.co " : "") +
+                    (hasHfSpace ? "hf.space" : ""));
 
                 Check("стартовый набор: только домены, шапка не стала записями", junk == 0,
                     junk + " мусорных из " + startEntries.Count);

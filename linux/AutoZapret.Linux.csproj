@@ -31,9 +31,9 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
 
-    <Version>0.3.10</Version>
-    <FileVersion>0.3.10.0</FileVersion>
-    <AssemblyVersion>0.3.10.0</AssemblyVersion>
+    <Version>0.4.0</Version>
+    <FileVersion>0.4.0.0</FileVersion>
+    <AssemblyVersion>0.4.0.0</AssemblyVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -51,7 +51,11 @@
          проблемы от известных. -->
 
     <Compile Include="../src/Lists/*.cs" />
-    <Compile Include="../src/Payloads/*.cs" />
+    <!-- FakeCapture/BackgroundFakeCapture завязаны на WinDivert (Windows-only);
+         QuicCrypto.cs — чистый BCL и остаётся. Linux-сборка не использует
+         съём фейков через WinDivert; исключаем, чтобы не тянуть P/Invoke. -->
+    <Compile Include="../src/Payloads/*.cs"
+             Exclude="../src/Payloads/FakeCapture.cs;../src/Payloads/BackgroundFakeCapture.cs" />
     <Compile Include="../src/Proxy/*.cs" />
 
     <!-- Стратегии: разбор .bat, хранение, обмен. Всё это чистый BCL. -->

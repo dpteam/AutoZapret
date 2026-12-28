@@ -547,6 +547,11 @@ CI качает движок (`tools\fetch-engine.ps1`) и запускает `-
 
 ---
 
+| **Ручной QUIC-фейк не доходил до движка без профилей** | В тестовом режиме (`Profiles == null`) `udpWanted` включался только для `UdpLen`, а `BuildFilter` ловил только TCP ClientHello. Выбранный файл лежал в `OwnEngineOptions.QuicFakeFile`, но пакеты UDP/443 до `HandleUdp` не доходили. Теперь `fake` без профилей ловит и UDP/443, а `OwnProfileSet.Single`/`ZapretLike` дают `UdpPorts {443}` для `Fake`. Проверяется selftest-ом по `FilterExpression`. |
+| **Пользовательские фейки лежали в `assets/fakes`** | Обновление программы перезаписывает `assets` целиком, поэтому сгенерированные и снятые с сайтов `.bin` терялись. Они живут в `data/state/fakes-user` (`Paths.UserFakesDir`) и индексируются `PayloadLibrary` ПЕРВЫМИ, перекрывая поставку. `assets/fakes` — только поставка и `fakes.json`. |
+| **Новые Windows-only файлы в `src/Payloads` ломают Linux** | Linux-проект берёт `src/Payloads/*.cs` целиком. `FakeCapture.cs` и `BackgroundFakeCapture.cs` зависят от `WinDivertInterop`/`PacketInfo` и исключены в `linux/AutoZapret.Linux.csproj`; `QuicCrypto.cs` — чистый BCL и остаётся. Проверять `dotnet build linux/AutoZapret.Linux.csproj`. |
+| **Сниффер фейков и движок: приоритет WinDivert** | Фоновое снятие открывает `WINDIVERT_FLAG_SNIFF` с приоритетом 5000 (выше winws 2000), но sniff-копия не забирает пакет у движка; при этом без прав администратора `WinDivertOpen` даёт код 5, и настройка честно показывает «нужны права администратора», а не молчит. `CaptureQuic` без WinDivert уходит в синтетический QUIC Initial с настоящим SNI (RFC 9000/9001) и пишет причину в `Detail`. |
+
 ## Регрессии Desktop (23.12.2026)
 
 | Симптом | Проверка |
