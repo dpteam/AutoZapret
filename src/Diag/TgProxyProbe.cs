@@ -13,6 +13,7 @@ namespace AutoZapret.Diag
         {
             int dc = 2;
             bool cfProxy = true;
+            bool media = false;
             string socks = "";
 
             for (int i = 0; i < args.Length; i++)
@@ -25,6 +26,13 @@ namespace AutoZapret.Diag
 
                 if (string.Equals(args[i], "--no-cfproxy", StringComparison.OrdinalIgnoreCase))
                     cfProxy = false;
+
+                // Медиа-DC: тот же протокол, но в obfuscated2-init номер DC
+                // отрицательный. Прокси выбирает другой домен (`kwsN-1`), и
+                // заливка файлов идёт именно этим путём — проверять его
+                // отдельно от обычного чата обязательно.
+                if (string.Equals(args[i], "--media", StringComparison.OrdinalIgnoreCase))
+                    media = true;
 
                 // Апстрим через внешний SOCKS5.
                 //
@@ -39,9 +47,10 @@ namespace AutoZapret.Diag
                 }
             }
 
-            Console.WriteLine("== сквозная проверка Telegram-прокси (DC " + dc + ") ==");
+            Console.WriteLine("== сквозная проверка Telegram-прокси (DC " + dc +
+                              (media ? ", media" : "") + ") ==");
             Console.WriteLine("   локальный прокси · резерв CfProxy: " + (cfProxy ? "включён" : "выключен"));
-            string error = TelegramRoundtrip.Temporary(dc, null, cfProxy, socks);
+            string error = TelegramRoundtrip.Temporary(media ? -dc : dc, null, cfProxy, socks);
             Console.WriteLine(error == null ? "  [ok]   получен " + TelegramRoundtrip.Answer + ", nonce совпадает" : "  [FAIL] " + error);
             return error == null ? 0 : 1;
         }

@@ -44,6 +44,8 @@ try {
 
 if ($tag) {
     $tagVersion = $tag.TrimStart('v', 'V')
+    # Пререлиз/hotfix: v0.6.3-hf1 сравнивается как 0.6.3, иначе [int]"3-hf1" падает.
+    $tagVersion = ($tagVersion -split '[-+]')[0]
 }
 
 Write-Host ("csproj:        " + $projectVersion)

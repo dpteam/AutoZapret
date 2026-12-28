@@ -31,7 +31,7 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
 
-    <Version>0.6.3</Version>
+    <Version>0.6.3-hf1</Version>
     <FileVersion>0.6.3.0</FileVersion>
     <AssemblyVersion>0.6.3.0</AssemblyVersion>
   </PropertyGroup>

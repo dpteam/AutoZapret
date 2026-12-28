@@ -56,8 +56,8 @@ jobs:
           [ -n "$TAG" ] || TAG="${{ github.ref_name }}"
           V="${TAG#v}"
 
-          if ! echo "$V" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::tag '$TAG' is not a version (expected v1.2.3)"
+          if ! echo "$V" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::tag '$TAG' is not a version (expected v1.2.3 or v1.2.3-hf1)"
             exit 1
           fi
 
@@ -374,13 +374,17 @@ jobs:
           $tag = $tag.Trim()
           $v = $tag.TrimStart('v', 'V')
 
-          if ($v -notmatch '^\d+\.\d+\.\d+$') {
-            throw "tag '$tag' is not a version (expected v1.2.3)"
+          if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') {
+            throw "tag '$tag' is not a version (expected v1.2.3 or v1.2.3-hf1)"
           }
+
+          # Пререлиз/hotfix: полная строка идёт в Version, числовая — в
+          # FileVersion/AssemblyVersion ("0.6.3-hf1" там недопустим).
+          $numeric = ($v -split '[-+]')[0]
 
           Write-Host "version: $v (from tag $tag)"
           "value=$v" >> $env:GITHUB_OUTPUT
-          "numeric=$v.0" >> $env:GITHUB_OUTPUT
+          "numeric=$numeric.0" >> $env:GITHUB_OUTPUT
 
       - name: Build
         shell: pwsh
@@ -727,4 +731,5 @@ jobs:
           generate_release_notes: true
           draft: false
           # Обычный релиз (не prerelease): с 0.6.1 выпуски считаются стабильными.
-          prerelease: false
+          # Hotfix/пререлиз с суффиксом (0.6.3-hf1) помечается автоматически.
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}

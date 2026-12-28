@@ -130,6 +130,19 @@ namespace AutoZapret.Proxy
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
+        /// Сколько подряд сессий через домен пула закрылись, не прислав данных.
+        ///
+        /// Публичный CfProxy умеет принимать WS-апгрейд и при этом не отдавать
+        /// ни байта: снаружи «пул 20 из 20 рабочих», а Telegram висит. Один
+        /// такой хост перебирается снова и снова, потому что проверка видит
+        /// только 101. Считаем именно ПОДРЯД (успешная сессия сбрасывает
+        /// счётчик), и после трёх нулей отправляем хост в карантин.
+        /// </summary>
+        private static readonly object _frontHealthGate = new object();
+        private static readonly Dictionary<string, int> _frontZero =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
         /// Локальный SOCKS5 обхода («127.0.0.1:1080»). Пусто — ходим напрямую.
         ///
         /// Нужно на Android: там обход это локальный SOCKS5, а не перехват
@@ -841,8 +854,14 @@ namespace AutoZapret.Proxy
                     if (ws != null)
                     {
                         bool silent;
-                        Bridge(client, stream, ws, hs.Tag, cltDec, cltEnc, tgEnc, tgDec, hs.Dc, out silent);
+                        long sentUp, sentDown;
+
+                        Bridge(client, stream, ws, hs.Tag, cltDec, cltEnc, tgEnc, tgDec, hs.Dc,
+                               out silent, out sentUp, out sentDown);
+
                         if (silent) MarkRouteSilence(ws, hs.Dc, hs.IsMedia);
+
+                        NoteFrontHealth(ws, hs.Dc, hs.IsMedia, sentUp, sentDown);
                     }
                     else
                     {
@@ -1626,7 +1645,7 @@ namespace AutoZapret.Proxy
         /// </summary>
         private void Bridge(TcpClient client, NetworkStream clientStream, WsClient ws, MtProtoTag tag,
                             AesCtr cltDec, AesCtr cltEnc, AesCtr tgEnc, AesCtr tgDec, int dc,
-                            out bool upstreamSilent)
+                            out bool upstreamSilent, out long totalUp, out long totalDown)
         {
             MtProtoSplitter up = new MtProtoSplitter(tag);
 
@@ -1757,6 +1776,8 @@ namespace AutoZapret.Proxy
             watchdog.Join(500);
 
             upstreamSilent = Volatile.Read(ref silent) != 0;
+            totalUp = upBytes;
+            totalDown = downBytes;
 
             // Итог сессии — всегда. Молчание в журнале («handshake прошёл,
             // дальше ничего») не даёт понять, где оборвалось: на клиенте, на
@@ -2034,6 +2055,53 @@ namespace AutoZapret.Proxy
             {
                 CfProxyPool.MarkBad(dc, isMedia, host, ws.RouteBaseDomain ?? "");
             }
+        }
+
+        /// <summary>
+        /// Публичный пул: три сессии подряд без ответа — домен в карантин.
+        ///
+        /// Проверка пула видит только `101 Switching Protocols`, а данные через
+        /// домен могут не идти вовсе. Тогда каждая новая сессия снова выбирает
+        /// тот же «рабочий» домен, и заливка файлов/медиа рвётся на середине.
+        /// Успешная сессия (down > 0) сбрасывает счётчик, поэтому случайное
+        /// закрытие клиентом не выбросит живой домен.
+        /// </summary>
+        private static void NoteFrontHealth(WsClient ws, int dc, bool isMedia, long up, long down)
+        {
+            if (ws == null) return;
+
+            string kind = ws.RouteKind ?? "";
+            string host = ws.RouteHost ?? "";
+
+            if (kind != "front" || host.Length == 0) return;
+
+            // 0/0 — это прогретое соединение, которое закрыли, не начав сессию.
+            if (up == 0) return;
+
+            string key = dc + "|" + (isMedia ? "m" : "n") + "|" + host;
+
+            lock (_frontHealthGate)
+            {
+                if (down > 0)
+                {
+                    _frontZero.Remove(key);
+                    return;
+                }
+
+                int count;
+                _frontZero.TryGetValue(key, out count);
+                count++;
+                _frontZero[key] = count;
+
+                if (count < 3) return;
+
+                _frontZero.Remove(key);
+            }
+
+            CfProxyPool.MarkBad(dc, isMedia, host, ws.RouteBaseDomain ?? "");
+            Log.Warn("PROXY", "пул CfProxy: " + host +
+                              " три сессии подряд без данных — в карантин на " +
+                              UpstreamRoutes.CooldownSec + " с");
         }
 
         // ---------------------------------------------------------------- helpers

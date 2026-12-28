@@ -41,7 +41,7 @@
     <ApplicationIcon>assets\AutoZapret.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
-    <Version>0.6.3</Version>
+    <Version>0.6.3-hf1</Version>
     <FileVersion>0.6.3.0</FileVersion>
     <AssemblyVersion>0.6.3.0</AssemblyVersion>
     <Product>AutoZapret</Product>

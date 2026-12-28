@@ -26,7 +26,7 @@ namespace AutoZapret.Proxy
         internal static string Check(int port, string secretHex, int dc, CancellationToken token = default,
                                      IPAddress address = null)
         {
-            if (dc < 1 || dc > 5) return "Нужен номер DC от 1 до 5.";
+            if (dc == 0 || Math.Abs(dc) > 5) return "Нужен номер DC от 1 до 5.";
             byte[] secret = TgProxyServer.ParseSecret(secretHex);
             if (secret == null) return "Не задан секрет локального прокси.";
             address ??= IPAddress.Loopback;
