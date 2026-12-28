@@ -227,6 +227,9 @@ namespace AutoZapret.App
                 Section("свой движок как основной");
                 TestOwnAsEngine();
 
+                Section("драйвер WinDivert");
+                TestWinDivertManager();
+
                 Section("безопасность системного DNS");
                 TestDnsSafety();
 
@@ -11138,6 +11141,54 @@ namespace AutoZapret.App
                         engine.UnavailableReason(AutoZapret.Zapret.EngineKind.Own));
                 }
             }
+        }
+
+        /// <summary>
+        /// Разбор состояния службы WinDivert. Проверяем на подготовленных
+        /// строках, а не на живой машине: там служба то есть, то нет, и
+        /// проверка превращалась бы в «как повезло».
+        /// </summary>
+        private static void TestWinDivertManager()
+        {
+            Check("WinDivert: RUNNING распознан",
+                AutoZapret.Zapret.WinDivertManager.ParseState(
+                    "SERVICE_NAME: WinDivert\n        TYPE               : 1  KERNEL_DRIVER\n" +
+                    "        STATE              : 4  RUNNING") ==
+                AutoZapret.Zapret.WinDivertManager.ServiceState.Running, "running");
+
+            Check("WinDivert: STOPPED распознан",
+                AutoZapret.Zapret.WinDivertManager.ParseState(
+                    "STATE              : 1  STOPPED") ==
+                AutoZapret.Zapret.WinDivertManager.ServiceState.Stopped, "stopped");
+
+            Check("WinDivert: 1060 = службы нет",
+                AutoZapret.Zapret.WinDivertManager.ParseState(
+                    "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\n" +
+                    "The specified service does not exist as an installed service.") ==
+                AutoZapret.Zapret.WinDivertManager.ServiceState.NotInstalled, "not-installed");
+
+            Check("WinDivert: русская ошибка 1060 = службы нет",
+                AutoZapret.Zapret.WinDivertManager.ParseState(
+                    "[SC] OpenService FAILED 1060:\n\nУказанная служба не установлена.") ==
+                AutoZapret.Zapret.WinDivertManager.ServiceState.NotInstalled, "not-installed");
+
+            Check("WinDivert: мусор не выдаётся за RUNNING",
+                AutoZapret.Zapret.WinDivertManager.ParseState("no data") !=
+                AutoZapret.Zapret.WinDivertManager.ServiceState.Running, "unknown");
+
+            string driver = AutoZapret.Zapret.WinDivertManager.DriverPath();
+            Check("WinDivert: путь драйвера — engine\\bin\\WinDivert64.sys",
+                driver.EndsWith("WinDivert64.sys", StringComparison.OrdinalIgnoreCase) &&
+                driver.StartsWith(AutoZapret.Core.Paths.EngineBinDir, StringComparison.OrdinalIgnoreCase),
+                driver);
+
+            System.Collections.Generic.Dictionary<string, object> info =
+                AutoZapret.Zapret.WinDivertManager.Describe();
+
+            Check("WinDivert: состояние для UI содержит все ключи",
+                info.ContainsKey("state") && info.ContainsKey("installed") &&
+                info.ContainsKey("image") && info.ContainsKey("fileExists") &&
+                info.ContainsKey("fromOurCopy"), Convert.ToString(info["state"]));
         }
 
         /// <summary>

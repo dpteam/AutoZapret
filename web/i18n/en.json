@@ -516,5 +516,17 @@
   "Не удалось изменить секрет": "Could not change secret",
   "Порт изменён на {0}": "Port changed to {0}",
   "Не нашёл свободный порт": "No free port found",
-  "Discord": "Discord"
+  "Discord": "Discord",
+  "Драйвер WinDivert": "WinDivert driver",
+  "Служба драйвера": "Driver service",
+  "проверка…": "checking…",
+  "Переустановить": "Reinstall",
+  "Драйвер загружен службой, поэтому при обновлении его файл занят и вручную не заменяется. «Переустановить» останавливает службу, удаляет её и создаёт заново из файла рядом с движком. Нужны права администратора — обход на это время выключается.": "The driver is held by its service, so the file cannot be replaced by hand during an update. Reinstall stops the service, deletes it and recreates it from the file next to the engine. Requires administrator rights; protection is turned off meanwhile.",
+  "остановлен": "stopped",
+  "неизвестно": "unknown",
+  "нет файла драйвера": "driver file missing",
+  "загружен из:": "loaded from:",
+  "Удаляю драйвер…": "Removing driver…",
+  "Устанавливаю драйвер…": "Installing driver…",
+  "Переустанавливаю драйвер…": "Reinstalling driver…"
 }

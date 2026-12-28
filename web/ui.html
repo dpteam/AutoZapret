@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -829,6 +829,77 @@
       </div>
 
       <div class="card">
+        <div class="card-title">Telegram-прокси</div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Адрес прослушивания</div>
+            <div class="row-hint">127.0.0.1 — только этот компьютер, 0.0.0.0 — вся локальная сеть, или IP этого компьютера</div>
+            <div class="row-hint diag-warn" id="proxy-host-warn" style="display:none">
+              Будет доступен всей локальной сети: любой в ней со ссылкой и секретом сможет подключиться к прокси
+            </div>
+          </div>
+          <input type="text" id="set-proxy-host" placeholder="127.0.0.1" spellcheck="false" autocomplete="off" aria-label="Адрес прослушивания Telegram-прокси" style="width:150px">
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Порт</div>
+            <div class="row-hint">Локальный порт прослушивания. Если Windows его зарезервировала (в netstat пусто, а запуск не идёт) — нажмите «Свободный»</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="number" id="set-proxy-port" min="1" max="65535" value="1443" style="width:90px">
+            <button class="btn" id="btn-proxy-free-port" title="Найти свободный порт и применить">Свободный</button>
+          </div>
+        </div>
+
+        <div class="row" style="align-items:flex-start">
+          <div>
+            <div class="row-label">Секрет (ключ)</div>
+            <div class="row-hint">32 hex-символа (16 байт). Входит в ссылку — после смены старые ссылки перестанут работать</div>
+            <div class="row-hint" id="proxy-secret-status"></div>
+          </div>
+          <div class="secret-actions">
+            <input type="password" id="set-proxy-secret" placeholder="••••••••" spellcheck="false" autocomplete="off" aria-label="Секрет Telegram-прокси" style="width:170px">
+            <button class="btn" id="btn-secret-apply" title="Сохранить введённый ключ">Применить</button>
+            <button class="btn" id="btn-secret-show" aria-pressed="false">Показать</button>
+            <button class="btn" id="btn-secret-regen">Новый</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Внешний релей</div>
+            <div class="row-hint">Cloudflare Worker вида cdn.имя.workers.dev. Пусто — подключаться к Telegram напрямую</div>
+            <div class="row-hint" id="relay-test-state"></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="text" id="set-proxy-relay" placeholder="cdn.example.workers.dev" style="width:170px">
+            <button class="btn" id="btn-relay-test">Проверить</button>
+            <button class="btn" id="btn-relay-help" title="Пошаговая инструкция: свой Cloudflare Worker">Как сделать свой?</button>
+          </div>
+        </div>
+
+        <!-- Публичный пул: резерв, когда ни прямой путь, ни свой релей не
+             работают. Включается осознанно: трафик идёт через чужой воркер,
+             и его владелец видит DC, объём и время (содержимое зашифровано). -->
+        <div class="row">
+          <div>
+            <div class="row-label">Публичный пул Cloudflare</div>
+            <div class="row-hint">
+              Чужие Cloudflare Worker'ы как последний резерв. Содержимое
+              зашифровано, но владелец воркера видит, к какому DC вы идёте
+              и сколько передаёте
+            </div>
+            <div class="row-hint" id="cfproxy-state"></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="switch" id="set-cf-proxy" role="switch" aria-checked="false" aria-label="Публичный пул Cloudflare"></button>
+            <button class="btn" id="btn-cfproxy-test">Проверить пул</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
         <div class="card-title">Проверка</div>
         <div class="row">
           <div>
@@ -1377,77 +1448,6 @@
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-title">Telegram-прокси</div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Адрес прослушивания</div>
-            <div class="row-hint">127.0.0.1 — только этот компьютер, 0.0.0.0 — вся локальная сеть, или IP этого компьютера</div>
-            <div class="row-hint diag-warn" id="proxy-host-warn" style="display:none">
-              Будет доступен всей локальной сети: любой в ней со ссылкой и секретом сможет подключиться к прокси
-            </div>
-          </div>
-          <input type="text" id="set-proxy-host" placeholder="127.0.0.1" spellcheck="false" autocomplete="off" aria-label="Адрес прослушивания Telegram-прокси" style="width:150px">
-        </div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Порт</div>
-            <div class="row-hint">Локальный порт прослушивания. Если Windows его зарезервировала (в netstat пусто, а запуск не идёт) — нажмите «Свободный»</div>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input type="number" id="set-proxy-port" min="1" max="65535" value="1443" style="width:90px">
-            <button class="btn" id="btn-proxy-free-port" title="Найти свободный порт и применить">Свободный</button>
-          </div>
-        </div>
-
-        <div class="row" style="align-items:flex-start">
-          <div>
-            <div class="row-label">Секрет (ключ)</div>
-            <div class="row-hint">32 hex-символа (16 байт). Входит в ссылку — после смены старые ссылки перестанут работать</div>
-            <div class="row-hint" id="proxy-secret-status"></div>
-          </div>
-          <div class="secret-actions">
-            <input type="password" id="set-proxy-secret" placeholder="••••••••" spellcheck="false" autocomplete="off" aria-label="Секрет Telegram-прокси" style="width:170px">
-            <button class="btn" id="btn-secret-apply" title="Сохранить введённый ключ">Применить</button>
-            <button class="btn" id="btn-secret-show" aria-pressed="false">Показать</button>
-            <button class="btn" id="btn-secret-regen">Новый</button>
-          </div>
-        </div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Внешний релей</div>
-            <div class="row-hint">Cloudflare Worker вида cdn.имя.workers.dev. Пусто — подключаться к Telegram напрямую</div>
-            <div class="row-hint" id="relay-test-state"></div>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input type="text" id="set-proxy-relay" placeholder="cdn.example.workers.dev" style="width:170px">
-            <button class="btn" id="btn-relay-test">Проверить</button>
-            <button class="btn" id="btn-relay-help" title="Пошаговая инструкция: свой Cloudflare Worker">Как сделать свой?</button>
-          </div>
-        </div>
-
-        <!-- Публичный пул: резерв, когда ни прямой путь, ни свой релей не
-             работают. Включается осознанно: трафик идёт через чужой воркер,
-             и его владелец видит DC, объём и время (содержимое зашифровано). -->
-        <div class="row">
-          <div>
-            <div class="row-label">Публичный пул Cloudflare</div>
-            <div class="row-hint">
-              Чужие Cloudflare Worker'ы как последний резерв. Содержимое
-              зашифровано, но владелец воркера видит, к какому DC вы идёте
-              и сколько передаёте
-            </div>
-            <div class="row-hint" id="cfproxy-state"></div>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <button class="switch" id="set-cf-proxy" role="switch" aria-checked="false" aria-label="Публичный пул Cloudflare"></button>
-            <button class="btn" id="btn-cfproxy-test">Проверить пул</button>
-          </div>
-        </div>
-      </div>
 
       <!-- HTTP-прокси для программ. Отдельно от Telegram-прокси: тот говорит
            MTProto через WebSocket, а этот понимает HTTPS_PROXY/CONNECT — то,
@@ -1704,6 +1704,29 @@ setx HTTP_PROXY "http://127.0.0.1:12334"</pre>
         </div>
 
         <div id="upd-progress" class="row-hint" role="status" style="margin-top:10px;display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Драйвер WinDivert</div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Служба драйвера</div>
+            <div class="row-hint" id="windivert-state" role="status">проверка…</div>
+            <div class="row-hint dim mono" id="windivert-path"></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn" id="btn-windivert-install">Установить</button>
+            <button class="btn" id="btn-windivert-reinstall">Переустановить</button>
+            <button class="btn" id="btn-windivert-uninstall">Удалить</button>
+          </div>
+        </div>
+
+        <div class="row-hint">
+          Драйвер загружен службой, поэтому при обновлении его файл занят и вручную не заменяется.
+          «Переустановить» останавливает службу, удаляет её и создаёт заново из файла рядом с движком.
+          Нужны права администратора — обход на это время выключается.
+        </div>
       </div>
 
       <div class="card">

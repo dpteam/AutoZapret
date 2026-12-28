@@ -975,9 +975,13 @@
         if (s.recommended) label = "★ " + label;
         if (s.custom) label += " · " + t("Своя");
         if (s.converted) label += " · v1 → v2";
-        opt.disabled = s.convertedOk === false || s.compatible === false;
-        if (opt.disabled) label += " · " + t("Несовместима");
-        opt.title = s.note || s.id;
+        // Свой движок: часть стратегий он исполняет не полностью. Такую
+        // стратегию всё равно даём выбрать (иначе список выглядит мёртвым),
+        // но подписываем — человек видит причину до запуска, а не после.
+        opt.disabled = s.convertedOk === false;
+        if (s.compatible === false || opt.disabled) label += " · " + t("Несовместима");
+        if (s.compatible === false && s.note) opt.title = s.note;
+        else opt.title = s.note || s.id;
 
         opt.textContent = label;
         return opt;
@@ -5857,6 +5861,68 @@
         send(action, {requestId: activeUpdate.requestId});
     }
 
+    var windivertBusy = false;
+
+    function renderWindivertState(msg) {
+        var info = (msg && msg.info) || {};
+        var state = info.state || "unknown";
+        var label = state === "running" ? t("работает")
+            : state === "stopped" ? t("остановлен")
+            : state === "not-installed" ? t("не установлен")
+            : t("неизвестно");
+
+        var status = document.getElementById("windivert-state");
+        if (status) {
+            status.textContent = label + (info.fileExists === false ? " · " + t("нет файла драйвера") : "");
+            status.className = "row-hint " + (state === "running" ? "diag-ok"
+                : state === "stopped" ? "diag-warn" : info.fileExists === false ? "diag-bad" : "dim");
+        }
+
+        var path = document.getElementById("windivert-path");
+        if (path) {
+            path.textContent = info.image ? t("загружен из:") + " " + info.image : "";
+            path.title = info.expected || "";
+        }
+
+        ["btn-windivert-install", "btn-windivert-reinstall", "btn-windivert-uninstall"].forEach(function (id) {
+            var button = document.getElementById(id);
+            if (button) button.disabled = windivertBusy;
+        });
+    }
+
+    function renderWindivertResult(msg) {
+        windivertBusy = false;
+        var status = document.getElementById("windivert-state");
+        if (status && msg.message) {
+            status.textContent = msg.message;
+            status.className = "row-hint " + (msg.ok ? "diag-ok" : "diag-bad");
+        }
+        send("windivert.state");
+    }
+
+    function initWindivert() {
+        function bind(action) {
+            var button = document.getElementById("btn-windivert-" + action);
+            if (!button) return;
+            button.addEventListener("click", function () {
+                if (windivertBusy) return;
+                windivertBusy = true;
+                renderWindivertState({info: {state: "unknown"}});
+                var status = document.getElementById("windivert-state");
+                if (status) {
+                    status.textContent = action === "uninstall" ? t("Удаляю драйвер…")
+                        : action === "install" ? t("Устанавливаю драйвер…")
+                        : t("Переустанавливаю драйвер…");
+                    status.className = "row-hint diag-warn";
+                }
+                send("windivert.action", {action: action});
+            });
+        }
+        bind("install");
+        bind("reinstall");
+        bind("uninstall");
+    }
+
     function initUpdates() {
         refreshUpdateButtons();
         function bindUpdate(target, mode, action, errorAction) {
@@ -6400,6 +6466,14 @@
                 renderUpdateProgress(msg);
                 break;
 
+            case "windivert.state":
+                renderWindivertState(msg);
+                break;
+
+            case "windivert.result":
+                renderWindivertResult(msg);
+                break;
+
             case "net.speed":
                 renderNetSpeed(msg);
                 break;
@@ -6528,6 +6602,7 @@
         initHttpProxy();
         initRelayHelp();
         initUpdates();
+        initWindivert();
         initButtons();
 
         // главная открыта с самого начала — опрос скорости надо запустить сразу,

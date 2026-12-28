@@ -120,6 +120,16 @@ namespace AutoZapret.Proxy
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
+        /// Релеи, у которых не нашлось адреса. Домен без A-записи не «моргнул»:
+        /// повторять его на каждом соединении — это платить 5 DNS-попыток и
+        /// получать «хост неизвестен» вместо работы. Держим 5 минут; список
+        /// доменов человек мог вписать с ошибкой и исправить.
+        /// </summary>
+        private static readonly object _relayDeadGate = new object();
+        private static readonly Dictionary<string, DateTime> _relayDeadUntil =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
         /// Локальный SOCKS5 обхода («127.0.0.1:1080»). Пусто — ходим напрямую.
         ///
         /// Нужно на Android: там обход это локальный SOCKS5, а не перехват
@@ -921,6 +931,13 @@ namespace AutoZapret.Proxy
                 {
                     if ((DateTime.UtcNow - relayStarted).TotalSeconds > RoutesBudgetSec) break;
 
+                    if (RelayQuarantined(relayItem))
+                    {
+                        Log.Debug("PROXY", "релей " + WsTunnel.Describe(relayItem) +
+                                           " пропущен: адрес не находится (пауза 5 мин)");
+                        continue;
+                    }
+
                     string relayError = "";
 
                     // Портов два, и оба настоящие. 443 — нормальный путь (TLS до
@@ -986,13 +1003,36 @@ namespace AutoZapret.Proxy
                     // Прямой путь может работать, и запрещать его из-за релея нельзя.
                     WarnThrottled("relay:" + WsTunnel.Describe(relayItem),
                         "релей " + WsTunnel.Describe(relayItem) + " не сработал: " + relayError);
+
+                    if (RelayUnresolvable(relayError))
+                        QuarantineRelay(relayItem, relayError);
                 }
             }
 
             // ---- дальше обычный прямой путь (и его пауза)
             if (UpstreamRoutes.IsDown(out downReason, out downLeft))
             {
-                error = downReason + " — повтор через " + downLeft + " с";
+                // Пауза относится к ПРЯМОМУ пути, а не ко всем маршрутам.
+                // Раньше здесь стоял безусловный return, и публичный пул
+                // CfProxy не пробовался вовсе: после первых отказов Telegram
+                // уходил в карантин, а каждое новое соединение выходило
+                // отсюда — снаружи «пул 20 из 20 рабочих, а Telegram молчит».
+                string pausedPoolError = "";
+
+                if (_cfProxy)
+                {
+                    WsClient pooled = TryCfProxy(dc, isMedia, path, out pausedPoolError);
+
+                    if (pooled != null)
+                    {
+                        tcp = null;
+                        tls = null;
+                        return pooled;
+                    }
+                }
+
+                error = downReason + " — повтор через " + downLeft + " с" +
+                        (pausedPoolError.Length > 0 ? "; публичный пул CfProxy: " + pausedPoolError : "");
                 return null;
             }
 
@@ -1187,12 +1227,12 @@ namespace AutoZapret.Proxy
             // потому что трафик идёт через ЧУЖОЙ воркер: содержимое остаётся
             // зашифрованным, но владелец видит DC, объём и время.
             //
-            // Пробуем только когда прямого пути нет вовсе. Если хоть один
-            // шлюз Telegram ответил, а сломался TLS — это не наша блокировка,
-            // и уводить трафик к чужим воркерам незачем.
+            // Пробуем всегда, когда WS-маршрута не осталось: раньше условие
+            // было «ни один адрес даже не принял TCP», и сеть, где TCP
+            // проходит, а TLS/WS режут, оставалась вообще без резерва.
             string poolError = "";
 
-            if (_cfProxy && allConnectFailed)
+            if (_cfProxy)
             {
                 WsClient pooled = TryCfProxy(dc, isMedia, path, out poolError);
 
@@ -1724,8 +1764,13 @@ namespace AutoZapret.Proxy
             // отвечает на этот вопрос сразу.
             Log.Info("PROXY", "сессия DC" + dc + " закрыта: вверх " + upBytes +
                               " Б, вниз " + downBytes + " Б" +
+                              " · маршрут " + (string.IsNullOrEmpty(ws.RouteKind) ? "?" : ws.RouteKind) +
+                              (string.IsNullOrEmpty(ws.RouteHost) ? "" : " " + ws.RouteHost) +
                               (upstreamSilent ? " (апстрим не ответил за " +
-                                  (RelaySilenceTimeoutMs / 1000) + " с)" : ""));
+                                  (RelaySilenceTimeoutMs / 1000) + " с)" : "") +
+                              (downBytes == 0 && upBytes > 0
+                                  ? " (апстрим закрыл, не прислав ни байта — маршрут не годится для данных)"
+                                  : ""));
         }
 
         /// <summary>
@@ -1919,6 +1964,58 @@ namespace AutoZapret.Proxy
         }
 
         /// <summary>Апстрим не прислал первый ответ: помечаем конкретный маршрут.</summary>
+        // ------------------------------------------------------------------ relay health
+
+        /// <summary>
+        /// Строка ошибки означает «у имени нет адреса», а не «порт занят».
+        /// Windows на NXDOMAIN говорит «Этот хост неизвестен», на NODATA —
+        /// «Запрошенное имя верно, но данные запрошенного типа не найдены».
+        /// В обоих случаях повторять бессмысленно: адреса нет.
+        /// </summary>
+        private static bool RelayUnresolvable(string error)
+        {
+            if (string.IsNullOrEmpty(error)) return false;
+
+            return error.IndexOf("хост неизвестен", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   error.IndexOf("No such host", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   error.IndexOf("данные запрошенного типа не найдены", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   error.IndexOf("nodata", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   error.IndexOf("Name or service not known", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool RelayQuarantined(string relayItem)
+        {
+            DateTime until;
+
+            lock (_relayDeadGate)
+            {
+                if (!_relayDeadUntil.TryGetValue(relayItem, out until)) return false;
+
+                if (until <= DateTime.UtcNow)
+                {
+                    _relayDeadUntil.Remove(relayItem);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static void QuarantineRelay(string relayItem, string reason)
+        {
+            bool first;
+
+            lock (_relayDeadGate)
+            {
+                first = !_relayDeadUntil.ContainsKey(relayItem);
+                _relayDeadUntil[relayItem] = DateTime.UtcNow.AddSeconds(300);
+            }
+
+            if (first)
+                Log.Warn("PROXY", "релей " + WsTunnel.Describe(relayItem) +
+                                  " не имеет адреса (" + reason + ") — не проверяю 5 мин");
+        }
+
         private static void MarkRouteSilence(WsClient ws, int dc, bool isMedia)
         {
             if (ws == null) return;

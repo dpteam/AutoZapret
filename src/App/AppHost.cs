@@ -377,6 +377,7 @@ namespace AutoZapret.App
                 SendBrowserDoh();
                 SendDohState();
                 SendSystemDns();
+                SendWindivertState();
 
                 // Автоподбор DoH при первом запуске: сохраняет лучший сервер,
                 // чтобы список не оставался с пустым выбором по умолчанию.
@@ -2690,6 +2691,92 @@ namespace AutoZapret.App
 
             // ---- первичная установка движка: без git, без консоли
             bridge.Register("engine.download", msg => RunUpdate("engine-download", msg, DownloadEngineUi));
+
+            // ---- драйвер WinDivert как служба
+            //
+            // Файл драйвера занят загруженной службой, поэтому вручную заменить
+            // его при обновлении нельзя. Здесь — честные три операции:
+            // остановить/удалить службу, создать заново из нашего файла.
+            bridge.Register("windivert.state", msg => SendWindivertState());
+
+            bridge.Register("windivert.action", msg =>
+            {
+                string action = (Json.GetString(msg, "action", "status") ?? "").ToLowerInvariant();
+
+                if (action != "install" && action != "uninstall" && action != "reinstall")
+                {
+                    _form.Bridge.Send(WebBridge.Msg("error", "action", "windivert.action",
+                        "message", "неизвестное действие с драйвером"));
+                    return;
+                }
+
+                RunInBackground("windivert-" + action, () =>
+                {
+                    string error = null;
+
+                    // Драйвер держит обход: без остановки `sc stop` вернётся,
+                    // но файл останется занятым, и «удалить» не сработает.
+                    if (!StopForUpdate())
+                        error = "не удалось остановить обход — выключите его и повторите";
+
+                    if (error == null)
+                    {
+                        int code;
+
+                        if (Elevation.IsElevated)
+                        {
+                            error = action == "install"
+                                ? WinDivertManager.Install()
+                                : action == "uninstall"
+                                    ? WinDivertManager.Uninstall()
+                                    : WinDivertManager.Reinstall();
+                            code = error == null ? 0 : 5;
+                        }
+                        else
+                        {
+                            // Отдельный короткоживущий процесс: права нужны ровно
+                            // на операцию, а не всему интерфейсу.
+                            code = Elevation.RunElevatedOperation("--windivert " + action, 120000);
+
+                            if (code == Elevation.ErrorCancelled || code == -1)
+                                error = "запрос прав отменён";
+                            else if (code != 0)
+                                error = "операция не удалась (код " + code + "), подробности в логе";
+                        }
+
+                        Log.Info("WINWS", "WinDivert " + action + ": " + (error ?? "готово"));
+                    }
+
+                    SendWindivertState();
+
+                    _form.Bridge.Send(WebBridge.Msg("windivert.result",
+                        "action", action,
+                        "ok", error == null,
+                        "message", error ??
+                            (action == "install" ? "драйвер установлен"
+                                : action == "uninstall" ? "драйвер удалён"
+                                : "драйвер переустановлен")));
+
+                    if (error != null)
+                        _tray.Notify(AppInfo.Name, "WinDivert: " + error, ToolTipIcon.Warning);
+
+                    PushState();
+                });
+            });
+        }
+
+        /// <summary>Состояние службы драйвера для настроек.</summary>
+        private void SendWindivertState()
+        {
+            try
+            {
+                _form.Bridge.Send(WebBridge.Msg("windivert.state",
+                    "info", WinDivertManager.Describe()));
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("WINWS", "состояние WinDivert: " + ex.Message);
+            }
         }
 
         // --------------------------------------------------------------- updates
@@ -8159,6 +8246,32 @@ namespace AutoZapret.App
             }
 
             if (revision != Volatile.Read(ref _catalogRevision) || _exiting || kind != _settings.EngineKind) return;
+
+            // Свой движок исполняет стратегии v1. Если в настройках остался id
+            // от zapret 2 (например, после ручной правки или старой версии),
+            // список честно не находил выбранного пункта и выглядел как
+            // «стратегию выбрать нельзя». Подставляем первый исполнимый и
+            // запоминаем — тогда в окне всегда есть действующий выбор.
+            if (kind == "own" && (selected == null || selected.Engine != "v1"))
+            {
+                foreach (object item in items)
+                {
+                    Dictionary<string, object> candidate = item as Dictionary<string, object>;
+                    if (candidate == null) continue;
+                    if (candidate.ContainsKey("compatible") && candidate["compatible"] is bool && !(bool)candidate["compatible"]) continue;
+
+                    string repairId = Convert.ToString(candidate["id"]);
+                    Strategy repair = _zapret.Strategies.Find(repairId);
+                    if (repair == null || repair.Engine != "v1") continue;
+
+                    _settings.StrategyId = repair.Id;
+                    RememberStrategy("own", repair.Id);
+                    _settings.Save();
+                    Log.Info("WINWS", "свой движок: выбранная стратегия не из v1 — подставлена " + repair.Id);
+                    break;
+                }
+            }
+
             _form.Bridge.Send(WebBridge.Msg("strategies",
                 "items", items,
                 "strategyId", _settings.StrategyId,
