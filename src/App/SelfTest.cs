@@ -11746,6 +11746,11 @@ namespace AutoZapret.App
                 AutoZapret.Proxy.CfProxyPool.HostFor(4, "notelega.co.uk") == "kws4.notelega.co.uk",
                 AutoZapret.Proxy.CfProxyPool.HostFor(4, "notelega.co.uk"));
 
+            Check("CfProxy: шаблон {dc} подставляется",
+                AutoZapret.Proxy.CfProxyPool.HostFor(4, "kws{dc}.example.com") == "kws4.example.com" &&
+                AutoZapret.Proxy.CfProxyPool.HostFor(203, "proxy-{dc}.example.com") == "proxy-2.example.com",
+                AutoZapret.Proxy.CfProxyPool.HostFor(4, "kws{dc}.example.com"));
+
             // ---- разбор списка целиком
             List<string> parsed = AutoZapret.Proxy.CfProxyPool.Parse(
                 "# комментарий\nvirkgj.com\n\nvirkgj.com\nvmmzovy.com\n");
@@ -13251,6 +13256,18 @@ namespace AutoZapret.App
 
         private static void TestProxyRoutes()
         {
+            // Состояние маршрутов хранится в data/state/tg-proxy-routes.json;
+            // selftest не имеет права трогать файл пользователя. Подменяем
+            // хранилище временным и в конце возвращаем обычное.
+            string routeDir = Path.Combine(Paths.StateDir, "selftest-proxy-routes");
+            try { if (Directory.Exists(routeDir)) Directory.Delete(routeDir, true); } catch { }
+            Directory.CreateDirectory(routeDir);
+            string routeFile = Path.Combine(routeDir, "tg-proxy-routes.json");
+            AutoZapret.Proxy.ProxyRouteBook.UseStore(
+                new AutoZapret.Proxy.ProxyRouteStateStore(routeFile));
+
+            try
+            {
             AutoZapret.Proxy.UpstreamRoutes.Reset();
 
             List<string> domains = new List<string> { "kws2.web.telegram.org", "kws2-1.web.telegram.org" };
@@ -13276,7 +13293,7 @@ namespace AutoZapret.App
                 AutoZapret.Proxy.UpstreamRoutes.Describe());
 
             // 3) упавший уходит в конец, но не пропадает
-            AutoZapret.Proxy.UpstreamRoutes.Fail("kws2.web.telegram.org", false);
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, "kws2.web.telegram.org", false);
 
             List<string> afterFail = AutoZapret.Proxy.UpstreamRoutes.Order(2, false, domains);
 
@@ -13286,7 +13303,7 @@ namespace AutoZapret.App
 
             // 4) отказ TCP убивает только СВОЙ домен, а не соседний вариант
             AutoZapret.Proxy.UpstreamRoutes.Reset();
-            AutoZapret.Proxy.UpstreamRoutes.Fail("kws2.web.telegram.org", true);
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, "kws2.web.telegram.org", true);
 
             List<string> connectFail = AutoZapret.Proxy.UpstreamRoutes.Order(2, false, domains);
 
@@ -13296,13 +13313,13 @@ namespace AutoZapret.App
 
             // 5) мягкий сбой: один раз пробуем ещё, два — пропускаем
             AutoZapret.Proxy.UpstreamRoutes.Reset();
-            AutoZapret.Proxy.UpstreamRoutes.Fail("kws2.web.telegram.org", false);
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, "kws2.web.telegram.org", false);
 
             List<string> soft1 = AutoZapret.Proxy.UpstreamRoutes.Order(2, false, domains);
             Check("маршруты: один мягкий сбой — ещё пробуем",
                 soft1.Count == 2, soft1.Count + " шт.");
 
-            AutoZapret.Proxy.UpstreamRoutes.Fail("kws2.web.telegram.org", false);
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, "kws2.web.telegram.org", false);
 
             List<string> soft2 = AutoZapret.Proxy.UpstreamRoutes.Order(2, false, domains);
             Check("маршруты: два мягких сбоя — домен пропущен",
@@ -13311,7 +13328,7 @@ namespace AutoZapret.App
 
             // 6) успех снимает и карантин, и удары
             AutoZapret.Proxy.UpstreamRoutes.Reset();
-            AutoZapret.Proxy.UpstreamRoutes.Fail("kws2.web.telegram.org", true);
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, "kws2.web.telegram.org", true);
             AutoZapret.Proxy.UpstreamRoutes.Remember(2, false, "kws2.web.telegram.org");
 
             List<string> recovered = AutoZapret.Proxy.UpstreamRoutes.Order(2, false, domains);
@@ -13401,8 +13418,8 @@ namespace AutoZapret.App
                 "kws2-1.web.telegram.org"
             };
 
-            AutoZapret.Proxy.UpstreamRoutes.Fail(both[0], true);
-            AutoZapret.Proxy.UpstreamRoutes.Fail(both[1], true);
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, both[0], true);
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, both[1], true);
 
             List<string> afterStrikes = AutoZapret.Proxy.UpstreamRoutes.Order(2, false, both);
 
@@ -13442,7 +13459,82 @@ namespace AutoZapret.App
                 dc203.Count > 0 && dc203[0].StartsWith("kws2", StringComparison.Ordinal),
                 string.Join(", ", dc203.ToArray()));
 
+            // ---- постоянное состояние маршрутов (tg-proxy-routes.json)
             AutoZapret.Proxy.UpstreamRoutes.Reset();
+            AutoZapret.Proxy.UpstreamRoutes.Remember(2, false, "kws2-1.web.telegram.org");
+            AutoZapret.Proxy.UpstreamRoutes.Fail(2, false, "kws2.web.telegram.org", true);
+            AutoZapret.Proxy.ProxyRouteBook.Flush();
+
+            Check("маршруты: файл состояния создан", File.Exists(routeFile), routeFile);
+
+            AutoZapret.Proxy.ProxyRouteStateStore stateStore =
+                new AutoZapret.Proxy.ProxyRouteStateStore(routeFile);
+            AutoZapret.Proxy.ProxyRouteState loadedState = stateStore.Load();
+
+            Check("маршруты: предпочтение сохранено на диск",
+                loadedState.PreferredRoutes.ContainsKey("2|main") &&
+                loadedState.PreferredRoutes["2|main"] == "direct:kws2-1.web.telegram.org",
+                loadedState.PreferredRoutes.ContainsKey("2|main")
+                    ? loadedState.PreferredRoutes["2|main"] : "нет");
+
+            Check("маршруты: карантин сохранён на диск",
+                loadedState.CooldownUntilUtcTicks.ContainsKey("2|main|direct:kws2.web.telegram.org"),
+                string.Join(",", loadedState.CooldownUntilUtcTicks.Keys));
+
+            // Имитация перезапуска: сессионная память очищена, книга перечитана с диска.
+            AutoZapret.Proxy.UpstreamRoutes.StopSession();
+            AutoZapret.Proxy.ProxyRouteBook.UseStore(
+                new AutoZapret.Proxy.ProxyRouteStateStore(routeFile));
+
+            List<string> restoredOrder = AutoZapret.Proxy.UpstreamRoutes.Order(2, false, domains);
+
+            Check("маршруты: после перезапуска запомненный первым",
+                restoredOrder.Count > 0 && restoredOrder[0] == "kws2-1.web.telegram.org",
+                string.Join(", ", restoredOrder.ToArray()));
+
+            Check("маршруты: карантин пережил перезапуск",
+                AutoZapret.Proxy.ProxyRouteBook.IsCooling(2, false,
+                    "direct:kws2.web.telegram.org"), "на паузе");
+
+            // Просроченный карантин не должен возвращаться после загрузки.
+            AutoZapret.Proxy.ProxyRouteState expiredState = AutoZapret.Proxy.ProxyRouteState.Empty();
+            expiredState.CooldownUntilUtcTicks["2|main|direct:kws2.web.telegram.org"] =
+                DateTimeOffset.UtcNow.AddSeconds(-5).UtcTicks;
+            stateStore.Save(expiredState);
+
+            Check("маршруты: просроченный карантин отброшен при загрузке",
+                stateStore.Load().CooldownUntilUtcTicks.Count == 0,
+                stateStore.Load().CooldownUntilUtcTicks.Count + " шт.");
+
+            // Ключи предпочтения/карантина как в прототипе.
+            Check("маршруты: DC 203 в ключе = WS-DC 2",
+                AutoZapret.Proxy.ProxyRouteBook.PreferredKey(203, true) == "2|media",
+                AutoZapret.Proxy.ProxyRouteBook.PreferredKey(203, true));
+
+            // Прямой TCP-fallback: три порта и известный адрес DC.
+            int[] tcpPorts = AutoZapret.Proxy.DcTable.TcpFallbackPorts();
+            Check("TCP fallback: порты 443, 80, 5222",
+                tcpPorts.Length == 3 && tcpPorts[0] == 443 &&
+                tcpPorts[1] == 80 && tcpPorts[2] == 5222,
+                string.Join(",", tcpPorts));
+
+            Check("TCP fallback: адрес DC известен",
+                AutoZapret.Proxy.DcTable.IpFor(2, false) == "149.154.167.51" &&
+                AutoZapret.Proxy.DcTable.IpFor(2, true) == "149.154.167.40",
+                AutoZapret.Proxy.DcTable.IpFor(2, false));
+
+            // DNS-резолвер прокси: IP-литерал возвращается как есть.
+            Check("ProxyDns: IP-литерал не ходит в сеть",
+                AutoZapret.Proxy.ProxyDns.ResolveIpv4("127.0.0.1") == "127.0.0.1",
+                AutoZapret.Proxy.ProxyDns.LastSource);
+            }
+            finally
+            {
+                AutoZapret.Proxy.UpstreamRoutes.Reset();
+                AutoZapret.Proxy.ProxyRouteBook.Flush();
+                AutoZapret.Proxy.ProxyRouteBook.UseDefaultStore();
+                try { Directory.Delete(routeDir, true); } catch { }
+            }
         }
 
         private static void TestUpdates()

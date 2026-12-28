@@ -254,6 +254,19 @@ namespace AutoZapret.Proxy
             // DC 203 ходит через WS-DC 2 — та же особенность, что и в DcTable.
             if (dc == 203) dc = 2;
 
+            baseDomain = baseDomain.Trim().TrimEnd('.');
+
+            // Свой шаблон с номером DC: `kws{dc}.example.com` или `proxy-{dc}.example.com`.
+            // Прототип поддерживал это отдельным CloudflareDomain; у нас всё
+            // в одном списке своих доменов, поэтому просто заменяем плейсхолдер.
+            if (baseDomain.IndexOf("{dc}", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string dcText = dc.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                baseDomain = System.Text.RegularExpressions.Regex.Replace(
+                    baseDomain, "\\{dc\\}", dcText, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                return baseDomain;
+            }
+
             return "kws" + dc + "." + baseDomain;
         }
 
@@ -516,7 +529,7 @@ namespace AutoZapret.Proxy
         /// Пустой список — нормальный ответ: значит пробовать нечего прямо
         /// сейчас, и вызывающий скажет это честно, а не будет ждать таймаутов.
         /// </summary>
-        public static List<string> Routes(int dc, int limit)
+        public static List<string> Routes(int dc, int limit, bool isMedia = false)
         {
             List<string> own;
             List<string> snapshot;
@@ -538,6 +551,7 @@ namespace AutoZapret.Proxy
             DateTime now = DateTime.UtcNow;
 
             HashSet<string> ownSet = new HashSet<string>(own, StringComparer.OrdinalIgnoreCase);
+            List<string> ownHosts = new List<string>();
 
             lock (Gate)
             {
@@ -553,10 +567,11 @@ namespace AutoZapret.Proxy
                 // не должен съедать весь проход.
                 foreach (string domain in own)
                 {
-                    DateTime until;
-                    if (Cooldowns.TryGetValue(domain, out until) && until > now) continue;
+                    string host = HostFor(dc, domain);
+                    if (IsHostCoolingLocked(dc, isMedia, domain, host, now)) continue;
 
-                    result.Add(HostFor(dc, domain));
+                    result.Add(host);
+                    ownHosts.Add(host);
                 }
 
                 // 2) Проверенные рабочие — следующими: они уже отвечали.
@@ -567,13 +582,11 @@ namespace AutoZapret.Proxy
                     // займёт два места из трёх.
                     if (ownSet.Contains(domain)) continue;
 
-                    DateTime until;
+                    string host = HostFor(dc, domain);
+                    if (IsHostCoolingLocked(dc, isMedia, domain, host, now)) continue;
 
-                    if (Verified.ContainsKey(domain) &&
-                        (!Cooldowns.TryGetValue(domain, out until) || until <= now))
-                    {
-                        result.Add(HostFor(dc, domain));
-                    }
+                    if (Verified.ContainsKey(domain))
+                        result.Add(host);
                 }
 
                 // 3) Остальные — если ещё есть место в проходе.
@@ -583,17 +596,60 @@ namespace AutoZapret.Proxy
                     if (ownSet.Contains(domain)) continue;
                     if (Verified.ContainsKey(domain)) continue;
 
-                    DateTime until;
+                    string host = HostFor(dc, domain);
+                    if (IsHostCoolingLocked(dc, isMedia, domain, host, now)) continue;
 
-                    if (Cooldowns.TryGetValue(domain, out until) && until > now) continue;
+                    result.Add(host);
+                }
+            }
 
-                    result.Add(HostFor(dc, domain));
+            // Предпочтительный маршрут из прошлого запуска поднимаем первым
+            // ВНУТРИ своей группы: свои домены остаются выше публичных.
+            // Это делаем ДО обрезки по limit, иначе запомненный хост мог бы
+            // не попасть в первые MaxPerPass.
+            string preferred = ProxyRouteBook.GetPreferred(dc, isMedia);
+            if (!string.IsNullOrEmpty(preferred) &&
+                (preferred.StartsWith("front:", StringComparison.Ordinal) ||
+                 preferred.StartsWith("front80:", StringComparison.Ordinal)))
+            {
+                string preferredHost = ProxyRouteBook.PreferredRouteHost(preferred);
+                int index = result.FindIndex(h => string.Equals(h, preferredHost, StringComparison.OrdinalIgnoreCase));
+
+                if (index > 0)
+                {
+                    bool preferredIsOwn = ownHosts.Exists(h =>
+                        string.Equals(h, preferredHost, StringComparison.OrdinalIgnoreCase));
+
+                    int groupStart = 0;
+
+                    if (!preferredIsOwn)
+                    {
+                        while (groupStart < result.Count &&
+                               ownHosts.Exists(h => string.Equals(h, result[groupStart], StringComparison.OrdinalIgnoreCase)))
+                            groupStart++;
+                    }
+
+                    if (groupStart < index)
+                    {
+                        string host = result[index];
+                        result.RemoveAt(index);
+                        result.Insert(groupStart, host);
+                    }
                 }
             }
 
             if (limit > 0 && result.Count > limit) result = result.GetRange(0, limit);
 
             return result;
+        }
+
+        private static bool IsHostCoolingLocked(int dc, bool isMedia, string domain, string host, DateTime now)
+        {
+            DateTime until;
+            if (Cooldowns.TryGetValue(domain, out until) && until > now) return true;
+
+            return ProxyRouteBook.IsCooling(dc, isMedia, ProxyRouteBook.FrontRoute(host, 443)) ||
+                   ProxyRouteBook.IsCooling(dc, isMedia, ProxyRouteBook.FrontRoute(host, 80));
         }
 
         /// <summary>Домен ответил — запоминаем и снимаем карантин.</summary>
@@ -608,6 +664,20 @@ namespace AutoZapret.Proxy
             }
         }
 
+        /// <summary>Домен ответил через конкретный маршрут (DC/медиа, хост и порт).</summary>
+        public static void MarkGood(int dc, bool isMedia, string host, string baseDomain, int port)
+        {
+            if (string.IsNullOrEmpty(baseDomain)) baseDomain = host;
+            MarkGood(baseDomain);
+
+            PortPlan.Remember(port);
+
+            string routeKey = ProxyRouteBook.FrontRoute(host, port);
+            ProxyRouteBook.SetPreferred(dc, isMedia, routeKey);
+            ProxyRouteBook.ClearCooldown(dc, isMedia, ProxyRouteBook.FrontRoute(host, 443));
+            ProxyRouteBook.ClearCooldown(dc, isMedia, ProxyRouteBook.FrontRoute(host, 80));
+        }
+
         /// <summary>Домен отказал — в карантин на 30 секунд.</summary>
         public static void MarkBad(string domain)
         {
@@ -618,6 +688,19 @@ namespace AutoZapret.Proxy
                 Cooldowns[domain] = DateTime.UtcNow.AddSeconds(CooldownSec);
                 Verified.Remove(domain);
             }
+        }
+
+        /// <summary>Домен отказал на конкретном маршруте: карантин ещё и в постоянной памяти.</summary>
+        public static void MarkBad(int dc, bool isMedia, string host, string baseDomain)
+        {
+            if (string.IsNullOrEmpty(baseDomain)) baseDomain = host;
+            MarkBad(baseDomain);
+
+            string routeKey = ProxyRouteBook.FrontRoute(host, 443);
+            ProxyRouteBook.SetCooldown(dc, isMedia, routeKey, CooldownSec);
+            ProxyRouteBook.SetCooldown(dc, isMedia, ProxyRouteBook.FrontRoute(host, 80), CooldownSec);
+            ProxyRouteBook.ClearPreferredIf(dc, isMedia, routeKey);
+            ProxyRouteBook.ClearPreferredIf(dc, isMedia, ProxyRouteBook.FrontRoute(host, 80));
         }
 
         /// <summary>Забыть всё: смена сети, ручная проверка, остановка прокси.</summary>

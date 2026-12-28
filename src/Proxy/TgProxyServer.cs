@@ -276,9 +276,10 @@ namespace AutoZapret.Proxy
             foreach (var client in clients) { try { client.Close(); } catch { } }
             try { pool?.Dispose(); } catch { }
 
-            // Память о маршрутах сбрасываем вместе с остановкой: сеть могла
-            // смениться, а «запомненный рабочий домен» — свойство прошлой сети.
-            UpstreamRoutes.Reset();
+            // Сессионную память (удары, пауза) сбрасываем, но предпочтения
+            // и карантин сохраняем на диск: после перезапуска порядок маршрутов
+            // и карантин восстановятся (tg-proxy-routes.json).
+            UpstreamRoutes.StopSession();
 
             // Даём потокам завершиться, но не ждём вечно.
             //
@@ -611,6 +612,7 @@ namespace AutoZapret.Proxy
             WsClient ws = null;
             TcpClient upstreamTcp = null;
             SslStream upstreamTls = null;
+            TcpClient fallbackTcp = null;
 
             try
             {
@@ -678,42 +680,10 @@ namespace AutoZapret.Proxy
                                       "так делает Telegram в режиме random padding");
                 }
 
-                // 3) апстрим: сначала готовое из пула, при промахе — обычный путь
-                //
-                // Пул экономит ДВА полных TLS-рукопожатия (до релея и от релея
-                // до Telegram). Для тестового DC его не используем: там другой
-                // путь (/apiws_test), прогревать его незачем.
-                string error = null;
-                bool fromPool = false;
-
-                var pool = _pool;
-                if (!hs.IsTestDc && pool != null)
-                    fromPool = pool.TryTake(hs.Dc, hs.IsMedia, out ws, out upstreamTcp, out upstreamTls);
-
-                if (ws == null)
-                {
-                    fromPool = false;
-                    ws = OpenUpstream(hs.Dc, hs.IsMedia, hs.IsTestDc,
-                                      out upstreamTcp, out upstreamTls, out error);
-                }
-
-                if (ws == null)
-                {
-                    WarnThrottled("upstream:" + hs.Dc, "не удалось подключиться к Telegram: " + error);
-                    lock (_gate) Stats.Failed++;
-                    return;
-                }
-
-                // 4) Заголовок только для соединения с Telegram. Клиент сразу
-                // ожидает первый ответ MTProto, лишние 64 байта ломают поток.
-                //
-                // Тег берём КЛИЕНТСКИЙ: Telegram будет разбирать наш поток тем
-                // же форматом длины, каким клиент размечен. Если объявить здесь
-                // intermediate, а клиент пришёл с abridged, дальше handshake
-                // ничего не работает.
+                // 3) Заголовок и ключи — ДО подключения к апстриму: тот же init
+                // нужен и WS-пути, и прямому TCP-fallback.
                 byte[] serverInit = MtProtoHandshake.GenerateRelayInit(hs.Dc, hs.IsMedia, hs.Tag);
 
-                // Ключи направлений
                 byte[] clientToProxyKey = hs.ClientKey;
                 byte[] clientToProxyIv = hs.ClientIv;
 
@@ -729,73 +699,88 @@ namespace AutoZapret.Proxy
                 byte[] relayDownKey, relayDownIv;
                 MtProtoHandshake.DeriveRelayReverse(serverInit, out relayDownKey, out relayDownIv);
 
-                // Наш init обязан уйти в туннель ПЕРВЫМ кадром.
-                //
-                // Это не протокол клиента, а протокол kws-точки Telegram: она
-                // ждёт obfuscated2-заголовок как начало потока. Эталон делает
-                // ровно это (`bridge.py:229` и `tg_ws_proxy.py:346` —
-                // `await ws.send(relay_init)`).
-                //
-                // Без этого кадра Telegram получает данные без заголовка, не
-                // может их разобрать и закрывает соединение. Снаружи: handshake
-                // прошёл, «через публичный пул CfProxy» в журнале есть, а
-                // клиент навсегда остаётся на «Соединение…».
-                if (!ws.SendBinary(serverInit, ReadTimeoutMs))
+                // 4) апстрим: сначала готовое из пула, при промахе — обычный
+                // путь (релей → прямой с DoH-резолвом → CfProxy), и только
+                // если WS не вышел вовсе — прямой TCP-fallback к DC.
+                string error = null;
+                bool fromPool = false;
+
+                var pool = _pool;
+                if (!hs.IsTestDc && pool != null)
+                    fromPool = pool.TryTake(hs.Dc, hs.IsMedia, out ws, out upstreamTcp, out upstreamTls);
+
+                if (ws == null)
                 {
-                    if (!fromPool)
-                    {
-                        Log.Warn("PROXY", "не удалось отправить init в туннель — соединение закрыто");
-                        return;
-                    }
-
-                    // Прогретое соединение могло умереть, пока лежало: сервер
-                    // закрывает простаивающие, и узнать об этом заранее нельзя.
-                    //
-                    // Это НЕ ошибка клиента и не повод ему отказывать: молча
-                    // строим обычное и отправляем ТОТ ЖЕ init (ключи выведены
-                    // из него, а не из соединения). Клиент увидит только чуть
-                    // большую задержку — вместо «прокси сломался».
-                    Log.Debug("PROXY", "прогретое соединение не приняло init — строю обычное");
-
-                    CloseUpstream(ref ws, ref upstreamTcp, ref upstreamTls);
-
-                    error = null;
+                    fromPool = false;
                     ws = OpenUpstream(hs.Dc, hs.IsMedia, hs.IsTestDc,
                                       out upstreamTcp, out upstreamTls, out error);
+                }
 
-                    if (ws == null || !ws.SendBinary(serverInit, ReadTimeoutMs))
+                string fallbackRouteKey = "";
+
+                if (ws == null)
+                {
+                    string fallbackError;
+                    fallbackTcp = OpenTcpFallback(hs.Dc, hs.IsMedia, hs.IsTestDc,
+                                                  serverInit, out fallbackRouteKey, out fallbackError);
+
+                    if (fallbackTcp == null)
                     {
                         WarnThrottled("upstream:" + hs.Dc,
-                            "не удалось подключиться к Telegram: " +
-                            (error ?? "туннель закрылся"));
+                            "не удалось подключиться к Telegram: " + error +
+                            "; TCP fallback: " + fallbackError);
                         lock (_gate) Stats.Failed++;
                         return;
                     }
-
-                    fromPool = false;
                 }
 
-                // Пул знает, куда ходить: следующее соединение этого направления
-                // должно найти готовое. Ставим ПОСЛЕ успеха — неудачный прогрев
-                // не должен гонять перебор маршрутов вхолостую.
-                if (!hs.IsTestDc) _pool?.Warmup(hs.Dc, hs.IsMedia);
+                if (ws != null)
+                {
+                    // Наш init обязан уйти в туннель ПЕРВЫМ кадром.
+                    // Без него Telegram получает данные без obfuscated2-заголовка
+                    // и закрывает соединение.
+                    if (!ws.SendBinary(serverInit, ReadTimeoutMs))
+                    {
+                        if (!fromPool)
+                        {
+                            Log.Warn("PROXY", "не удалось отправить init в туннель — соединение закрыто");
+                            return;
+                        }
+
+                        // Прогретое соединение могло умереть, пока лежало:
+                        // строим обычное и отправляем тот же init (ключи
+                        // выведены из него, а не из соединения).
+                        Log.Debug("PROXY", "прогретое соединение не приняло init — строю обычное");
+
+                        CloseUpstream(ref ws, ref upstreamTcp, ref upstreamTls);
+
+                        error = null;
+                        ws = OpenUpstream(hs.Dc, hs.IsMedia, hs.IsTestDc,
+                                          out upstreamTcp, out upstreamTls, out error);
+
+                        if (ws == null || !ws.SendBinary(serverInit, ReadTimeoutMs))
+                        {
+                            WarnThrottled("upstream:" + hs.Dc,
+                                "не удалось подключиться к Telegram: " +
+                                (error ?? "туннель закрылся"));
+                            lock (_gate) Stats.Failed++;
+                            return;
+                        }
+
+                        fromPool = false;
+                    }
+
+                    // Пул знает, куда ходить: следующее соединение этого направления
+                    // должно найти готовое. Ставим ПОСЛЕ успеха.
+                    if (!hs.IsTestDc) _pool?.Warmup(hs.Dc, hs.IsMedia);
+                }
 
                 // 5) мост
                 //
-                // Здесь и живёт вся криптография MTProxy, и её нельзя пропустить:
-                //   клиент -> прокси : расшифровать, зашифровать к Telegram
-                //   Telegram -> прокси : расшифровать, зашифровать к клиенту
-                //
-                // Раньше мост пересылал байты как есть. Handshake проходил,
-                // «через публичный пул CfProxy» писалось в журнал, а Telegram
-                // навсегда оставался на «Соединение…»: сервер получал шифротекст
-                // от клиента, зашифрованный ДРУГИМ ключом, и молчал.
-                //
-                // Пропуски keystream — не косметика:
+                // Пропуски keystream:
                 //   * от клиента: 64 байта (его init уже израсходовал их);
                 //   * к Telegram: 64 байта (наш init тоже израсходовал);
-                //   * к клиенту и от Telegram: НЕ пропускаем — там поток
-                //     начинается с нуля.
+                //   * к клиенту и от Telegram — без пропуска.
                 using (AesCtr cltDec = new AesCtr(clientToProxyKey, clientToProxyIv))
                 using (AesCtr cltEnc = new AesCtr(proxyToClientKey, proxyToClientIv))
                 using (AesCtr tgEnc = new AesCtr(relayKey, relayIv))
@@ -804,7 +789,19 @@ namespace AutoZapret.Proxy
                     cltDec.Skip(MtProtoHandshake.HandshakeLen);
                     tgEnc.Skip(MtProtoHandshake.HandshakeLen);
 
-                    Bridge(client, stream, ws, hs.Tag, cltDec, cltEnc, tgEnc, tgDec, hs.Dc);
+                    if (ws != null)
+                    {
+                        bool silent;
+                        Bridge(client, stream, ws, hs.Tag, cltDec, cltEnc, tgEnc, tgDec, hs.Dc, out silent);
+                        if (silent) MarkRouteSilence(ws, hs.Dc, hs.IsMedia);
+                    }
+                    else
+                    {
+                        bool silent;
+                        BridgeTcp(client, stream, fallbackTcp, cltDec, cltEnc, tgEnc, tgDec, hs.Dc, out silent);
+                        if (silent && !string.IsNullOrEmpty(fallbackRouteKey))
+                            ProxyRouteBook.SetCooldown(hs.Dc, hs.IsMedia, fallbackRouteKey, UpstreamRoutes.CooldownSec);
+                    }
                 }
             }
             catch (Exception ex)
@@ -815,6 +812,7 @@ namespace AutoZapret.Proxy
             finally
             {
                 if (ws != null) { try { ws.Close(); } catch { } }
+                if (fallbackTcp != null) { try { fallbackTcp.Close(); } catch { } }
                 if (upstreamTls != null) { try { upstreamTls.Dispose(); } catch { } }
                 if (upstreamTcp != null) { try { upstreamTcp.Close(); } catch { } }
                 try { client.Close(); } catch { }
@@ -917,6 +915,10 @@ namespace AutoZapret.Proxy
                                 PortPlan.Remember(relayPort);
                                 UpstreamRoutes.Remember(dc, isMedia, relayDomain);
 
+                                relayWs.RouteKind = "relay";
+                                relayWs.RouteHost = relayDomain;
+                                relayWs.RouteBaseDomain = WsTunnel.Describe(relayItem);
+
                                 Log.Debug("PROXY", "через релей " + WsTunnel.Describe(relayItem) +
                                                    " (порт " + PortPlan.Describe(relayPort) + ") -> " +
                                                    relayDomain + path);
@@ -998,28 +1000,18 @@ namespace AutoZapret.Proxy
                 // и система разрешала его внутри — мы не видели, к какому
                 // адресу идём, и не могли отличить «второй домен» от «тот же
                 // адрес ещё раз». Отсюда и двойной таймаут.
+                // Разрешаем через ProxyDns: системный DNS и DoH наперегонки,
+                // иначе подмена DNS отправляет нас на чёрный адрес, а ошибка
+                // выглядит как «блокировка адреса».
+                string resolved = ProxyDns.ResolveIpv4(domain, 3000);
                 IPAddress address = null;
 
-                try
-                {
-                    foreach (IPAddress ip in System.Net.Dns.GetHostAddresses(domain))
-                    {
-                        if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
-                        address = ip;
-                        break;
-                    }
-                }
-                catch (Exception dnsEx)
-                {
-                    error = domain + ": DNS не ответил (" + dnsEx.Message + ")";
-                    UpstreamRoutes.Fail(domain, true);
-                    continue;
-                }
+                if (!string.IsNullOrEmpty(resolved)) IPAddress.TryParse(resolved, out address);
 
                 if (address == null)
                 {
-                    error = domain + ": нет IPv4-адреса";
-                    UpstreamRoutes.Fail(domain, true);
+                    error = domain + ": DNS не вернул IPv4 (системный и DoH)";
+                    UpstreamRoutes.Fail(dc, isMedia, domain, true);
                     continue;
                 }
 
@@ -1051,7 +1043,7 @@ namespace AutoZapret.Proxy
                     {
                         error = domain + ": " + connectError;
                         deadIps.Add(addressKey);
-                        UpstreamRoutes.Fail(domain, true);
+                        UpstreamRoutes.Fail(dc, isMedia, domain, true);
                         continue;
                     }
 
@@ -1109,7 +1101,7 @@ namespace AutoZapret.Proxy
                             ? "сертификат не от Telegram (есть: " + seen + ")"
                             : tlsEx.Message);
 
-                        UpstreamRoutes.Fail(domain, false);
+                        UpstreamRoutes.Fail(dc, isMedia, domain, false);
 
                         try { ssl.Dispose(); } catch { }
                         candidate.Close();
@@ -1122,7 +1114,7 @@ namespace AutoZapret.Proxy
                     if (ws == null)
                     {
                         error = domain + ": " + wsError;
-                        UpstreamRoutes.Fail(domain, false);
+                        UpstreamRoutes.Fail(dc, isMedia, domain, false);
                         try { ssl.Dispose(); } catch { }
                         candidate.Close();
                         continue;
@@ -1130,6 +1122,10 @@ namespace AutoZapret.Proxy
 
                     tcp = candidate;
                     tls = ssl;
+
+                    ws.RouteKind = "direct";
+                    ws.RouteHost = domain;
+                    ws.RouteBaseDomain = domain;
 
                     UpstreamRoutes.Remember(dc, isMedia, domain);
 
@@ -1139,7 +1135,7 @@ namespace AutoZapret.Proxy
                 catch (Exception ex)
                 {
                     error = domain + ": " + ex.GetType().Name;
-                    UpstreamRoutes.Fail(domain, connectStage);
+                    UpstreamRoutes.Fail(dc, isMedia, domain, connectStage);
 
                     if (ssl != null) { try { ssl.Dispose(); } catch { } }
                     if (candidate != null) { try { candidate.Close(); } catch { } }
@@ -1278,7 +1274,7 @@ namespace AutoZapret.Proxy
             CfProxyPool.EnsureLoaded();
             CfProxyPool.RefreshInBackground(false);
 
-            List<string> hosts = CfProxyPool.Routes(dc, CfProxyPool.MaxPerPass);
+            List<string> hosts = CfProxyPool.Routes(dc, CfProxyPool.MaxPerPass, isMedia);
 
             if (hosts.Count == 0)
             {
@@ -1319,8 +1315,7 @@ namespace AutoZapret.Proxy
 
                     if (ws != null)
                     {
-                        CfProxyPool.MarkGood(baseDomain);
-                        PortPlan.Remember(port);
+                        CfProxyPool.MarkGood(dc, isMedia, host, baseDomain, port);
 
                         LogCfRoute(host, port);
 
@@ -1342,7 +1337,7 @@ namespace AutoZapret.Proxy
                 // Оба порта отказали — только теперь карантин. Иначе один
                 // недоступный 443 выбрасывал бы рабочий домен на 30 секунд,
                 // и «пул не работает» было бы нашей же пометкой.
-                CfProxyPool.MarkBad(baseDomain);
+                CfProxyPool.MarkBad(dc, isMedia, host, baseDomain);
             }
 
             error = "публичный пул CfProxy не сработал (" +
@@ -1370,7 +1365,12 @@ namespace AutoZapret.Proxy
             {
                 string connectError;
 
-                client = OpenTcp(host, port, CfProxyPool.ProbeTimeoutMs, out connectError);
+                // Имя прослойки резолвим через ProxyDns (системный + DoH):
+                // подмена DNS на `kwsN.<домен>` даёт тот же «таймаут» на 443,
+                // хотя TLS с правильным SNI к настоящему адресу прошёл бы.
+                string targetIp = ProxyDns.ResolveIpv4(host, CfProxyPool.ProbeTimeoutMs) ?? host;
+
+                client = OpenTcp(targetIp, port, CfProxyPool.ProbeTimeoutMs, out connectError);
 
                 if (client == null)
                 {
@@ -1437,6 +1437,11 @@ namespace AutoZapret.Proxy
                     try { client.Close(); } catch { }
                     return null;
                 }
+
+                int dot = host.IndexOf('.');
+                ws.RouteKind = "front";
+                ws.RouteHost = host;
+                ws.RouteBaseDomain = dot > 0 ? host.Substring(dot + 1) : host;
 
                 return ws;
             }
@@ -1535,14 +1540,21 @@ namespace AutoZapret.Proxy
         /// <summary>
         /// Двунаправленный мост: TCP-клиент ↔ WS-апстрим.
         ///
-        /// Каждое направление использует отдельный поток клиента и шлюза.
+        /// Сторож первого ответа (из прототипа): если после первых байт клиента
+        /// Telegram не прислал ничего за 10 с, маршрут считается нерелеим и
+        /// помечается недоступным. Раньше чтение ждало ReadTimeoutMs (120 с),
+        /// и «соединение…» висело две минуты на одном мёртвом маршруте.
         /// </summary>
         private void Bridge(TcpClient client, NetworkStream clientStream, WsClient ws, MtProtoTag tag,
-                            AesCtr cltDec, AesCtr cltEnc, AesCtr tgEnc, AesCtr tgDec, int dc)
+                            AesCtr cltDec, AesCtr cltEnc, AesCtr tgEnc, AesCtr tgDec, int dc,
+                            out bool upstreamSilent)
         {
             MtProtoSplitter up = new MtProtoSplitter(tag);
 
-            bool running = true;
+            int running = 1;
+            long firstClientByteAt = 0;
+            int upstreamResponded = 0;
+            int silent = 0;
 
             long upBytes = 0, downBytes = 0;
 
@@ -1554,10 +1566,12 @@ namespace AutoZapret.Proxy
 
                 try
                 {
-                    while (Volatile.Read(ref running) && _running)
+                    while (Volatile.Read(ref running) == 1 && _running)
                     {
                         int n = clientStream.Read(buffer, 0, buffer.Length);
                         if (n <= 0) break;
+
+                        Interlocked.CompareExchange(ref firstClientByteAt, Environment.TickCount64, 0);
 
                         upBytes += n;
                         Interlocked.Add(ref Stats.BytesUp, n);
@@ -1572,7 +1586,7 @@ namespace AutoZapret.Proxy
                         List<byte[]> packets = up.Feed(buffer, cipher, n);
                         foreach (byte[] packet in packets)
                         {
-                            if (!ws.SendBinary(packet, ReadTimeoutMs)) { Volatile.Write(ref running, false); break; }
+                            if (!ws.SendBinary(packet, ReadTimeoutMs)) { Volatile.Write(ref running, 0); break; }
                         }
 
                     }
@@ -1581,7 +1595,7 @@ namespace AutoZapret.Proxy
                 catch { }
                 finally
                 {
-                    Volatile.Write(ref running, false);
+                    Volatile.Write(ref running, 0);
                     byte[] rest = up.Flush();
                     if (rest.Length > 0) { try { ws.SendBinary(rest, 2000); } catch { } }
                     ws.Close();
@@ -1594,13 +1608,13 @@ namespace AutoZapret.Proxy
             {
                 try
                 {
-                    while (Volatile.Read(ref running) && _running)
+                    while (Volatile.Read(ref running) == 1 && _running)
                     {
                         byte[] message = ws.ReceiveMessage(ReadTimeoutMs);
 
                         if (message == null)
                         {
-                            if (!Volatile.Read(ref running) || !_running) break;
+                            if (Volatile.Read(ref running) == 0 || !_running) break;
                             // Причина — в журнал. «Получили null» без причины
                             // уже стоило нескольких часов разбора: таймаут,
                             // обрыв и битый кадр выглядят одинаково.
@@ -1609,6 +1623,7 @@ namespace AutoZapret.Proxy
                                       (string.IsNullOrEmpty(ws.CloseReason) ? "" : ", " + ws.CloseReason));
                             break;
                         }
+                        Interlocked.Exchange(ref upstreamResponded, 1);
                         downBytes += message.Length;
                         Interlocked.Add(ref Stats.BytesDown, message.Length);
 
@@ -1626,24 +1641,263 @@ namespace AutoZapret.Proxy
                 catch { }
                 finally
                 {
-                    Volatile.Write(ref running, false);
+                    Volatile.Write(ref running, 0);
                     try { client.Close(); } catch { }
                 }
             })
             { IsBackground = true, Name = "proxy-down" };
 
+            Thread watchdog = new Thread(() =>
+            {
+                while (Volatile.Read(ref running) == 1 && _running)
+                {
+                    if (Volatile.Read(ref upstreamResponded) == 0)
+                    {
+                        long started = Interlocked.Read(ref firstClientByteAt);
+                        if (started != 0 && Environment.TickCount64 - started >= RelaySilenceTimeoutMs)
+                        {
+                            Volatile.Write(ref silent, 1);
+                            Volatile.Write(ref running, 0);
+                            try { ws.Close(); } catch { }
+                            try { client.Close(); } catch { }
+                            break;
+                        }
+                    }
+
+                    Thread.Sleep(200);
+                }
+            })
+            { IsBackground = true, Name = "proxy-watch" };
+
             toUpstream.Start();
             toClient.Start();
+            watchdog.Start();
 
             toUpstream.Join();
             toClient.Join();
+            watchdog.Join(500);
+
+            upstreamSilent = Volatile.Read(ref silent) != 0;
 
             // Итог сессии — всегда. Молчание в журнале («handshake прошёл,
             // дальше ничего») не даёт понять, где оборвалось: на клиенте, на
             // туннеле или в крипте. Одна строка с объёмом в обе стороны
             // отвечает на этот вопрос сразу.
             Log.Info("PROXY", "сессия DC" + dc + " закрыта: вверх " + upBytes +
-                              " Б, вниз " + downBytes + " Б");
+                              " Б, вниз " + downBytes + " Б" +
+                              (upstreamSilent ? " (апстрим не ответил за " +
+                                  (RelaySilenceTimeoutMs / 1000) + " с)" : ""));
+        }
+
+        /// <summary>
+        /// Мост для прямого TCP-fallback к DC (без WebSocket). Тот же сторож
+        /// первого ответа, что и у WS-моста.
+        /// </summary>
+        private void BridgeTcp(TcpClient client, NetworkStream clientStream, TcpClient upstream,
+                               AesCtr cltDec, AesCtr cltEnc, AesCtr tgEnc, AesCtr tgDec, int dc,
+                               out bool upstreamSilent)
+        {
+            NetworkStream remote = upstream.GetStream();
+            try
+            {
+                remote.ReadTimeout = ReadTimeoutMs;
+                remote.WriteTimeout = ReadTimeoutMs;
+            }
+            catch { }
+
+            int running = 1;
+            long firstClientByteAt = 0;
+            int upstreamResponded = 0;
+            int silent = 0;
+            long upBytes = 0, downBytes = 0;
+
+            Thread toUpstream = new Thread(() =>
+            {
+                byte[] buffer = new byte[65536];
+
+                try
+                {
+                    while (Volatile.Read(ref running) == 1 && _running)
+                    {
+                        int n = clientStream.Read(buffer, 0, buffer.Length);
+                        if (n <= 0) break;
+
+                        Interlocked.CompareExchange(ref firstClientByteAt, Environment.TickCount64, 0);
+
+                        upBytes += n;
+                        Interlocked.Add(ref Stats.BytesUp, n);
+
+                        cltDec.Transform(buffer, 0, n);
+                        tgEnc.Transform(buffer, 0, n);
+                        remote.Write(buffer, 0, n);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Volatile.Write(ref running, 0);
+                    try { remote.Close(); } catch { }
+                }
+            })
+            { IsBackground = true, Name = "proxy-tcp-up" };
+
+            Thread toClient = new Thread(() =>
+            {
+                byte[] buffer = new byte[65536];
+
+                try
+                {
+                    while (Volatile.Read(ref running) == 1 && _running)
+                    {
+                        int n = remote.Read(buffer, 0, buffer.Length);
+                        if (n <= 0) break;
+
+                        Interlocked.Exchange(ref upstreamResponded, 1);
+                        downBytes += n;
+                        Interlocked.Add(ref Stats.BytesDown, n);
+
+                        tgDec.Transform(buffer, 0, n);
+                        cltEnc.Transform(buffer, 0, n);
+                        clientStream.Write(buffer, 0, n);
+                        clientStream.Flush();
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Volatile.Write(ref running, 0);
+                    try { client.Close(); } catch { }
+                }
+            })
+            { IsBackground = true, Name = "proxy-tcp-down" };
+
+            Thread watchdog = new Thread(() =>
+            {
+                while (Volatile.Read(ref running) == 1 && _running)
+                {
+                    if (Volatile.Read(ref upstreamResponded) == 0)
+                    {
+                        long started = Interlocked.Read(ref firstClientByteAt);
+                        if (started != 0 && Environment.TickCount64 - started >= RelaySilenceTimeoutMs)
+                        {
+                            Volatile.Write(ref silent, 1);
+                            Volatile.Write(ref running, 0);
+                            try { remote.Close(); } catch { }
+                            try { upstream.Close(); } catch { }
+                            try { client.Close(); } catch { }
+                            break;
+                        }
+                    }
+
+                    Thread.Sleep(200);
+                }
+            })
+            { IsBackground = true, Name = "proxy-tcp-watch" };
+
+            toUpstream.Start();
+            toClient.Start();
+            watchdog.Start();
+
+            toUpstream.Join();
+            toClient.Join();
+            watchdog.Join(500);
+
+            upstreamSilent = Volatile.Read(ref silent) != 0;
+
+            Log.Info("PROXY", "TCP-сессия DC" + dc + " закрыта: вверх " + upBytes +
+                              " Б, вниз " + downBytes + " Б" +
+                              (upstreamSilent ? " (апстрим не ответил за " +
+                                  (RelaySilenceTimeoutMs / 1000) + " с)" : ""));
+        }
+
+        /// <summary>
+        /// Последний резерв, когда все WS-пути (релей, прямой, CfProxy) не
+        /// вышли: прямой TCP к адресу DC на портах 443/80/5222 с нашим
+        /// relay-init. Из прототипа; работает только после полного отказа WS.
+        /// </summary>
+        private TcpClient OpenTcpFallback(int dc, bool isMedia, bool isTest, byte[] serverInit,
+                                          out string routeKey, out string error)
+        {
+            routeKey = "";
+            error = "";
+
+            string ip = DcTable.IpFor(dc, isTest);
+            if (string.IsNullOrEmpty(ip))
+            {
+                error = "нет адреса DC" + dc;
+                return null;
+            }
+
+            List<string> errors = new List<string>();
+
+            foreach (int port in DcTable.TcpFallbackPorts())
+            {
+                string key = ProxyRouteBook.TcpRoute(ip, port);
+
+                if (ProxyRouteBook.IsCooling(dc, isMedia, key))
+                {
+                    errors.Add(ip + ":" + port + " на паузе");
+                    continue;
+                }
+
+                string connectError;
+                TcpClient tcp = OpenTcp(ip, port, 3000, out connectError);
+
+                if (tcp == null)
+                {
+                    errors.Add(ip + ":" + port + " " + connectError);
+                    ProxyRouteBook.SetCooldown(dc, isMedia, key, UpstreamRoutes.CooldownSec);
+                    continue;
+                }
+
+                try
+                {
+                    tcp.NoDelay = true;
+                    try { tcp.ReceiveBufferSize = BufferSize; tcp.SendBufferSize = BufferSize; } catch { }
+
+                    NetworkStream stream = tcp.GetStream();
+                    stream.WriteTimeout = 3000;
+                    stream.Write(serverInit, 0, serverInit.Length);
+                    stream.Flush();
+                    stream.WriteTimeout = System.Threading.Timeout.Infinite;
+
+                    routeKey = key;
+                    ProxyRouteBook.ClearCooldown(dc, isMedia, key);
+                    Log.Info("PROXY", "TCP fallback: подключён к " + ip + ":" + port);
+
+                    return tcp;
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ip + ":" + port + " " + ex.GetType().Name);
+                    try { tcp.Close(); } catch { }
+                    ProxyRouteBook.SetCooldown(dc, isMedia, key, UpstreamRoutes.CooldownSec);
+                }
+            }
+
+            error = errors.Count > 0 ? string.Join("; ", errors.ToArray()) : "нет доступных TCP-маршрутов";
+            return null;
+        }
+
+        /// <summary>Апстрим не прислал первый ответ: помечаем конкретный маршрут.</summary>
+        private static void MarkRouteSilence(WsClient ws, int dc, bool isMedia)
+        {
+            if (ws == null) return;
+
+            string kind = ws.RouteKind ?? "";
+            string host = ws.RouteHost ?? "";
+
+            Log.Warn("PROXY", "апстрим не ответил за " + (RelaySilenceTimeoutMs / 1000) +
+                              " с — маршрут " + kind + " " + host + " помечен недоступным");
+
+            if (kind == "direct" && host.Length > 0)
+            {
+                UpstreamRoutes.Fail(dc, isMedia, host, false);
+            }
+            else if (kind == "front" && host.Length > 0)
+            {
+                CfProxyPool.MarkBad(dc, isMedia, host, ws.RouteBaseDomain ?? "");
+            }
         }
 
         // ---------------------------------------------------------------- helpers

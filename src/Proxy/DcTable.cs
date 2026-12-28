@@ -88,5 +88,14 @@ namespace AutoZapret.Proxy
         {
             return test ? WsPathTest : WsPath;
         }
+
+        /// <summary>
+        /// Порты прямого TCP-fallback к DC (если WS-пути все отказали):
+        /// 443, 80 и 5222. Это последний резерв, а не основной путь.
+        /// </summary>
+        public static int[] TcpFallbackPorts()
+        {
+            return new int[] { 443, 80, 5222 };
+        }
     }
 }

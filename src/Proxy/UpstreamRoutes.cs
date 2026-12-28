@@ -94,9 +94,24 @@ namespace AutoZapret.Proxy
                 if (Good.TryGetValue(key, out good) &&
                     (now - good.SeenAt).TotalSeconds < MaxAgeSec &&
                     domains.Contains(good.Domain) &&
-                    !IsFailed(good.Domain, now))
+                    !IsFailed(dc, isMedia, good.Domain, now))
                 {
                     fresh.Add(good.Domain);
+                }
+
+                // Маршрут, запомненный в прошлом запуске (tg-proxy-routes.json):
+                // пробуем его первым, пока он есть в текущем списке и не на паузе.
+                string remembered = ProxyRouteBook.GetPreferred(dc, isMedia);
+                if (remembered.StartsWith("direct:", StringComparison.Ordinal))
+                {
+                    string host = ProxyRouteBook.PreferredRouteHost(remembered);
+                    foreach (string domain in domains)
+                    {
+                        if (!string.Equals(domain, host, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!fresh.Contains(domain) && !IsFailed(dc, isMedia, domain, now))
+                            fresh.Insert(0, domain);
+                        break;
+                    }
                 }
 
                 foreach (string domain in domains)
@@ -108,7 +123,7 @@ namespace AutoZapret.Proxy
                     int strikes;
                     if (Strikes.TryGetValue(domain, out strikes) && strikes >= 2) continue;
 
-                    if (IsFailed(domain, now)) quarantined.Add(domain);
+                    if (IsFailed(dc, isMedia, domain, now)) quarantined.Add(domain);
                     else fresh.Add(domain);
                 }
             }
@@ -152,6 +167,10 @@ namespace AutoZapret.Proxy
                 _downReason = "";
                 _downFails = 0;
             }
+
+            string routeKey = ProxyRouteBook.DirectRoute(domain);
+            ProxyRouteBook.SetPreferred(dc, isMedia, routeKey);
+            ProxyRouteBook.ClearCooldown(dc, isMedia, routeKey);
         }
 
         /// <summary>
@@ -232,7 +251,7 @@ namespace AutoZapret.Proxy
         /// в этом проходе пробовать нечего), остальное — один (ошибка TLS или
         /// WS может быть случайной).
         /// </summary>
-        public static void Fail(string domain, bool connectStage)
+        public static void Fail(int dc, bool isMedia, string domain, bool connectStage)
         {
             if (string.IsNullOrEmpty(domain)) return;
 
@@ -254,9 +273,17 @@ namespace AutoZapret.Proxy
                 foreach (string key in keys)
                     if (Good[key].Domain == domain) Good.Remove(key);
             }
+
+            string routeKey = ProxyRouteBook.DirectRoute(domain);
+            ProxyRouteBook.SetCooldown(dc, isMedia, routeKey, CooldownSec);
+            ProxyRouteBook.ClearPreferredIf(dc, isMedia, routeKey);
         }
 
-        /// <summary>Забыть всё: вызывается при остановке прокси и смене сети.</summary>
+        /// <summary>
+        /// Забыть всё, включая сохранённое на диске: ручной сброс и проверки.
+        /// Остановка прокси вызывает <see cref="StopSession"/> — она оставляет
+        /// запомненные маршруты для следующего запуска.
+        /// </summary>
         public static void Reset()
         {
             lock (Gate)
@@ -269,6 +296,29 @@ namespace AutoZapret.Proxy
                 _downReason = "";
                 _downFails = 0;
             }
+
+            ProxyRouteBook.ResetAll();
+        }
+
+        /// <summary>
+        /// Остановка прокси: сбрасываем сессионную память (удары, пауза,
+        /// «всё лежит»), но сохраняем предпочтения и карантин на диск.
+        /// После перезапуска порядок и паузы восстановятся.
+        /// </summary>
+        public static void StopSession()
+        {
+            lock (Gate)
+            {
+                Good.Clear();
+                Failed.Clear();
+                Strikes.Clear();
+
+                _downUntil = DateTime.MinValue;
+                _downReason = "";
+                _downFails = 0;
+            }
+
+            ProxyRouteBook.Flush();
         }
 
         /// <summary>Строка для лога и проверки: что помним прямо сейчас.</summary>
@@ -289,15 +339,20 @@ namespace AutoZapret.Proxy
                 foreach (KeyValuePair<string, RouteState> pair in Good)
                     parts.Add(pair.Key + " -> " + pair.Value.Domain);
 
+                string stored = ProxyRouteBook.Describe();
+                if (stored != "маршруты не запомнены") parts.Add(stored);
+
                 return string.Join(", ", parts.ToArray());
             }
         }
 
-        private static bool IsFailed(string domain, DateTime now)
+        private static bool IsFailed(int dc, bool isMedia, string domain, DateTime now)
         {
             DateTime until;
 
-            return Failed.TryGetValue(domain, out until) && until > now;
+            if (Failed.TryGetValue(domain, out until) && until > now) return true;
+
+            return ProxyRouteBook.IsCooling(dc, isMedia, ProxyRouteBook.DirectRoute(domain));
         }
 
         private static void Prune(DateTime now)

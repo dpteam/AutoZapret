@@ -65,6 +65,19 @@ namespace AutoZapret.Proxy
         public string LastError { get; private set; }
 
         /// <summary>
+        /// Каким маршрутом открыт этот апстрим: "direct", "front", "relay".
+        /// Нужно мосту: если Telegram не прислал первый ответ, виновен
+        /// конкретный маршрут, и его надо убрать из перебора.
+        /// </summary>
+        public string RouteKind { get; set; }
+
+        /// <summary>Домен/host маршрута для пометки отказа.</summary>
+        public string RouteHost { get; set; }
+
+        /// <summary>Базовый домен CfProxy (для Verified/Cooldowns пула).</summary>
+        public string RouteBaseDomain { get; set; }
+
+        /// <summary>
         /// Выполняет апгрейд. Возвращает клиент или null (с текстом ошибки).
         /// </summary>
         public static WsClient Connect(Stream stream, string host, string path, int timeoutMs, out string error)

@@ -112,7 +112,7 @@ namespace AutoZapret.Proxy
                         if (!ar.AsyncWaitHandle.WaitOne(8000))
                         {
                             error = domain + ": таймаут TCP";
-                            UpstreamRoutes.Fail(domain, true);
+                            UpstreamRoutes.Fail(dc, false, domain, true);
                             continue;
                         }
                         client.EndConnect(ar);
@@ -134,7 +134,7 @@ namespace AutoZapret.Proxy
                 catch (Exception ex)
                 {
                     error = domain + ": " + Short(ex);
-                    UpstreamRoutes.Fail(domain, false);
+                    UpstreamRoutes.Fail(dc, false, domain, false);
                 }
             }
 
@@ -168,7 +168,7 @@ namespace AutoZapret.Proxy
                         if (!ar.AsyncWaitHandle.WaitOne(8000))
                         {
                             error = domain + ": таймаут TCP";
-                            UpstreamRoutes.Fail(domain, true);
+                            UpstreamRoutes.Fail(dc, false, domain, true);
                             continue;
                         }
                         client.EndConnect(ar);
@@ -184,7 +184,7 @@ namespace AutoZapret.Proxy
                             if (ws == null)
                             {
                                 error = domain + ": " + wsError;
-                                UpstreamRoutes.Fail(domain, false);
+                                UpstreamRoutes.Fail(dc, false, domain, false);
                                 continue;
                             }
 
@@ -202,7 +202,7 @@ namespace AutoZapret.Proxy
                 catch (Exception ex)
                 {
                     error = domain + ": " + Short(ex);
-                    UpstreamRoutes.Fail(domain, false);
+                    UpstreamRoutes.Fail(dc, false, domain, false);
                 }
             }
 
