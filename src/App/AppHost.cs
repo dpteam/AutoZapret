@@ -7634,7 +7634,11 @@ namespace AutoZapret.App
             _settings.ProxyCfProxy = Json.GetBool(msg, "cfProxy", _settings.ProxyCfProxy);
             _settings.HttpProxyKeepOnExit = Json.GetBool(msg, "httpKeepOnExit", _settings.HttpProxyKeepOnExit);
             _settings.SimpleMode = Json.GetBool(msg, "simpleMode", _settings.SimpleMode);
-            _settings.MinimizeToTray = Json.GetBool(msg, "minimizeToTray", _settings.MinimizeToTray);
+            if (msg.ContainsKey("minimizeToTray"))
+            {
+                _settings.MinimizeToTray = Json.GetBool(msg, "minimizeToTray", _settings.MinimizeToTray);
+                _settings.CloseToTrayChosen = true;
+            }
             _settings.StartMinimized = Json.GetBool(msg, "startMinimized", _settings.StartMinimized);
             _settings.AutoStart = Json.GetBool(msg, "autoStart", _settings.AutoStart);
             _settings.ReconnectOnStrategy = Json.GetBool(msg, "reconnectOnStrategy", _settings.ReconnectOnStrategy);

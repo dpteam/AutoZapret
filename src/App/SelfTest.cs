@@ -432,6 +432,28 @@ namespace AutoZapret.App
             Check("тема round-trip", back.Theme == "light", back.Theme);
             Check("simpleMode round-trip", !back.SimpleMode, back.SimpleMode.ToString());
 
+            // Крестик должен закрывать окно с первого раза: «в трей» теперь
+            // только осознанный выбор, старые файлы без closeToTrayChosen
+            // читаются как обычное закрытие.
+            Check("ui: закрытие в трей по умолчанию выключено",
+                !new Settings().MinimizeToTray, new Settings().MinimizeToTray.ToString());
+
+            probe.MinimizeToTray = true;
+            probe.CloseToTrayChosen = true;
+            probe.Save();
+            Settings trayBack = Settings.Load();
+            Check("ui: выбранное закрытие в трей сохраняется",
+                trayBack.MinimizeToTray && trayBack.CloseToTrayChosen,
+                trayBack.MinimizeToTray + "/" + trayBack.CloseToTrayChosen);
+
+            probe.MinimizeToTray = false;
+            probe.CloseToTrayChosen = true;
+            probe.Save();
+            Settings trayOff = Settings.Load();
+            Check("ui: выключенное закрытие в трей сохраняется",
+                !trayOff.MinimizeToTray && trayOff.CloseToTrayChosen,
+                trayOff.MinimizeToTray + "/" + trayOff.CloseToTrayChosen);
+
             // КАЖДАЯ тема обязана пережить сохранение.
             //
             // Здесь та же ловушка, что была с EngineKind: `Normalize()` со

@@ -31,9 +31,9 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
 
-    <Version>0.3.9</Version>
-    <FileVersion>0.3.9.0</FileVersion>
-    <AssemblyVersion>0.3.9.0</AssemblyVersion>
+    <Version>0.3.10</Version>
+    <FileVersion>0.3.10.0</FileVersion>
+    <AssemblyVersion>0.3.10.0</AssemblyVersion>
   </PropertyGroup>
 
   <ItemGroup>

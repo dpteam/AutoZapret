@@ -228,9 +228,10 @@ namespace AutoZapret.Core
         // ---- ui
         public string Theme = "dark";
         public bool SimpleMode = true;
-        public bool MinimizeToTray = true;
+        public bool MinimizeToTray = false;
         public bool StartMinimized = false;
         public bool CloseToTrayHintShown = false;
+        public bool CloseToTrayChosen = false;      // пользователь явно трогал переключатель
         public string Language = "ru";              // ru | en
 
         // ---- updates
@@ -417,7 +418,15 @@ namespace AutoZapret.Core
             {
                 s.Theme = Json.GetString(ui, "theme", s.Theme);
                 s.SimpleMode = Json.GetBool(ui, "simpleMode", s.SimpleMode);
-                s.MinimizeToTray = Json.GetBool(ui, "minimizeToTray", s.MinimizeToTray);
+
+                // Раньше «Закрывать в трей» было включено по умолчанию, и крестик
+                // лишь прятал окно — приходилось закрывать дважды. Старые файлы
+                // без отметки выбора считаем согласившимися на обычное закрытие;
+                // явный выбор хранится в closeToTrayChosen.
+                s.CloseToTrayChosen = Json.GetBool(ui, "closeToTrayChosen", false);
+                s.MinimizeToTray = s.CloseToTrayChosen &&
+                                   Json.GetBool(ui, "minimizeToTray", false);
+
                 s.StartMinimized = Json.GetBool(ui, "startMinimized", s.StartMinimized);
                 s.CloseToTrayHintShown = Json.GetBool(ui, "closeToTrayHintShown", s.CloseToTrayHintShown);
                 s.Language = Json.GetString(ui, "language", s.Language);
@@ -529,6 +538,7 @@ namespace AutoZapret.Core
                 "theme", Theme,
                 "simpleMode", SimpleMode,
                 "minimizeToTray", MinimizeToTray,
+                "closeToTrayChosen", CloseToTrayChosen,
                 "startMinimized", StartMinimized,
                 "closeToTrayHintShown", CloseToTrayHintShown,
                 "language", Language);

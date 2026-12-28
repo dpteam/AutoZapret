@@ -14,8 +14,8 @@
     <ImplicitUsings>disable</ImplicitUsings>
 
     <ApplicationId>ru.autozapret.android</ApplicationId>
-    <ApplicationVersion>39</ApplicationVersion>
-    <ApplicationDisplayVersion>0.3.9</ApplicationDisplayVersion>
+    <ApplicationVersion>40</ApplicationVersion>
+    <ApplicationDisplayVersion>0.3.10</ApplicationDisplayVersion>
 
     <AssemblyName>AutoZapret.Android</AssemblyName>
     <RootNamespace>AutoZapret.Android</RootNamespace>
