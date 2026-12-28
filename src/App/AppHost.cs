@@ -362,6 +362,7 @@ namespace AutoZapret.App
                 {
                     _zapret.EnsureStrategies();
                     RepairLegacyFixStrategies();
+                    _autoPilot.EnsureEvolvedStrategies();
                 }
                 catch (Exception ex) { Log.Debug("FIX", "проверка старых фиксов: " + ex.Message); }
 
@@ -3958,7 +3959,11 @@ namespace AutoZapret.App
                 "cooldown", (long)status.CooldownLeftMinutes,
                 "lastSwitch", status.LastSwitchAt == DateTime.MinValue
                     ? "" : status.LastSwitchAt.ToString("HH:mm"),
-                "nextCheck", next));
+                "nextCheck", next,
+                "aiGeneration", (long)status.AiGeneration,
+                "aiGenomes", (long)status.AiGenomes,
+                "aiEvolved", (long)status.AiEvolved,
+                "aiTop", status.AiTop ?? ""));
         }
 
         private void SendHosts(bool ok, bool warn, string message, HostsAnalysis analysis)        {
@@ -7689,7 +7694,14 @@ namespace AutoZapret.App
                                   " → " + (own ? "свой, без winws" : "winws"));
 
                 if (_exiting) return "Приложение закрывается.";
-                if (!own) return _zapret.Start(strategyId, null, null, KindOf(_settings.EngineKind));
+                if (!own)
+                {
+                    // Эволюции ИИ хранятся в реестре, а не в файле каталога:
+                    // без этого сохранённая автопилотом `ai.evolved.*` после
+                    // перезапуска не нашлась бы при старте обхода.
+                    try { _autoPilot.EnsureEvolvedStrategies(); } catch { }
+                    return _zapret.Start(strategyId, null, null, KindOf(_settings.EngineKind));
+                }
 
                 return StartOwnWithStrategy(strategyId);
             }

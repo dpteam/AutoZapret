@@ -8,6 +8,7 @@ using System.Threading;
 using System.Windows.Forms;
 using AutoZapret.Android.Engine;
 using AutoZapret.Core;
+using AutoZapret.Orchestrator;
 using AutoZapret.Zapret;
 
 namespace AutoZapret.App
@@ -165,6 +166,9 @@ namespace AutoZapret.App
 
                 Section("автопилот");
                 TestAutoPilot();
+
+                Section("ИИ-оркестратор");
+                TestAiOrchestrator();
 
                 Section("секции каталога");
                 TestStrategySections();
@@ -4483,6 +4487,405 @@ namespace AutoZapret.App
 
                 try { System.IO.Directory.Delete(dir, true); } catch { }
             }
+        }
+
+        /// <summary>
+        /// ИИ-оркестратор: адаптация прототипа под наш каталог стратегий.
+        /// Проверяем чистые правила и файловые хранилища на временном каталоге,
+        /// без движка и без сети: Wilson, стабильные id, разбор генома из
+        /// стратегии, реестр/историю, бандита с паузами, материализацию
+        /// эволюции и удаление слабого потомка.
+        /// </summary>
+        private static void TestAiOrchestrator()
+        {
+            // ---- Wilson: та же формула, что у старого бандита
+            double wOne = WilsonScore.LowerBound(1, 1);
+            double wTen = WilsonScore.LowerBound(10, 10);
+            double wZero = WilsonScore.LowerBound(0, 0);
+            Check("ИИ: Wilson 10/10 > 1/1", wTen > wOne,
+                wTen.ToString("0.000", CultureInfo.InvariantCulture) + " vs " +
+                wOne.ToString("0.000", CultureInfo.InvariantCulture));
+            Check("ИИ: Wilson 0 проб -> 0", wZero == 0, "0");
+            Check("ИИ: Wilson совпадает с Bandit",
+                Math.Abs(wTen - Bandit.WilsonLowerBound(10, 10)) < 1e-12, "ok");
+            Check("ИИ: Wilson не выходит за [0,1]",
+                WilsonScore.LowerBound(5, 3) >= 0 && WilsonScore.LowerBound(5, 3) <= 1, "ok");
+
+            // ---- стабильный Guid и подпись генома
+            Guid sg1 = StableGuid.FromString("strategy:v1:flowseal.general");
+            Guid sg2 = StableGuid.FromString("strategy:v1:flowseal.general");
+            Guid sg3 = StableGuid.FromString("strategy:v1:flowseal.other");
+            Check("ИИ: StableGuid детерминирован", sg1 == sg2 && sg1 != sg3, sg1.ToString("N"));
+
+            Strategy baseStrategy = new Strategy
+            {
+                Id = "test.ai.base",
+                Name = "База ИИ",
+                Engine = "v1",
+                Profiles = new List<StrategyProfile>
+                {
+                    new StrategyProfile
+                    {
+                        Name = "tcp",
+                        Args = new List<string>
+                        {
+                            "--filter-tcp=443",
+                            "--dpi-desync=fake,disorder",
+                            "--dpi-desync-split-pos=1,midsld",
+                            "--dpi-desync-ttl=8",
+                            "--dpi-desync-autottl=2:2-12",
+                            "--dpi-desync-repeats=4",
+                            "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+                            "--hostlist=${LISTS}/list-general.txt",
+                            "--dpi-desync-fake-tls=bin/x.bin"
+                        }
+                    }
+                }
+            };
+
+            StrategyGenome genome = StrategyGenomeFactory.FromStrategy(baseStrategy);
+            Check("ИИ: геном разобрал составной режим",
+                genome.DesyncMode == "fake,disorder", genome.DesyncMode);
+            Check("ИИ: геном разобрал составную позицию разреза",
+                genome.SplitPosSemantic == "1,midsld", genome.SplitPosSemantic ?? "null");
+            Check("ИИ: геном разобрал ttl/repeats/autottl",
+                genome.FakeTtl == 8 && genome.RepeatCount == 4 &&
+                genome.AutoTtl && genome.AutoTtlSpec == "2:2-12",
+                (genome.FakeTtl ?? 0) + "/" + (genome.RepeatCount ?? 0) + "/" + (genome.AutoTtlSpec ?? ""));
+            Check("ИИ: геном сохранил fake-tls-mod",
+                genome.FakeTlsMod == "rnd,dupsid,sni=www.google.com", genome.FakeTlsMod ?? "null");
+            Check("ИИ: геном прошёл валидатор", StrategyGenomeValidator.IsValid(genome),
+                genome.Describe());
+
+            StrategyGenome clone = StrategyGenomeValidator.Clone(genome);
+            Check("ИИ: клон — новый id, та же подпись",
+                clone.Id != genome.Id && clone.Signature == genome.Signature, "ok");
+            clone.FakeTtl = 9;
+            Check("ИИ: изменение параметра меняет подпись",
+                clone.Signature != genome.Signature, "ok");
+
+            StrategyGenome bad = StrategyGenomeValidator.Clone(genome);
+            bad.FakeTtl = 300;
+            Check("ИИ: валидатор ловит невозможный ttl",
+                !StrategyGenomeValidator.IsValid(bad), "300");
+            bad.FakeTtl = null;
+            bad.DesyncMode = "split evil";
+            Check("ИИ: валидатор ловит мусорный режим",
+                !StrategyGenomeValidator.IsValid(bad), bad.DesyncMode);
+            bad.DesyncMode = "split";
+            bad.FakeTlsMod = null;
+            Check("ИИ: валидатор принимает split", StrategyGenomeValidator.IsValid(bad), "ok");
+
+            // ---- отпечаток сети
+            NetworkFingerprintInfo fp = new NetworkFingerprintProvider().Capture();
+            Check("ИИ: отпечаток сети совпадает с прежним хешем",
+                !string.IsNullOrEmpty(fp.Hash) &&
+                fp.Hash == AutoZapret.Diag.NetworkFingerprint.Hash(), fp.Label);
+            Check("ИИ: метка сети заполнена", !string.IsNullOrEmpty(fp.Label), fp.Label);
+
+            // ---- реестр, бандит и история JSONL
+            string aiDir = Path.Combine(Paths.StateDir, "selftest-ai");
+            try { if (Directory.Exists(aiDir)) Directory.Delete(aiDir, true); } catch { }
+            Directory.CreateDirectory(aiDir);
+
+            try
+            {
+                string regPath = Path.Combine(aiDir, "ai-orchestrator.json");
+                string histPath = Path.Combine(aiDir, "ai-history.jsonl");
+
+                AiStrategyRegistry registry = new AiStrategyRegistry(regPath);
+                registry.Load();
+                registry.Upsert(genome);
+                registry.MarkNetworkSeen("netA");
+                registry.RecordBanditOutcome(genome.Id, "netA", 0.75);
+                registry.Save();
+
+                Check("ИИ: файл реестра создан", File.Exists(regPath), regPath);
+
+                AiStrategyRegistry reloaded = new AiStrategyRegistry(regPath);
+                reloaded.Load();
+                StrategyGenome loaded = reloaded.GetByStrategyId("test.ai.base");
+                Check("ИИ: геном пережил перезапуск",
+                    loaded != null && loaded.Id == genome.Id &&
+                    loaded.DesyncMode == "fake,disorder" &&
+                    loaded.SplitPosSemantic == "1,midsld" &&
+                    loaded.AutoTtlSpec == "2:2-12" &&
+                    loaded.FakeTlsMod == genome.FakeTlsMod,
+                    loaded == null ? "null" : loaded.Describe());
+                Check("ИИ: сеть помечена увиденной", reloaded.HasSeenNetwork("netA"), "netA");
+
+                BanditStateEntry entry = reloaded.GetOrCreateBandit(genome.Id, "netA");
+                Check("ИИ: Beta-состояние пережило перезапуск",
+                    Math.Abs(entry.Alpha - 1.75) < 1e-6 && Math.Abs(entry.Beta - 1.25) < 1e-6,
+                    entry.Alpha.ToString("0.00", CultureInfo.InvariantCulture) + "/" +
+                    entry.Beta.ToString("0.00", CultureInfo.InvariantCulture));
+
+                // битый файл не должен ронять автопилот
+                File.WriteAllText(regPath, "{ broken json");
+                AiStrategyRegistry brokenReg = new AiStrategyRegistry(regPath);
+                brokenReg.Load();
+                Check("ИИ: битый реестр читается как пустой",
+                    brokenReg.GetGenomes().Count == 0, brokenReg.GetGenomes().Count.ToString());
+
+                // история проб
+                AiHistoryStore history = new AiHistoryStore(histPath);
+                Guid gid = StableGuid.FromString("history-test");
+                history.Append(new ProbeOutcome
+                {
+                    GenomeId = gid,
+                    NetworkHash = "netA",
+                    Score = 100,
+                    SuccessRate = 1.0,
+                    AvgLatencyMs = 123.5,
+                    ProcessStable = true
+                });
+                ProbeOutcome failedOutcome = new ProbeOutcome
+                {
+                    GenomeId = gid,
+                    NetworkHash = "netB",
+                    Score = 0,
+                    SuccessRate = 0.0,
+                    ProcessStable = false,
+                    FailureSignature = "network_failed"
+                };
+                failedOutcome.FailedTargetKeys.Add("youtube");
+                history.Append(failedOutcome);
+                history.Append(new ProbeOutcome
+                {
+                    GenomeId = gid,
+                    NetworkHash = "netA",
+                    Timestamp = DateTimeOffset.UtcNow.AddDays(-45),
+                    Score = 50
+                });
+
+                List<ProbeOutcome> all = history.LoadAll();
+                Check("ИИ: история проб прочитана", all.Count == 3, all.Count + " строк");
+                List<ProbeOutcome> netB = history.LoadForNetwork("netB");
+                Check("ИИ: история фильтруется по сети",
+                    netB.Count == 1 && netB[0].FailedTargetKeys.Contains("youtube") &&
+                    !netB[0].ProcessStable && netB[0].FailureSignature == "network_failed",
+                    netB.Count + " строк");
+                List<ProbeOutcome> forGenome = history.LoadFor(gid, "netA");
+                Check("ИИ: история учитывает время и задержку",
+                    forGenome.Count == 2 &&
+                    Math.Abs(forGenome[0].AvgLatencyMs - 123.5) < 0.01,
+                    forGenome.Count + " строк");
+
+                history.RotateOldEntries(30);
+                Check("ИИ: старая история вычищается",
+                    history.LoadAll().Count == 2, history.LoadAll().Count + " строк");
+
+                // ---- бандит ИИ: выбор, cooldown, исследование
+                AiStrategyRegistry banditReg = new AiStrategyRegistry(
+                    Path.Combine(aiDir, "ai-bandit.json"));
+                banditReg.Load();
+                StrategyGenome good = StrategyGenomeFactory.FromStrategy(baseStrategy);
+                good.Id = Guid.NewGuid();
+                good.StrategyId = "test.good";
+                StrategyGenome poor = StrategyGenomeFactory.FromStrategy(baseStrategy);
+                poor.Id = Guid.NewGuid();
+                poor.StrategyId = "test.poor";
+                StrategyGenome fresh = StrategyGenomeFactory.FromStrategy(baseStrategy);
+                fresh.Id = Guid.NewGuid();
+                fresh.StrategyId = "test.fresh";
+                banditReg.Upsert(good);
+                banditReg.Upsert(poor);
+                banditReg.Upsert(fresh);
+
+                for (int i = 0; i < 20; i++)
+                {
+                    banditReg.RecordBanditOutcome(good.Id, "netB", 1.0);
+                    banditReg.RecordBanditFailure(poor.Id, "netB");
+                }
+
+                BanditSelector selector = new BanditSelector(banditReg, new Random(123));
+                List<StrategyGenome> pair = new List<StrategyGenome> { good, poor };
+                int goodPicks = 0;
+                for (int i = 0; i < 100; i++)
+                {
+                    StrategyGenome picked = selector.Pick(pair, "netB", 0);
+                    if (picked != null && picked.Id == good.Id) goodPicks++;
+                }
+                Check("ИИ-бандит: предпочитает проверенного", goodPicks >= 95, goodPicks + "/100");
+                Check("ИИ-бандит: лучший известный для сети",
+                    selector.BestKnownForNetwork(pair, "netB") == good, "good");
+                Check("ИИ-бандит: на новой сети лучшего нет",
+                    selector.BestKnownForNetwork(pair, "netNew") == null, "null");
+
+                List<StrategyGenome> trio = new List<StrategyGenome> { good, poor, fresh };
+                int freshPicks = 0;
+                for (int i = 0; i < 20; i++)
+                {
+                    StrategyGenome picked = selector.Pick(trio, "netB", 1000);
+                    if (picked != null && picked.Id == fresh.Id) freshPicks++;
+                }
+                Check("ИИ-бандит: исследует неизученное", freshPicks == 20, freshPicks + "/20");
+
+                selector.RegisterFailure(poor, "network_failed");
+                Check("ИИ-бандит: отказ ставит на паузу",
+                    selector.IsBlocked(poor.Id) && selector.IsFamilyCooling(poor) &&
+                    selector.FailureSignatureCooling(poor.Id, "network_failed").Length > 0, "ok");
+                StrategyGenome afterFail = selector.Pick(pair, "netB", 0);
+                Check("ИИ-бандит: на паузе не выбирается",
+                    afterFail != null && afterFail.Id == good.Id,
+                    afterFail == null ? "null" : afterFail.StrategyId);
+                selector.RegisterSuccess(poor.Id);
+                Check("ИИ-бандит: успех снимает паузу", !selector.IsBlocked(poor.Id), "ok");
+
+                // ---- материализация эволюции
+                StrategyStore catalog = new StrategyStore();
+                Strategy s1 = AiTestStrategy("test.ai1", "Первая",
+                    "--filter-tcp=443",
+                    "--dpi-desync=split",
+                    "--dpi-desync-split-pos=10",
+                    "--dpi-desync-fake-tls=bin/fake1.bin");
+                Strategy s2 = AiTestStrategy("test.ai2", "Вторая",
+                    "--filter-tcp=443",
+                    "--dpi-desync=fake",
+                    "--dpi-desync-fake-tls-mod=rnd",
+                    "--dpi-desync-fake-tls=bin/fake2.bin",
+                    "--dpi-desync-ttl=6",
+                    "--dpi-desync-repeats=3");
+                catalog.AddOrReplace(s1);
+                catalog.AddOrReplace(s2);
+
+                AiGenomeMaterializer materializer = new AiGenomeMaterializer();
+                StrategyGenome evolved = new StrategyGenome
+                {
+                    Id = Guid.NewGuid(),
+                    StrategyId = AiGenomeMaterializer.StrategyPrefix + "test000001",
+                    Engine = "v1",
+                    BaseStrategyId = "test.ai1",
+                    Origin = StrategyOrigin.Evolved,
+                    Generation = 1,
+                    DesyncMode = "fake",
+                    SplitPos = 20,
+                    FakeTtl = 7,
+                    FakeTlsMod = "rnd",
+                    RepeatCount = 2,
+                    DisplayName = "AI-ev-test"
+                };
+
+                Strategy materialized;
+                string error;
+                bool built = materializer.EnsureStrategy(
+                    evolved, catalog, out materialized, out error);
+                Check("ИИ: эволюция материализуется в стратегию", built && materialized != null, error);
+                if (built && materialized != null)
+                {
+                    List<string> args = materialized.Profiles[0].Args;
+                    int ttlCount = 0;
+                    foreach (string a in args)
+                        if (a.StartsWith("--dpi-desync-ttl", StringComparison.Ordinal)) ttlCount++;
+
+                    Check("ИИ: параметры генома заменяют родительские",
+                        args.Contains("--dpi-desync=fake") &&
+                        args.Contains("--dpi-desync-split-pos=20") &&
+                        args.Contains("--dpi-desync-ttl=7") &&
+                        args.Contains("--dpi-desync-repeats=2") &&
+                        args.Contains("--dpi-desync-fake-tls-mod=rnd") &&
+                        !args.Contains("--dpi-desync=split") &&
+                        !args.Contains("--dpi-desync-split-pos=10"),
+                        string.Join(" ", args.ToArray()));
+                    Check("ИИ: ttl не дублируется", ttlCount == 1, ttlCount.ToString());
+                    Check("ИИ: чужие аргументы родителя сохранены",
+                        args.Contains("--filter-tcp=443") &&
+                        args.Contains("--dpi-desync-fake-tls=bin/fake1.bin"), "ok");
+                    Check("ИИ: стратегия потомка помечена как эволюция",
+                        materialized.Name == "AI-ev-test" && !materialized.Custom &&
+                        materialized.Engine == "v1" && catalog.Find(evolved.StrategyId) != null,
+                        materialized.Id);
+                }
+
+                string luaError;
+                List<string> luaArgs = AiGenomeMaterializer.ApplyGenomeToArgs(
+                    new List<string> { "--lua-desync=fake" }, evolved, out luaError);
+                Check("ИИ: v2 Lua не эволюционируется как v1",
+                    luaArgs.Count == 0 && !string.IsNullOrEmpty(luaError), luaError);
+
+                materializer.RemoveStrategy(evolved, catalog);
+                Check("ИИ: эволюция удаляется, база остаётся",
+                    catalog.Find(evolved.StrategyId) == null && catalog.Find("test.ai1") != null, "ok");
+
+                // ---- эволюция и чистка слабого потомка
+                AiStrategyRegistry evoReg = new AiStrategyRegistry(
+                    Path.Combine(aiDir, "ai-evo.json"));
+                evoReg.Load();
+                AiHistoryStore evoHistory = new AiHistoryStore(Path.Combine(aiDir, "ai-evo-history.jsonl"));
+
+                StrategyGenome p1 = StrategyGenomeFactory.FromStrategy(s1);
+                StrategyGenome p2 = StrategyGenomeFactory.FromStrategy(s2);
+                evoReg.Upsert(p1);
+                evoReg.Upsert(p2);
+                evoHistory.Append(new ProbeOutcome
+                {
+                    GenomeId = p1.Id, NetworkHash = "netE", Score = 100, SuccessRate = 1.0
+                });
+                evoHistory.Append(new ProbeOutcome
+                {
+                    GenomeId = p2.Id, NetworkHash = "netE", Score = 100, SuccessRate = 1.0
+                });
+
+                NetworkFingerprintInfo evoNet = new NetworkFingerprintInfo
+                {
+                    Hash = "netE",
+                    Label = "тестовая сеть"
+                };
+                StrategyEvolver evolver = new StrategyEvolver(
+                    evoReg, evoHistory, materializer,
+                    () => new AiSettings { MaxEvolvedStrategies = 4 }, new Random(1));
+
+                StrategyGenome child = null;
+                for (int attempt = 0; attempt < 5 && child == null; attempt++)
+                    child = evolver.Evolve(evoNet, catalog);
+
+                Check("ИИ: эволюция создаёт потомка", child != null,
+                    child == null ? "null" : child.DisplayName);
+                if (child != null)
+                {
+                    Check("ИИ: потомок есть в реестре и каталоге",
+                        evoReg.GetById(child.Id) != null &&
+                        catalog.Find(child.StrategyId) != null &&
+                        child.Origin == StrategyOrigin.Evolved &&
+                        child.Generation >= 1 &&
+                        !string.IsNullOrEmpty(child.BaseStrategyId) &&
+                        StrategyGenomeValidator.IsValid(child),
+                        child.StrategyId + " / " + child.Describe());
+
+                    evoHistory.Append(new ProbeOutcome
+                    {
+                        GenomeId = child.Id, NetworkHash = "netE", Score = 0, SuccessRate = 0.0
+                    });
+
+                    int removed = evolver.PurgeWeakEvolved(catalog, "netE", 25);
+                    Check("ИИ: слабый потомок удалён",
+                        removed >= 1 && evoReg.GetById(child.Id) == null &&
+                        catalog.Find(child.StrategyId) == null,
+                        "удалено " + removed);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(aiDir, true); } catch { }
+            }
+        }
+
+        private static Strategy AiTestStrategy(string id, string name, params string[] args)
+        {
+            return new Strategy
+            {
+                Id = id,
+                Name = name,
+                Engine = "v1",
+                Profiles = new List<StrategyProfile>
+                {
+                    new StrategyProfile
+                    {
+                        Name = "tcp",
+                        Args = new List<string>(args)
+                    }
+                }
+            };
         }
 
         /// <summary>

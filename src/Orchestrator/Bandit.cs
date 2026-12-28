@@ -165,16 +165,9 @@ namespace AutoZapret.Orchestrator
         /// </summary>
         public static double WilsonLowerBound(int successes, int trials, double z = 1.96)
         {
-            if (trials <= 0) return 0.0;
-
-            double p = (double)successes / trials;
-            double z2 = z * z;
-            double denominator = 1.0 + z2 / trials;
-            double centre = p + z2 / (2.0 * trials);
-            double margin = z * Math.Sqrt(p * (1.0 - p) / trials + z2 / (4.0 * trials * trials));
-
-            double lower = (centre - margin) / denominator;
-            return lower < 0 ? 0 : lower;
+            // Одна формула на весь проект: старые тесты и новый ИИ-оркестратор
+            // обязаны считать нижнюю границу одинаково.
+            return WilsonScore.LowerBound(successes, trials, z);
         }
     }
 }

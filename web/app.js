@@ -5475,7 +5475,7 @@
                 hint.textContent = "Включите обход — автопилот работает только с запущенным обходом";
                 hint.className = "row-hint diag-warn";
             } else {
-                hint.textContent = "Автопилот включён · сеть " + (msg.network || "?");
+                hint.textContent = "Автопилот (ИИ-оркестратор) включён · сеть " + (msg.network || "?");
                 hint.className = "row-hint diag-ok";
             }
         }
@@ -5496,6 +5496,13 @@
         }
 
         if (msg.enabled && msg.lastSwitch) parts.push("последнее переключение: " + msg.lastSwitch);
+
+        if (msg.enabled && msg.aiGenomes > 0) {
+            parts.push("ИИ: геномов " + msg.aiGenomes +
+                (msg.aiEvolved > 0 ? " (эволюций " + msg.aiEvolved + ")" : "") +
+                ", поколение " + (msg.aiGeneration || 0));
+        }
+        if (msg.enabled && msg.aiTop) parts.push("рейтинг: " + msg.aiTop);
 
         if (msg.nextCheck) parts.push("следующая проверка: " + msg.nextCheck);
 

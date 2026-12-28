@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using AutoZapret.Core;
 using AutoZapret.Diag;
@@ -32,6 +33,12 @@ namespace AutoZapret.Orchestrator
 
         /// <summary>Сколько минут осталось до разрешённого переключения (0 — можно).</summary>
         public int CooldownLeftMinutes;
+
+        // ---- ИИ-оркестратор (адаптация прототипа под каталог стратегий)
+        public int AiGeneration;
+        public int AiGenomes;
+        public int AiEvolved;
+        public string AiTop = "";
     }
 
     /// <summary>
@@ -52,9 +59,13 @@ namespace AutoZapret.Orchestrator
     ///
     /// Чего здесь СОЗНАТЕЛЬНО нет:
     ///   * никаких LLM и внешних API — только статистика;
-    ///   * генетической эволюции стратегий: она меняет аргументы winws,
-    ///     а непроверенная комбинация легко ломает обход полностью. Перебор
-    ///     готовых 44 стратегий даёт почти тот же эффект без этого риска.
+    ///   * эволюция меняет только понимаемые параметры v1-стратегий и только
+    ///     после проверки валидатором; v2/Lua-стратегии не эволюционируются,
+    ///     а потомок материализуется в обычную стратегию каталога.
+    ///
+    /// ИИ-оркестратор (адаптация прототипа): геномы каталога, история проб,
+    /// Beta-бандит по сетям с паузами и Wilson-рейтинг. Старые ScoreStore и
+    /// Bandit остаются для совместимости и как резерв выбора.
     ///
     /// Антифлаппинг обязателен: одна турбулентная проба не должна ронять
     /// рабочую стратегию. Порог — 2 неудачи подряд и успех < 50%.
@@ -64,6 +75,24 @@ namespace AutoZapret.Orchestrator
         private readonly ZapretService _zapret;
         private readonly ScoreStore _store;
         private readonly Bandit _bandit;
+
+        // ---- ИИ-оркестратор: реестр геномов, история проб, бандит ИИ,
+        // эволюция и отпечаток сети. Старые ScoreStore/Bandit остаются для
+        // совместимости с интерфейсом и перебором стратегий.
+        private readonly AiStrategyRegistry _aiRegistry;
+        private readonly AiHistoryStore _aiHistory;
+        private readonly BanditSelector _aiBandit;
+        private readonly AiGenomeMaterializer _aiMaterializer = new AiGenomeMaterializer();
+        private readonly StrategyEvolver _aiEvolver;
+        private readonly NetworkFingerprintProvider _aiNet = new NetworkFingerprintProvider();
+        private readonly AiSettings _aiSettings = new AiSettings();
+        private string _networkLabel = "";
+        private int _aiProbesSinceEvolve;
+        private DateTimeOffset _lastEvolutionUtc = DateTimeOffset.MinValue;
+        private int _aiGeneration;
+        private int _aiGenomes;
+        private int _aiEvolved;
+        private string _aiTop = "";
 
         /// <summary>
         /// Слушатель смены сети. Без него «дом → LTE» ждал двух неудач по 20 минут.
@@ -91,6 +120,13 @@ namespace AutoZapret.Orchestrator
             _zapret = zapret;
             _store = store;
             _bandit = new Bandit();
+
+            string state = Paths.StateDir;
+            _aiRegistry = new AiStrategyRegistry(System.IO.Path.Combine(state, "ai-orchestrator.json"));
+            _aiRegistry.Load();
+            _aiHistory = new AiHistoryStore(System.IO.Path.Combine(state, "ai-history.jsonl"));
+            _aiBandit = new BanditSelector(_aiRegistry);
+            _aiEvolver = new StrategyEvolver(_aiRegistry, _aiHistory, _aiMaterializer, () => _aiSettings);
         }
 
         /// <summary>Интервал проверки в минутах.</summary>
@@ -226,12 +262,15 @@ namespace AutoZapret.Orchestrator
         {
             Thread thread;
 
+            NetworkFingerprintInfo initialNetwork = _aiNet.Capture();
+
             lock (_gate)
             {
                 if (_running) return;
 
                 _current = strategyId ?? "";
-                _network = NetworkFingerprint.Hash();
+                _network = initialNetwork.Hash;
+                _networkLabel = initialNetwork.Label;
                 _running = true;
                 _networkChangePending = false;
 
@@ -272,9 +311,29 @@ namespace AutoZapret.Orchestrator
             _net.Changed += OnNetworkChanged;
             _net.Start();
 
+            // Реестр геномов и история ИИ: подтягиваем каталог стратегий,
+            // помечаем сеть увиденной, чистим старую историю.
+            try
+            {
+                _aiRegistry.MarkNetworkSeen(_network);
+                _aiHistory.RotateOldEntries(_aiSettings.KeepHistoryDays);
+                SyncAiGenomes();
+                RefreshAiSummary(_network);
+                _aiRegistry.Save();
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("AIO", "подготовка оркестратора", ex);
+            }
+
+            _aiProbesSinceEvolve = 0;
+            _lastEvolutionUtc = DateTimeOffset.MinValue;
+
             thread.Start();
 
-            Log.Info("AUTO", "автопилот запущен, сеть " + _network + ", стратегия " + strategyId);
+            Log.Info("AUTO", "автопилот запущен, сеть " + _network +
+                              (_networkLabel.Length > 0 ? " (" + _networkLabel + ")" : "") +
+                              ", стратегия " + strategyId);
             SetStatus(AutoPilotState.Waiting, "автопилот включён", 0);
         }
 
@@ -332,6 +391,7 @@ namespace AutoZapret.Orchestrator
             try { if (cts != null) cts.Dispose(); } catch { }
 
             try { _store.Save(); } catch { }
+            try { _aiRegistry.Save(); } catch { }
 
             Log.Info("AUTO", "автопилот остановлен");
             SetStatus(AutoPilotState.Off, "автопилот выключен", 0);
@@ -368,7 +428,341 @@ namespace AutoZapret.Orchestrator
                 // не отменяет уже взятую паузу.
             }
 
-            if (changed) Log.Info("AUTO", "учтён ручной выбор стратегии: " + strategyId);
+            if (changed)
+            {
+                Log.Info("AUTO", "учтён ручной выбор стратегии: " + strategyId);
+
+                try
+                {
+                    StrategyGenome genome = _aiRegistry.GetByStrategyId(strategyId);
+                    if (genome != null) _aiBandit.RegisterSuccess(genome.Id);
+                }
+                catch { }
+            }
+        }
+
+        // ------------------------------------------------------- ИИ-оркестратор
+
+        /// <summary>
+        /// Синхронизирует реестр геномов с текущим каталогом стратегий:
+        /// каждая встроенная/своя стратегия получает стабильный геном,
+        /// эволюционировавшие геномы материализуются в стратегии каталога.
+        /// </summary>
+        private void SyncAiGenomes()
+        {
+            try
+            {
+                _zapret.EnsureStrategies();
+
+                string engine = ZapretService.StrategyEngineFor(Settings.Current.EngineKind);
+                List<Strategy> pool = _zapret.Strategies.ByEngine(engine);
+
+                foreach (Strategy s in pool)
+                {
+                    if (s == null || string.IsNullOrEmpty(s.Id)) continue;
+
+                    // эволюционировавшие стратегии уже описаны геномами —
+                    // не превращаем их обратно в «встроенные»
+                    if (s.Id.StartsWith(AiGenomeMaterializer.StrategyPrefix, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    StrategyGenome fresh = StrategyGenomeFactory.FromStrategy(s);
+                    StrategyGenome old = _aiRegistry.GetByStrategyId(s.Id);
+
+                    if (old != null)
+                    {
+                        fresh.Id = old.Id;
+                        fresh.CreatedAt = old.CreatedAt;
+                        fresh.OrchestratorEnabled = old.OrchestratorEnabled;
+                        fresh.LastVerificationScore = old.LastVerificationScore;
+                        fresh.LastVerifiedAt = old.LastVerifiedAt;
+                    }
+
+                    _aiRegistry.Upsert(fresh);
+                }
+
+                foreach (StrategyGenome g in _aiRegistry.GetGenomes())
+                {
+                    if (g.Origin != StrategyOrigin.Evolved) continue;
+                    if (!string.Equals(g.Engine ?? "v1", engine, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    Strategy materialized;
+                    string error;
+                    if (!_aiMaterializer.EnsureStrategy(g, _zapret.Strategies, out materialized, out error))
+                        Log.Warn("AIO", "эволюция " + g.DisplayName + " не материализована: " + error);
+                }
+
+                _aiRegistry.Save();
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("AIO", "синхронизация геномов", ex);
+            }
+        }
+
+        /// <summary>
+        /// Материализовать эволюционировавшие стратегии в каталог до запуска
+        /// движка и показа списка. Иначе сохранённый в настройках id
+        /// `ai.evolved.*` после перезапуска не нашёлся бы в каталоге: сами
+        /// стратегии живут в реестре ИИ, а не в strategies.custom.json.
+        /// </summary>
+        public void EnsureEvolvedStrategies()
+        {
+            try { SyncAiGenomes(); }
+            catch (Exception ex) { Log.Exception("AIO", "подготовка эволюций", ex); }
+        }
+
+        /// <summary>Краткая сводка ИИ для статуса/интерфейса.</summary>
+        private void RefreshAiSummary(string network)
+        {
+            int generation = 0, genomes = 0, evolved = 0;
+            string top = "";
+
+            try
+            {
+                generation = _aiRegistry.GenerationCounter;
+                List<StrategyGenome> active = new List<StrategyGenome>();
+                string engine = ZapretService.StrategyEngineFor(Settings.Current.EngineKind);
+
+                foreach (StrategyGenome g in _aiRegistry.GetGenomes())
+                {
+                    if (!g.OrchestratorEnabled) continue;
+                    if (!string.Equals(g.Engine ?? "v1", engine, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    genomes++;
+                    if (g.Origin == StrategyOrigin.Evolved) evolved++;
+                    active.Add(g);
+                }
+
+                List<ProbeOutcome> outcomes = _aiHistory.LoadForNetwork(network);
+                Dictionary<Guid, int[]> counts = new Dictionary<Guid, int[]>();
+
+                foreach (ProbeOutcome o in outcomes)
+                {
+                    int[] pair;
+                    if (!counts.TryGetValue(o.GenomeId, out pair))
+                    {
+                        pair = new int[2];
+                        counts[o.GenomeId] = pair;
+                    }
+                    pair[1]++;
+                    if (o.Score >= 50) pair[0]++;
+                }
+
+                List<GenomeSummary> ranked = new List<GenomeSummary>();
+
+                foreach (StrategyGenome g in active)
+                {
+                    int[] pair;
+                    if (!counts.TryGetValue(g.Id, out pair)) pair = new int[2];
+
+                    ranked.Add(new GenomeSummary
+                    {
+                        Genome = g,
+                        Wilson = WilsonScore.LowerBound(pair[0], pair[1]),
+                        Trials = pair[1]
+                    });
+                }
+
+                ranked.Sort((a, b) =>
+                {
+                    int cmp = b.Wilson.CompareTo(a.Wilson);
+                    if (cmp != 0) return cmp;
+                    return b.Trials.CompareTo(a.Trials);
+                });
+
+                List<string> parts = new List<string>();
+                for (int i = 0; i < Math.Min(2, ranked.Count); i++)
+                {
+                    GenomeSummary s = ranked[i];
+                    parts.Add(s.Genome.DisplayName +
+                              (s.Trials > 0
+                                  ? " (" + ((int)Math.Round(s.Wilson * 100)).ToString(CultureInfo.InvariantCulture) +
+                                    "%, " + s.Trials.ToString(CultureInfo.InvariantCulture) + " проб)"
+                                  : " (нет проб)"));
+                }
+
+                top = string.Join(" · ", parts.ToArray());
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("AIO", "сводка ИИ: " + ex.Message);
+            }
+
+            lock (_gate)
+            {
+                _aiGeneration = generation;
+                _aiGenomes = genomes;
+                _aiEvolved = evolved;
+                _aiTop = top;
+            }
+        }
+
+        /// <summary>Записать исход пробы в историю и бандит ИИ.</summary>
+        private void RecordAiOutcome(string strategyId, string network, bool ok, int score,
+                                     ProbeReport report, bool processStable, string failureSignature)
+        {
+            try
+            {
+                StrategyGenome g = _aiRegistry.GetByStrategyId(strategyId);
+                if (g == null)
+                {
+                    SyncAiGenomes();
+                    g = _aiRegistry.GetByStrategyId(strategyId);
+                }
+                if (g == null) return;
+
+                ProbeOutcome outcome = new ProbeOutcome
+                {
+                    GenomeId = g.Id,
+                    NetworkHash = network ?? "",
+                    Timestamp = DateTimeOffset.UtcNow,
+                    Score = score,
+                    SuccessRate = report != null ? report.SuccessRate : 0.0,
+                    AvgLatencyMs = report != null ? report.AvgMs : 0.0,
+                    ProcessStable = processStable,
+                    FailureSignature = failureSignature,
+                    FailedTargetKeys = new List<string>()
+                };
+
+                if (report != null && report.Results != null)
+                {
+                    foreach (ProbeResult r in report.Results)
+                        if (!r.Ok && !string.IsNullOrEmpty(r.Name)) outcome.FailedTargetKeys.Add(r.Name);
+                }
+
+                _aiHistory.Append(outcome);
+
+                if (ok)
+                {
+                    _aiRegistry.RecordBanditOutcome(g.Id, network,
+                        Math.Clamp(score / 100.0, 0.0, 1.0));
+                    _aiBandit.RegisterSuccess(g.Id);
+                }
+                else
+                {
+                    _aiRegistry.RecordBanditFailure(g.Id, network);
+                    _aiBandit.RegisterFailure(g, failureSignature);
+                }
+
+                g.LastVerificationScore = score;
+                g.LastVerifiedAt = DateTimeOffset.UtcNow;
+                _aiRegistry.Upsert(g);
+                _aiRegistry.MarkNetworkSeen(network);
+                _aiRegistry.Save();
+
+                _aiProbesSinceEvolve++;
+                RefreshAiSummary(network);
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("AIO", "запись исхода", ex);
+            }
+        }
+
+        /// <summary>Стратегия генома есть в каталоге (эволюцию материализуем).</summary>
+        private bool EnsureGenomeStrategy(StrategyGenome g)
+        {
+            if (g == null) return false;
+
+            string engine = ZapretService.StrategyEngineFor(Settings.Current.EngineKind);
+
+            if (g.Origin == StrategyOrigin.Evolved)
+            {
+                if (!string.Equals(g.Engine ?? "v1", engine, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                Strategy strategy;
+                string error;
+                if (!_aiMaterializer.EnsureStrategy(g, _zapret.Strategies, out strategy, out error))
+                {
+                    Log.Warn("AIO", "эволюция " + g.DisplayName + " не готова: " + error);
+                    return false;
+                }
+                return true;
+            }
+
+            Strategy found = _zapret.Strategies.Find(g.StrategyId);
+            if (found == null) return false;
+
+            // Исполнитель обязан совпадать: иначе бандит выберет стратегию
+            // v2 при запущенном winws (или наоборот), и она не заработает.
+            return string.Equals(found.Engine ?? "v1", engine, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Кандидаты для переключения: активные геномы, кроме текущего,
+        /// с переносом статистики ScoreStore в бандита ИИ (для старых данных).
+        /// </summary>
+        private List<StrategyGenome> CandidateGenomes(string currentStrategy, string network)
+        {
+            List<StrategyGenome> result = new List<StrategyGenome>();
+            string engine = ZapretService.StrategyEngineFor(Settings.Current.EngineKind);
+
+            foreach (StrategyGenome g in _aiRegistry.GetActiveGenomes())
+            {
+                if (string.Equals(g.StrategyId, currentStrategy, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (!string.Equals(g.Engine ?? "v1", engine, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (!EnsureGenomeStrategy(g)) continue;
+
+                StrategyStats st = _store.Get(g.StrategyId, network);
+                if (st != null && st.Probes > 0)
+                    _aiRegistry.SeedBandit(g.Id, network, st.Alpha, st.Beta);
+
+                result.Add(g);
+            }
+
+            return result;
+        }
+
+        /// <summary>Периодическая эволюция и чистка слабых потомков.</summary>
+        private void MaybeEvolve(NetworkFingerprintInfo fp, int epoch, CancellationToken token)
+        {
+            if (fp == null || !IsCurrentRun(epoch, token)) return;
+            if (_aiProbesSinceEvolve < Math.Max(1, _aiSettings.MinProbesBeforeEvolve)) return;
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            TimeSpan interval = TimeSpan.FromMinutes(Math.Max(5, _aiSettings.EvolutionIntervalMinutes));
+            if (now - _lastEvolutionUtc < interval) return;
+
+            _lastEvolutionUtc = now;
+            _aiProbesSinceEvolve = 0;
+
+            try
+            {
+                _zapret.EnsureStrategies();
+                StrategyGenome child = _aiEvolver.Evolve(fp, _zapret.Strategies);
+
+                if (child != null)
+                {
+                    Log.Info("AIO", "эволюция создала " + child.DisplayName + ": " +
+                                    child.Describe() + " (база " + child.BaseStrategyId + ")");
+                }
+
+                int removed = _aiEvolver.PurgeWeakEvolved(
+                    _zapret.Strategies, fp.Hash, _aiSettings.AutoDeleteBelowScore);
+
+                if (removed > 0) Log.Info("AIO", "слабых эволюций удалено: " + removed);
+
+                RefreshAiSummary(fp.Hash);
+                _aiRegistry.Save();
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("AIO", "эволюция", ex);
+            }
+        }
+
+        private sealed class GenomeSummary
+        {
+            public StrategyGenome Genome;
+            public double Wilson;
+            public int Trials;
         }
 
         /// <summary>Разбудить немедленно (кнопка «проверить сейчас»).</summary>
@@ -389,11 +783,21 @@ namespace AutoZapret.Orchestrator
         /// </summary>
         public void RunOnce(string strategyId)
         {
+            NetworkFingerprintInfo fp = _aiNet.Capture();
+
             lock (_gate)
             {
                 if (string.IsNullOrEmpty(_current)) _current = strategyId ?? "";
-                if (string.IsNullOrEmpty(_network)) _network = NetworkFingerprint.Hash();
+                if (string.IsNullOrEmpty(_network)) _network = fp.Hash;
+                if (string.IsNullOrEmpty(_networkLabel)) _networkLabel = fp.Label;
             }
+
+            try
+            {
+                SyncAiGenomes();
+                RefreshAiSummary(_network);
+            }
+            catch { }
 
             RunCycle();
         }
@@ -571,13 +975,21 @@ namespace AutoZapret.Orchestrator
 
             if (string.IsNullOrEmpty(strategy)) return;
 
-            string currentNetwork = NetworkFingerprint.Hash();
+            NetworkFingerprintInfo fp = _aiNet.Capture();
+            string currentNetwork = fp.Hash;
+            _networkLabel = fp.Label;
+
             if (!string.Equals(currentNetwork, network, StringComparison.OrdinalIgnoreCase))
             {
                 Log.Info("AUTO", "сеть сменилась: " + network + " -> " + currentNetwork +
-                                 " — переподбираю сразу");
-                lock (_gate) _network = currentNetwork;
+                                 " (" + fp.Label + ") — переподбираю сразу");
+                lock (_gate)
+                {
+                    _network = currentNetwork;
+                    _networkLabel = fp.Label;
+                }
                 network = currentNetwork;
+                _aiRegistry.MarkNetworkSeen(network);
             }
             else
             {
@@ -590,7 +1002,31 @@ namespace AutoZapret.Orchestrator
                 return;
             }
 
-            string best = PickBestKnown(_store.ForNetwork(network));
+            string best = null;
+
+            try
+            {
+                _zapret.EnsureStrategies();
+                SyncAiGenomes();
+
+                List<StrategyGenome> genomes = CandidateGenomes(strategy, network);
+                StrategyGenome known = _aiBandit.BestKnownForNetwork(genomes, network);
+
+                if (known != null && EnsureGenomeStrategy(known))
+                {
+                    best = known.StrategyId;
+                    Log.Info("AIO", "лучший известный геном для сети «" + fp.Label + "»: " +
+                                    known.DisplayName + " (" + known.StrategyId + ")");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("AIO", "переподбор по сети", ex);
+            }
+
+            // старый ScoreStore — резерв, если реестр ИИ ещё пуст
+            if (string.IsNullOrEmpty(best))
+                best = PickBestKnown(_store.ForNetwork(network));
 
             if (string.IsNullOrEmpty(best))
             {
@@ -636,15 +1072,24 @@ namespace AutoZapret.Orchestrator
             if (string.IsNullOrEmpty(strategy)) return;
 
             // сеть могла смениться (дом -> мобильный интернет)
-            string currentNetwork = NetworkFingerprint.Hash();
+            NetworkFingerprintInfo fp = _aiNet.Capture();
+            string currentNetwork = fp.Hash;
+            _networkLabel = fp.Label;
+
             if (!string.Equals(currentNetwork, network, StringComparison.OrdinalIgnoreCase))
             {
-                Log.Info("AUTO", "сеть сменилась: " + network + " -> " + currentNetwork);
+                Log.Info("AUTO", "сеть сменилась: " + network + " -> " + currentNetwork +
+                                 " (" + fp.Label + ")");
                 lock (_gate)
                 {
                     _network = currentNetwork;
+                    _networkLabel = fp.Label;
                     network = currentNetwork;
                 }
+            }
+            else
+            {
+                _aiRegistry.MarkNetworkSeen(network);
             }
 
             SetStatus(AutoPilotState.Probing, "проверяю стратегию…", 0);
@@ -729,14 +1174,20 @@ namespace AutoZapret.Orchestrator
             // сети, которая была ДО. Правило проекта — «сеть сменилась во время
             // пробы → пробу выбросить» — здесь не применялось: данные сети A
             // загрязнялись замерами сети B.
-            string afterNetwork = NetworkFingerprint.Hash();
+            NetworkFingerprintInfo afterFp = _aiNet.Capture();
+            string afterNetwork = afterFp.Hash;
             if (!string.Equals(afterNetwork, network, StringComparison.OrdinalIgnoreCase))
             {
                 Log.Info("AUTO", "сеть сменилась во время пробы (" + network + " -> " +
-                                 afterNetwork + ") — пробу выбрасываю");
-                lock (_gate) _network = afterNetwork;
+                                 afterNetwork + " / " + afterFp.Label + ") — пробу выбрасываю");
+                lock (_gate)
+                {
+                    _network = afterNetwork;
+                    _networkLabel = afterFp.Label;
+                }
                 return;
             }
+            fp = afterFp;
 
             // НЕТ СЕТИ ≠ СТРАТЕГИЯ СЛОМАЛАСЬ.
             //
@@ -774,7 +1225,14 @@ namespace AutoZapret.Orchestrator
                              (ok ? " — работает" : " — не работает") +
                              ", неудач подряд " + stats.ConsecutiveFailures);
 
+            // ИИ-оркестратор: та же проба ложится в историю и бандита по
+            // геному; подпись отказа — причина, по которой стратегия не прошла.
+            string failureSignature = ok ? null : "network_failed";
+            RecordAiOutcome(strategy, network, ok, score, report, true, failureSignature);
+
             lock (_gate) _status.ProbesDone++;
+
+            MaybeEvolve(fp, epoch, token);
 
             if (ok)
             {
@@ -939,6 +1397,7 @@ namespace AutoZapret.Orchestrator
             SetStatus(AutoPilotState.Switching, "подбираю другую стратегию…", score);
 
             _zapret.EnsureStrategies();
+            SyncAiGenomes();
 
             // Движок стратегий, а не режим движка.
             //
@@ -961,7 +1420,37 @@ namespace AutoZapret.Orchestrator
                 return;
             }
 
-            string next = _bandit.Pick(candidates, _store, network);
+            string next = null;
+
+            // Новый бандит ИИ: Beta-состояние по геномам, паузы после отказов
+            // и исследование наименее изученных. При неудаче/пустом реестре
+            // откатываемся на старый Bandit по ScoreStore.
+            try
+            {
+                List<StrategyGenome> genomes = CandidateGenomes(currentStrategy, network);
+
+                if (genomes.Count > 0)
+                {
+                    StrategyGenome picked = _aiBandit.Pick(
+                        genomes, network, _aiSettings.ExplorationRatePermil);
+
+                    if (picked != null && EnsureGenomeStrategy(picked))
+                    {
+                        next = picked.StrategyId;
+                        Log.Info("AIO", "бандит выбрал геном: " + picked.DisplayName +
+                                        " (" + picked.StrategyId + ")" +
+                                        (picked.Origin == StrategyOrigin.Evolved ? " [эволюция]" : ""));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("AIO", "выбор бандита", ex);
+            }
+
+            if (string.IsNullOrEmpty(next))
+                next = _bandit.Pick(candidates, _store, network);
+
             if (string.IsNullOrEmpty(next))
             {
                 SetStatus(AutoPilotState.Failed, "не удалось выбрать стратегию", score);
@@ -1020,6 +1509,7 @@ namespace AutoZapret.Orchestrator
                 {
                     Log.Warn("AUTO", "не удалось запустить " + next + ": " + error);
                     _store.Register(next, network, false, 0, 0, error);
+                    RecordAiOutcome(next, network, false, 0, null, false, "winws_failed");
                     SetStatus(AutoPilotState.Failed, "не удалось запустить " + next, 0);
                     return;
                 }
@@ -1079,6 +1569,9 @@ namespace AutoZapret.Orchestrator
                     _store.Register(next, network, checkOk, checkScore, check.AvgMs,
                                     checkOk ? "" : check.Summary());
 
+                    RecordAiOutcome(next, network, checkOk, checkScore, check, true,
+                                    checkOk ? null : "network_failed");
+
                     Log.Info("AUTO", "после переключения " + next + ": " + check.Summary() +
                                      (checkOk ? " — работает" : " — не пробило"));
 
@@ -1136,8 +1629,12 @@ namespace AutoZapret.Orchestrator
             {
                 _status.State = state;
                 _status.Message = message ?? "";
-                _status.Network = _network;
+                _status.Network = string.IsNullOrEmpty(_networkLabel) ? _network : _networkLabel;
                 _status.CurrentStrategy = _current;
+                _status.AiGeneration = _aiGeneration;
+                _status.AiGenomes = _aiGenomes;
+                _status.AiEvolved = _aiEvolved;
+                _status.AiTop = _aiTop ?? "";
                 _status.LastScore = score;
                 _status.ConsecutiveFailures = string.IsNullOrEmpty(_current)
                     ? 0
@@ -1162,6 +1659,8 @@ namespace AutoZapret.Orchestrator
             _disposed = true;
 
             try { Stop(); } catch { }
+
+            try { _aiRegistry.Save(); } catch { }
 
             // Поток уже остановлен и подписка снята — можно освобождать дескрипторы.
             try { _net.Dispose(); } catch { }
