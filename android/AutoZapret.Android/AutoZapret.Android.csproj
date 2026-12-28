@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0-android</TargetFramework>
     <!--
@@ -14,8 +14,8 @@
     <ImplicitUsings>disable</ImplicitUsings>
 
     <ApplicationId>ru.autozapret.android</ApplicationId>
-    <ApplicationVersion>40</ApplicationVersion>
-    <ApplicationDisplayVersion>0.3.10</ApplicationDisplayVersion>
+    <ApplicationVersion>61</ApplicationVersion>
+    <ApplicationDisplayVersion>0.6.1</ApplicationDisplayVersion>
 
     <AssemblyName>AutoZapret.Android</AssemblyName>
     <RootNamespace>AutoZapret.Android</RootNamespace>

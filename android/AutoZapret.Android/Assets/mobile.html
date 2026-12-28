@@ -293,6 +293,69 @@
 
   .diag-input::placeholder { color: var(--dim); }
 
+  /* Выбор техник для автоподбора: дерево галочек по категориям. */
+  .tune-picker {
+    max-height: 230px;
+    overflow-y: auto;
+    margin: 0 0 10px;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--input);
+  }
+
+  .tune-group {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .tune-group:last-child { border-bottom: none; }
+
+  .tune-head, .tune-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+  }
+
+  .tune-head {
+    min-height: 48px;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .tune-head .cnt {
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 400;
+  }
+
+  .tune-items {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 10px;
+    margin-left: 18px;
+  }
+
+  .tune-item {
+    min-height: 48px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  .tune-item span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tune-empty {
+    padding: 12px 4px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
   .diag-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -521,6 +584,18 @@
       Проверяем сайт YouTube, API и адрес перенаправления видео. Для Wi-Fi и мобильной сети сохраняются отдельные результаты.
     </div>
 
+    <div style="margin-bottom:10px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+        <div class="label">Какие техники проверять</div>
+        <div style="display:flex;gap:6px">
+          <button type="button" id="tune-all" style="padding:8px 10px;font-size:13px">Все</button>
+          <button type="button" id="tune-none" style="padding:8px 10px;font-size:13px">Снять все</button>
+        </div>
+      </div>
+      <div class="hint" id="tune-selected" role="status" style="margin-bottom:6px">загружаю техники…</div>
+      <div class="tune-picker" id="tune-groups" role="group" aria-label="Техники для автоподбора"></div>
+    </div>
+
     <button class="vpn" id="tune-run" style="width:100%">Подобрать для этой сети</button>
 
     <div class="check" id="tune-list"></div>
@@ -582,6 +657,39 @@
     </div>
 
     <div class="verdict" id="tg-note"></div>
+
+    <div class="row" style="display:block;margin-top:12px">
+      <div style="margin-bottom:8px">
+        <div class="label">Адрес и порт</div>
+        <div class="hint">127.0.0.1 — только этот телефон, 0.0.0.0 — вся локальная сеть, или IP этого телефона</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="text" id="tg-host" class="diag-input" style="flex:1;min-width:120px;width:auto"
+               aria-label="Адрес прослушивания Telegram-прокси" placeholder="127.0.0.1"
+               autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input type="number" id="tg-port" aria-label="Порт Telegram-прокси" min="1" max="65535" value="1443" style="width:92px">
+        <button type="button" id="tg-free-port" aria-label="Найти свободный порт" style="min-height:48px">Свободный</button>
+      </div>
+      <div class="hint" id="tg-host-warn" style="display:none;color:var(--yellow)">
+        Будет доступен всей локальной сети: любой в ней со ссылкой и секретом сможет подключиться
+      </div>
+    </div>
+
+    <div class="row" style="display:block">
+      <div style="margin-bottom:8px">
+        <div class="label">Секрет (ключ)</div>
+        <div class="hint">32 hex-символа (16 байт). Входит в ссылку — после смены старые ссылки перестанут работать</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="password" id="tg-secret" class="diag-input" style="flex:1;min-width:120px;width:auto"
+               aria-label="Секрет Telegram-прокси" placeholder="••••••••"
+               autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="button" id="tg-secret-show" aria-pressed="false" style="min-height:48px">Показать</button>
+        <button type="button" id="tg-secret-apply" style="min-height:48px">Применить</button>
+        <button type="button" id="tg-secret-regen" style="min-height:48px">Новый</button>
+      </div>
+      <div class="hint" id="tg-secret-note" role="status"></div>
+    </div>
 
     <div class="row" style="display:block;margin-top:12px">
       <div style="margin-bottom:8px">
@@ -860,6 +968,9 @@
     else if (msg.type === "tune-state") renderTuneState(msg);
     else if (msg.type === "zapret-presets") renderZapret(msg);
     else if (msg.type === "tgproxy") renderTgProxy(msg);
+    else if (msg.type === "tgproxy.freePort.result") renderTgFreePort(msg);
+    else if (msg.type === "tgproxy.secret.show.result") renderTgSecretShown(msg);
+    else if (msg.type === "tgproxy.secret.set.result") renderTgSecretSet(msg);
     else if (msg.type === "diag.deep.result") renderDiagDeep(msg);
     else if (msg.type === "diag.deep.progress") renderDiagProgress(msg);
     else if (msg.type === "diag.probe.result") renderDiagProbe(msg);
@@ -904,6 +1015,11 @@
     tgRelay = msg.relay || "";
     tgCfProxy = msg.cfProxy === undefined ? true : !!msg.cfProxy;
 
+    if (msg.configuredHost) tgHost = msg.configuredHost;
+    else if (msg.host) tgHost = msg.host;
+    if (msg.configuredPort) tgPort = msg.configuredPort;
+    else if (msg.port) tgPort = msg.port;
+
     if (btn) {
       btn.classList.toggle("on", on);
       btn.textContent = on ? "Telegram-прокси включён" : "Включить Telegram-прокси";
@@ -918,7 +1034,7 @@
         note.textContent = msg.error;
         note.className = "verdict bad";
       } else if (on) {
-        note.textContent = "Порт " + (msg.port || 0) +
+        note.textContent = "Слушает " + (msg.host || tgHost) + ":" + (msg.port || 0) +
                            (msg.viaSocks ? " · через обход" : " · напрямую");
         note.className = "verdict";
       } else {
@@ -927,11 +1043,12 @@
       }
     }
 
-    // Поля пути (свой релей, публичный пул) заполняем из состояния — но
-    // ТОЛЬКО когда человек их не правит. Иначе ответ сервиса затрёт ввод
-    // прямо под пальцем: `PushTgProxy` зовётся раз в секунду и после каждого
-    // действия, и поле «прыгало» бы назад.
+    // Поля пути (свой релей, публичный пул) и адреса/порта заполняем из
+    // состояния — но ТОЛЬКО когда человек их не правит. Иначе ответ сервиса
+    // затрёт ввод прямо под пальцем: `PushTgProxy` зовётся раз в секунду и
+    // после каждого действия, и поле «прыгало» бы назад.
     syncTgPath(false);
+    syncTgEndpoint(false);
   }
 
   // Заполнить поля пути значениями из C#, если человек их сейчас не меняет.
@@ -943,6 +1060,131 @@
 
     if (relay && (force || document.activeElement !== relay)) relay.value = tgRelay;
     if (cf && (force || document.activeElement !== cf)) cf.checked = tgCfProxy;
+  }
+
+  function validTgHost(value) {
+    var host = (value || "").trim();
+    if (!host) return false;
+    if (host.toLowerCase() === "localhost") return true;
+
+    if (host.length > 2 && host[0] === "[" && host[host.length - 1] === "]")
+      host = host.substring(1, host.length - 1);
+
+    var ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      for (var i = 1; i <= 4; i++) {
+        if (parseInt(ipv4[i], 10) > 255) return false;
+      }
+      return true;
+    }
+
+    return host.indexOf(":") >= 0 && /^[0-9a-fA-F:.]+$/.test(host);
+  }
+
+  function applyTgHostWarning() {
+    var box = document.getElementById("tg-host-warn");
+    if (!box) return;
+
+    var el = document.getElementById("tg-host");
+    var host = el ? el.value.trim() : tgHost;
+    var local = host === "" || host === "127.0.0.1" || host === "localhost" ||
+                host === "::1" || host === "[::1]";
+
+    box.style.display = local ? "none" : "";
+  }
+
+  function syncTgEndpoint(force) {
+    var hostEl = document.getElementById("tg-host");
+    var portEl = document.getElementById("tg-port");
+
+    if (hostEl && (force || (document.activeElement !== hostEl && !hostEl.value))) hostEl.value = tgHost;
+    if (portEl && (force || document.activeElement !== portEl)) portEl.value = tgPort;
+
+    applyTgHostWarning();
+  }
+
+  function sendTgSettings() {
+    var relay = document.getElementById("tg-relay");
+    var cf = document.getElementById("tg-cf");
+    var host = document.getElementById("tg-host");
+    var port = document.getElementById("tg-port");
+
+    send("tgproxy.settings", {
+      relay: relay ? relay.value : tgRelay,
+      cfProxy: cf ? !!cf.checked : tgCfProxy,
+      host: host ? host.value.trim() : tgHost,
+      port: port ? (parseInt(port.value, 10) || tgPort) : tgPort
+    });
+  }
+
+  function hideTgSecret() {
+    if (tgSecretTimer) { clearTimeout(tgSecretTimer); tgSecretTimer = null; }
+
+    var input = document.getElementById("tg-secret");
+    if (input) {
+      input.type = "password";
+      input.value = "";
+      input.placeholder = "••••••••";
+    }
+
+    var show = document.getElementById("tg-secret-show");
+    if (show) {
+      show.setAttribute("aria-pressed", "false");
+      show.textContent = "Показать";
+    }
+  }
+
+  function tgSecretNote(text, cls) {
+    var note = document.getElementById("tg-secret-note");
+    if (!note) return;
+    note.textContent = text || "";
+    note.className = "hint" + (cls ? " " + cls : "");
+    note.style.color = cls === "bad" ? "var(--red)" : (cls === "ok" ? "var(--green)" : (cls === "warn" ? "var(--yellow)" : ""));
+  }
+
+  function renderTgFreePort(msg) {
+    var btn = document.getElementById("tg-free-port");
+    if (btn) { btn.disabled = false; btn.textContent = "Свободный"; }
+
+    if (msg.ok) {
+      tgHost = msg.host || tgHost;
+      tgPort = msg.port || tgPort;
+
+      var hostEl = document.getElementById("tg-host");
+      var portEl = document.getElementById("tg-port");
+      if (hostEl) hostEl.value = tgHost;
+      if (portEl) portEl.value = tgPort;
+      applyTgHostWarning();
+
+      tgSecretNote("порт изменён на " + tgPort + (tgRunning ? " · прокси перезапущен" : ""), "ok");
+    } else {
+      tgSecretNote(msg.error || "не нашёл свободный порт", "bad");
+    }
+  }
+
+  function renderTgSecretShown(msg) {
+    var show = document.getElementById("tg-secret-show");
+    var input = document.getElementById("tg-secret");
+    if (!show || !input) return;
+
+    if (show.getAttribute("aria-pressed") !== "true") return;
+
+    input.type = "text";
+    input.value = msg.value || "";
+  }
+
+  function renderTgSecretSet(msg) {
+    var apply = document.getElementById("tg-secret-apply");
+    var regen = document.getElementById("tg-secret-regen");
+    if (apply) apply.disabled = false;
+    if (regen) regen.disabled = false;
+
+    if (msg.ok) {
+      hideTgSecret();
+      tgSecretNote(msg.regenerated ? "новый секрет сгенерирован" : "секрет сохранён", "ok");
+    } else {
+      tgSecretNote(msg.error || "не удалось изменить секрет", "bad");
+    }
   }
 
   // ---- Свой релей и публичный пул
@@ -962,8 +1204,11 @@
   function renderTgSettings(msg) {
     tgRelay = msg.relay || "";
     tgCfProxy = !!msg.cfProxy;
+    if (msg.host) tgHost = msg.host;
+    if (msg.port) tgPort = msg.port;
 
     syncTgPath(true);
+    syncTgEndpoint(true);
 
     if (msg.ok) {
       tgPathNote("сохранено" + (tgRunning ? " · прокси перезапущен" : ""), "");
@@ -1040,11 +1285,191 @@
   }
 
   // Состояние автоподбора: что уже найдено для каждой сети.
+  //
+  // Список техник приходит из C# (`NetworkTuner.DescribeCandidates`), а не
+  // собирается здесь: иначе после добавления техники в перебор интерфейс
+  // показывал бы старый набор.
+  var tuneCandidates = [];
+  var tuneSelected = {};
+  var tuneCandidatesLoaded = false;
+
+  function tuneGroupTitle(group) {
+    if (group === "off") return "Без обхода";
+    if (group === "youtube") return "YouTube";
+    if (group === "disorder") return "Disorder и OOB";
+    if (group === "fake") return "Фейк (TTL)";
+    return "Разрез";
+  }
+
+  function tuneSelectedCount() {
+    var n = 0;
+    for (var i = 0; i < tuneCandidates.length; i++) {
+      if (tuneSelected[tuneCandidates[i].id]) n++;
+    }
+    return n;
+  }
+
+  function tuneSelectedIds() {
+    var ids = [];
+    for (var i = 0; i < tuneCandidates.length; i++) {
+      if (tuneSelected[tuneCandidates[i].id]) ids.push(tuneCandidates[i].id);
+    }
+    return ids;
+  }
+
+  function syncTunePickerStates() {
+    var box = document.getElementById("tune-groups");
+    if (!box) return;
+
+    var checks = box.querySelectorAll('input[type="checkbox"]');
+    for (var i = 0; i < checks.length; i++) {
+      var check = checks[i];
+      var id = check.getAttribute("data-tune-item");
+
+      if (id) {
+        check.checked = !!tuneSelected[id];
+        continue;
+      }
+
+      var group = check.getAttribute("data-tune-group");
+      var total = 0;
+      var on = 0;
+
+      for (var j = 0; j < tuneCandidates.length; j++) {
+        if ((tuneCandidates[j].group || "split") !== group) continue;
+        total++;
+        if (tuneSelected[tuneCandidates[j].id]) on++;
+      }
+
+      check.checked = total > 0 && on === total;
+      check.indeterminate = on > 0 && on < total;
+    }
+
+    var hint = document.getElementById("tune-selected");
+    if (hint) {
+      var selected = tuneSelectedCount();
+      hint.textContent = tuneCandidates.length === 0
+        ? "загружаю техники…"
+        : (selected === 0
+          ? "ничего не выбрано — отметьте хотя бы одну технику"
+          : "выбрано: " + selected + " из " + tuneCandidates.length);
+      hint.style.color = selected === 0 ? "var(--yellow)" : "";
+    }
+  }
+
+  function renderTunePicker() {
+    var box = document.getElementById("tune-groups");
+    if (!box) return;
+
+    box.innerHTML = "";
+
+    if (!tuneCandidatesLoaded) {
+      var loading = document.createElement("div");
+      loading.className = "tune-empty";
+      loading.textContent = "загружаю техники…";
+      box.appendChild(loading);
+      syncTunePickerStates();
+      return;
+    }
+
+    if (tuneCandidates.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "tune-empty";
+      empty.textContent = "нет доступных техник";
+      box.appendChild(empty);
+      syncTunePickerStates();
+      return;
+    }
+
+    var groups = {};
+    var order = [];
+
+    tuneCandidates.forEach(function (item) {
+      var key = item.group || "split";
+      if (!groups[key]) { groups[key] = []; order.push(key); }
+      groups[key].push(item);
+    });
+
+    order.forEach(function (key) {
+      var items = groups[key];
+      var groupBox = document.createElement("div");
+      groupBox.className = "tune-group";
+
+      var head = document.createElement("label");
+      head.className = "tune-head";
+
+      var groupCheck = document.createElement("input");
+      groupCheck.type = "checkbox";
+      groupCheck.setAttribute("data-tune-group", key);
+      head.appendChild(groupCheck);
+
+      var title = document.createElement("span");
+      title.textContent = tuneGroupTitle(key);
+      head.appendChild(title);
+
+      var count = document.createElement("span");
+      count.className = "cnt";
+      count.textContent = String(items.length);
+      head.appendChild(count);
+
+      groupBox.appendChild(head);
+
+      var list = document.createElement("div");
+      list.className = "tune-items";
+
+      items.forEach(function (item) {
+        var label = document.createElement("label");
+        label.className = "tune-item";
+
+        var check = document.createElement("input");
+        check.type = "checkbox";
+        check.setAttribute("data-tune-item", item.id);
+        label.appendChild(check);
+
+        var name = document.createElement("span");
+        name.textContent = item.name || item.id;
+        label.appendChild(name);
+
+        list.appendChild(label);
+      });
+
+      groupBox.appendChild(list);
+      box.appendChild(groupBox);
+    });
+
+    syncTunePickerStates();
+  }
+
   function renderTuneState(msg) {
     var list = document.getElementById("tune-list");
     var auto = document.getElementById("tune-auto");
 
     if (auto) auto.checked = !!msg.auto;
+
+    if (msg.candidates && msg.candidates.length > 0) {
+      var incoming = msg.candidates;
+      var same = tuneCandidatesLoaded && tuneCandidates.length === incoming.length;
+
+      if (same) {
+        for (var c = 0; c < incoming.length; c++) {
+          if (tuneCandidates[c].id !== incoming[c].id) { same = false; break; }
+        }
+      }
+
+      tuneCandidates = incoming;
+      tuneCandidatesLoaded = true;
+
+      if (!same) {
+        tuneSelected = {};
+        tuneCandidates.forEach(function (item) { tuneSelected[item.id] = true; });
+      } else {
+        tuneCandidates.forEach(function (item) {
+          if (tuneSelected[item.id] === undefined) tuneSelected[item.id] = true;
+        });
+      }
+
+      renderTunePicker();
+    }
 
     if (!list) return;
 
@@ -1794,6 +2219,9 @@
   var tgLink = "";
   var tgRelay = "";
   var tgCfProxy = true;
+  var tgHost = "127.0.0.1";
+  var tgPort = 1443;
+  var tgSecretTimer = null;
 
   var tgBtn = document.getElementById("tg-run");
 
@@ -1847,17 +2275,117 @@
   // для одного поля — лишний шаг, а `change` приходит ровно тогда, когда
   // человек закончил ввод.
   document.getElementById("tg-relay").addEventListener("change", function () {
-    send("tgproxy.settings", {
-      relay: document.getElementById("tg-relay").value,
-      cfProxy: !!document.getElementById("tg-cf").checked
-    });
+    sendTgSettings();
   });
 
   document.getElementById("tg-cf").addEventListener("change", function () {
-    send("tgproxy.settings", {
-      relay: document.getElementById("tg-relay").value,
-      cfProxy: !!document.getElementById("tg-cf").checked
+    sendTgSettings();
+  });
+
+  document.getElementById("tg-host").addEventListener("input", applyTgHostWarning);
+
+  document.getElementById("tg-host").addEventListener("change", function () {
+    var field = document.getElementById("tg-host");
+    var value = field.value.trim() || "127.0.0.1";
+
+    if (!validTgHost(value)) {
+      tgSecretNote("введите IP-адрес, например 127.0.0.1 или 0.0.0.0", "bad");
+      field.value = tgHost;
+      applyTgHostWarning();
+      return;
+    }
+
+    field.value = value;
+    applyTgHostWarning();
+    sendTgSettings();
+  });
+
+  document.getElementById("tg-port").addEventListener("change", function () {
+    var field = document.getElementById("tg-port");
+    var value = parseInt(field.value, 10);
+
+    if (isNaN(value) || value < 1 || value > 65535) {
+      tgSecretNote("порт — от 1 до 65535", "bad");
+      field.value = tgPort;
+      return;
+    }
+
+    sendTgSettings();
+  });
+
+  document.getElementById("tg-free-port").addEventListener("click", function () {
+    var btn = document.getElementById("tg-free-port");
+    var hostField = document.getElementById("tg-host");
+    var portField = document.getElementById("tg-port");
+    var host = hostField ? hostField.value.trim() : tgHost;
+    var from = portField ? parseInt(portField.value, 10) : tgPort;
+
+    if (host && !validTgHost(host)) {
+      tgSecretNote("введите IP-адрес, например 127.0.0.1 или 0.0.0.0", "bad");
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "Ищу…";
+    tgSecretNote("ищу свободный порт…", "warn");
+
+    send("tgproxy.freePort", { host: host || tgHost, from: isNaN(from) ? tgPort : from });
+
+    window.setTimeout(function () {
+      if (!btn.disabled) return;
+      btn.disabled = false;
+      btn.textContent = "Свободный";
+      tgSecretNote("поиск порта не ответил — попробуйте ещё раз", "warn");
+    }, 15000);
+  });
+
+  var tgSecretShow = document.getElementById("tg-secret-show");
+  if (tgSecretShow) {
+    tgSecretShow.addEventListener("click", function () {
+      if (tgSecretShow.getAttribute("aria-pressed") === "true") {
+        hideTgSecret();
+        return;
+      }
+
+      var input = document.getElementById("tg-secret");
+      if (input) input.value = "";
+
+      tgSecretShow.setAttribute("aria-pressed", "true");
+      tgSecretShow.textContent = "Скрыть";
+      send("tgproxy.secret.show");
+      if (tgSecretTimer) clearTimeout(tgSecretTimer);
+      tgSecretTimer = window.setTimeout(hideTgSecret, 15000);
     });
+  }
+
+  window.addEventListener("blur", hideTgSecret);
+
+  document.getElementById("tg-secret-apply").addEventListener("click", function () {
+    var input = document.getElementById("tg-secret");
+    var value = input ? input.value.trim() : "";
+
+    if (!value) {
+      tgSecretNote("введите секрет из 32 hex-символов", "bad");
+      return;
+    }
+
+    var btn = document.getElementById("tg-secret-apply");
+    btn.disabled = true;
+    tgSecretNote("сохраняю секрет…", "warn");
+    send("tgproxy.secret.set", { value: value });
+  });
+
+  document.getElementById("tg-secret-regen").addEventListener("click", function () {
+    if (!window.confirm(
+      "Секрет — часть ссылки подключения. После смены все уже розданные " +
+      "ссылки перестанут работать, и устройства нужно будет подключить заново.\r\n\r\n" +
+      "Сгенерировать новый секрет?")) return;
+
+    var btn = document.getElementById("tg-secret-regen");
+    btn.disabled = true;
+    hideTgSecret();
+    tgSecretNote("генерирую новый секрет…", "warn");
+    send("tgproxy.secret.regen");
   });
 
   // Проверки. Обе кнопки блокируются на время работы и возвращаются ЛЮБЫМ
@@ -1997,6 +2525,16 @@
       return;
     }
 
+    var chosen = tuneSelectedIds();
+
+    if (tuneCandidatesLoaded && chosen.length === 0) {
+      if (detail) {
+        detail.className = "verdict warn";
+        detail.textContent = "отметьте хотя бы одну технику для проверки";
+      }
+      return;
+    }
+
     tuneSetRunning(true);
 
     if (detail) {
@@ -2004,7 +2542,7 @@
       detail.textContent = "идёт перебор, это занимает до минуты…";
     }
 
-    send("tune.run");
+    send("tune.run", tuneCandidatesLoaded ? { ids: chosen } : {});
 
     // Возврат кнопки — по таймеру, как у «Проверить сейчас».
     //
@@ -2028,6 +2566,37 @@
 
   document.getElementById("tune-auto").addEventListener("change", function () {
     send("tune.auto", { enabled: !!document.getElementById("tune-auto").checked });
+  });
+
+  document.getElementById("tune-all").addEventListener("click", function () {
+    tuneCandidates.forEach(function (item) { tuneSelected[item.id] = true; });
+    syncTunePickerStates();
+  });
+
+  document.getElementById("tune-none").addEventListener("click", function () {
+    tuneSelected = {};
+    syncTunePickerStates();
+  });
+
+  document.getElementById("tune-groups").addEventListener("change", function (ev) {
+    var target = ev.target;
+    if (!target || target.type !== "checkbox") return;
+
+    var id = target.getAttribute("data-tune-item");
+    if (id) {
+      if (target.checked) tuneSelected[id] = true;
+      else delete tuneSelected[id];
+    } else {
+      var group = target.getAttribute("data-tune-group");
+      var checked = target.checked;
+      tuneCandidates.forEach(function (item) {
+        if ((item.group || "split") !== group) return;
+        if (checked) tuneSelected[item.id] = true;
+        else delete tuneSelected[item.id];
+      });
+    }
+
+    syncTunePickerStates();
   });
 
   // ---- Проверки окружения

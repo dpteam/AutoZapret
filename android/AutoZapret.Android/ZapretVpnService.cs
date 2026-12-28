@@ -1210,13 +1210,14 @@ namespace AutoZapret.Android
 
             if (TgProxyHost.IsRunning)
             {
-                LogLine("Telegram-прокси уже запущен на 127.0.0.1:" + TgProxyHost.Port);
+                LogLine("Telegram-прокси уже запущен на " + TgProxyHost.ConfiguredHost(this) + ":" + TgProxyHost.Port);
                 return;
             }
 
             int port = prefs.GetInt("tg_proxy_port", TgProxyHost.DefaultPort);
             string relay = prefs.GetString("tg_proxy_relay", "") ?? "";
             bool cfProxy = prefs.GetBoolean("tg_proxy_cf", true);
+            string host = TgProxyHost.ConfiguredHost(this);
 
             // Апстрим через локальный SOCKS5 обхода.
             //
@@ -1238,7 +1239,7 @@ namespace AutoZapret.Android
             else if (_proxy != null && _proxy.IsRunning)
                 upstream = "127.0.0.1:" + _proxy.ActualPort;
 
-            string error = TgProxyHost.Start(this, port, relay.Trim(), cfProxy, upstream);
+            string error = TgProxyHost.Start(this, port, relay.Trim(), cfProxy, upstream, host);
 
             if (error != null)
             {
@@ -1247,7 +1248,7 @@ namespace AutoZapret.Android
                 return;
             }
 
-            LogLine("Telegram-прокси включён на 127.0.0.1:" + TgProxyHost.Port +
+            LogLine("Telegram-прокси включён на " + TgProxyHost.ConfiguredHost(this) + ":" + TgProxyHost.Port +
                     (upstream.Length > 0 ? ", апстрим через обход " + upstream : ", апстрим напрямую"));
 
             NotifyState();

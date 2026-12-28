@@ -270,6 +270,86 @@ namespace AutoZapret.Android.Engine
             return DesyncPreset.FakeTtl8.Id + ":" + ttl;
         }
 
+        /// <summary>
+        /// Список кандидатов для галочек в интерфейсе: id, имя, категория.
+        ///
+        /// UI не должен знать порядок и состав перебора сам: иначе после
+        /// добавления техники в Candidates список в интерфейсе устареет и
+        /// человек будет выбирать то, чего в переборе нет.
+        /// </summary>
+        public sealed class TuneCandidate
+        {
+            public string Id = "";
+            public string Name = "";
+            public string Group = "";
+            public string GroupTitle = "";
+        }
+
+        public static List<TuneCandidate> DescribeCandidates()
+        {
+            List<TuneCandidate> result = new List<TuneCandidate>();
+
+            foreach (string candidate in Candidates)
+            {
+                TuneProfile profile = TuneProfile.Parse(candidate);
+                string group = CandidateGroup(candidate);
+
+                result.Add(new TuneCandidate
+                {
+                    Id = candidate,
+                    Name = Describe(profile),
+                    Group = group,
+                    GroupTitle = CandidateGroupTitle(group)
+                });
+            }
+
+            return result;
+        }
+
+        public static IList<string> ResolveCandidates(IList<string> selectedIds)
+        {
+            if (selectedIds == null) return new List<string>(Candidates);
+
+            HashSet<string> wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string id in selectedIds)
+            {
+                if (!string.IsNullOrWhiteSpace(id)) wanted.Add(id.Trim());
+            }
+
+            List<string> result = new List<string>();
+
+            foreach (string candidate in Candidates)
+                if (wanted.Contains(candidate)) result.Add(candidate);
+
+            return result;
+        }
+
+        private static string CandidateGroup(string candidate)
+        {
+            if (candidate.StartsWith(DesyncPreset.FakeTtl8.Id, StringComparison.OrdinalIgnoreCase))
+                return "fake";
+
+            if (candidate == DesyncPreset.Off.Id) return "off";
+            if (candidate == DesyncPreset.YouTube.Id) return "youtube";
+            if (candidate == DesyncPreset.DisorderPreset.Id ||
+                candidate == DesyncPreset.OobPreset.Id) return "disorder";
+
+            return "split";
+        }
+
+        private static string CandidateGroupTitle(string group)
+        {
+            switch (group)
+            {
+                case "off": return "Без обхода";
+                case "youtube": return "YouTube";
+                case "disorder": return "Disorder и OOB";
+                case "fake": return "Фейк (TTL)";
+                default: return "Разрез";
+            }
+        }
+
         // ------------------------------------------------------------ сети
 
         /// <summary>Ключ текущей сети: wifi / mobile / ethernet / other.</summary>
@@ -406,6 +486,16 @@ namespace AutoZapret.Android.Engine
         /// </summary>
         public static TuneOutcome Tune(global::Android.Content.Context context, Action<string> progress,
                                        CancellationToken token)
+        {
+            return Tune(context, progress, token, null);
+        }
+
+        /// <summary>
+        /// Перебор только отмеченных техник (галочки в интерфейсе).
+        /// selectedIds = null — все кандидаты, пустой список — ничего не выбрано.
+        /// </summary>
+        public static TuneOutcome Tune(global::Android.Content.Context context, Action<string> progress,
+                                       CancellationToken token, IList<string> selectedIds)
         {
             TuneOutcome outcome = new TuneOutcome();
 
@@ -547,7 +637,17 @@ namespace AutoZapret.Android.Engine
             string bestFailure = null;
             int mostPassed = -1;
 
-            foreach (string candidate in Candidates)
+            IList<string> candidates = ResolveCandidates(selectedIds);
+
+            if (candidates.Count == 0)
+            {
+                outcome.Detail = "не выбраны техники для проверки";
+                return outcome;
+            }
+
+            Report(progress, "кандидатов выбрано: " + candidates.Count + " из " + Candidates.Length);
+
+            foreach (string candidate in candidates)
             {
                 // Перед каждым кандидатом: если человек нажал «Остановить»
                 // между ними, следующую пробу уже не начинаем.

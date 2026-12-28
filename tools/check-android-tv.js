@@ -58,6 +58,39 @@ function test() {
       ensure(window.azTvBack() && !window.azTvBack(), 'выход');
     } else {
       ensure(!document.querySelector('nav') && !window.azTvBack && el('power').offsetWidth, 'изменён экран телефона');
+
+      // Галочки техник для автоподбора и настройки Telegram-прокси.
+      deliver({type:'tune-state', auto:true, current:'wifi', networks:[], candidates:[
+        {id:'off', name:'без обхода', group:'off', groupTitle:'Без обхода'},
+        {id:'split1', name:'Разрез 1', group:'split', groupTitle:'Разрез'},
+        {id:'fake8:8', name:'фейк TTL 8', group:'fake', groupTitle:'Фейк (TTL)'}
+      ]});
+      ensure(document.querySelectorAll('#tune-groups input[data-tune-item]').length === 3, 'галочки техник');
+      const tuneSplit = document.querySelector('#tune-groups input[data-tune-group="split"]');
+      tuneSplit.checked = false;
+      tuneSplit.dispatchEvent(new Event('change', {bubbles:true}));
+      ensure(el('tune-selected').textContent.includes('2 из 3'), 'снятие категории техник');
+      el('tune-run').click();
+      const tuneMsg = sent('tune.run').at(-1);
+      ensure(tuneMsg && Array.isArray(tuneMsg.ids) && tuneMsg.ids.length === 2 &&
+             tuneMsg.ids.indexOf('split1') < 0, 'выбор техник уходит списком');
+      deliver({type:'tune', ok:false, cancelled:false, detail:'ok', rows:[]});
+
+      deliver({type:'tgproxy', running:false, configuredHost:'0.0.0.0', configuredPort:1443,
+               relay:'', cfProxy:true});
+      ensure(el('tg-host').value === '0.0.0.0' && el('tg-port').value === '1443', 'адрес и порт прокси');
+      ensure(el('tg-host-warn').style.display !== 'none', 'предупреждение про сеть');
+      el('tg-free-port').click();
+      ensure(sent('tgproxy.freePort').length === 1 && sent('tgproxy.freePort')[0].host === '0.0.0.0',
+             'поиск свободного порта');
+      deliver({type:'tgproxy.freePort.result', ok:true, port:1444, host:'0.0.0.0'});
+      ensure(el('tg-port').value === '1444', 'порт из подбора применён');
+      el('tg-secret').value = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      el('tg-secret-apply').click();
+      ensure(sent('tgproxy.secret.set').length === 1 &&
+             sent('tgproxy.secret.set')[0].value === 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'ручной секрет');
+      deliver({type:'tgproxy.secret.set.result', ok:true});
+      ensure(el('tg-secret').value === '', 'поле секрета очищено');
     }
     parent.postMessage('OK','*');
   } catch (error) { parent.postMessage(error.message,'*'); }

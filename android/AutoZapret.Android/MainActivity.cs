@@ -626,8 +626,23 @@ namespace AutoZapret.Android
                         break;
 
                     case "tune.run":
-                        RunTune();
-                        break;
+                        {
+                            List<string> tuneIds = null;
+                            Org.Json.JSONArray idArray = msg.OptJSONArray("ids");
+
+                            if (idArray != null)
+                            {
+                                tuneIds = new List<string>();
+                                for (int i = 0; i < idArray.Length(); i++)
+                                {
+                                    string id = idArray.OptString(i, "");
+                                    if (!string.IsNullOrWhiteSpace(id)) tuneIds.Add(id.Trim());
+                                }
+                            }
+
+                            RunTune(tuneIds);
+                            break;
+                        }
 
                     case "tune.list":
                         SendTuneState();
@@ -767,6 +782,12 @@ namespace AutoZapret.Android
                         {
                             string relayValue = msg.OptString("relay", "");
                             bool cfProxyValue = msg.OptBoolean("cfProxy", true);
+                            string hostValue = msg.Has("host")
+                                ? msg.OptString("host", TgProxyHost.ConfiguredHost(this))
+                                : TgProxyHost.ConfiguredHost(this);
+                            int portValue = msg.Has("port")
+                                ? msg.OptInt("port", TgProxyHost.ConfiguredPort(this))
+                                : TgProxyHost.ConfiguredPort(this);
 
                             Thread setThread = new Thread((ThreadStart)delegate
                             {
@@ -776,11 +797,14 @@ namespace AutoZapret.Android
                                 {
                                     bool wasRunning = TgProxyHost.IsRunning;
 
-                                    string saveError = TgProxyHost.SaveSettings(this, relayValue, cfProxyValue);
+                                    string saveError = TgProxyHost.SaveSettings(this, relayValue, cfProxyValue,
+                                                                                hostValue, portValue);
 
                                     payload.Put("ok", saveError == null);
                                     payload.Put("relay", TgProxyHost.Relay(this));
                                     payload.Put("cfProxy", TgProxyHost.CfProxyEnabled(this));
+                                    payload.Put("host", TgProxyHost.ConfiguredHost(this));
+                                    payload.Put("port", TgProxyHost.ConfiguredPort(this));
 
                                     if (saveError != null)
                                     {
@@ -789,7 +813,9 @@ namespace AutoZapret.Android
                                     }
                                     else
                                     {
-                                        PushLog("Telegram-прокси: релей «" +
+                                        PushLog("Telegram-прокси: адрес " + TgProxyHost.ConfiguredHost(this) +
+                                                ":" + TgProxyHost.ConfiguredPort(this) +
+                                                ", релей «" +
                                                 (TgProxyHost.Relay(this).Length == 0 ? "не задан" : WsTunnel.Describe(TgProxyHost.Relay(this))) +
                                                 "», публичный пул " + (cfProxyValue ? "разрешён" : "выключен") +
                                                 (wasRunning ? " · прокси перезапущен" : ""));
@@ -808,6 +834,129 @@ namespace AutoZapret.Android
                             setThread.IsBackground = true;
                             setThread.Name = "tg-settings";
                             setThread.Start();
+
+                            break;
+                        }
+
+                    case "tgproxy.freePort":
+                        {
+                            string hostValue = msg.OptString("host", TgProxyHost.ConfiguredHost(this));
+                            int fromPort = msg.OptInt("from", TgProxyHost.ConfiguredPort(this));
+
+                            Thread portThread = new Thread((ThreadStart)delegate
+                            {
+                                Org.Json.JSONObject payload = new Org.Json.JSONObject();
+
+                                try
+                                {
+                                    string bindHost = AutoZapret.Core.Settings.NormalizeHost(hostValue);
+                                    int port = TgProxyServer.FindFreePort(bindHost, fromPort);
+
+                                    if (port <= 0)
+                                    {
+                                        payload.Put("ok", false);
+                                        payload.Put("error", "Не нашёл свободный порт в диапазоне 1024-65535");
+                                    }
+                                    else
+                                    {
+                                        string saveError = TgProxyHost.SaveSettings(this,
+                                            TgProxyHost.Relay(this), TgProxyHost.CfProxyEnabled(this),
+                                            bindHost, port);
+
+                                        payload.Put("ok", saveError == null);
+                                        payload.Put("port", port);
+                                        payload.Put("host", bindHost);
+                                        if (saveError != null) payload.Put("error", saveError);
+                                        else PushLog("Telegram-прокси: выбран свободный порт " + port +
+                                                     (TgProxyHost.IsRunning ? " · прокси перезапущен" : ""));
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    payload.Put("ok", false);
+                                    payload.Put("error", ex.GetType().Name + ": " + ex.Message);
+                                }
+
+                                EmitResult("tgproxy.freePort", payload);
+                                PushTgProxy();
+                            });
+
+                            portThread.IsBackground = true;
+                            portThread.Name = "tg-free-port";
+                            portThread.Start();
+
+                            break;
+                        }
+
+                    case "tgproxy.secret.show":
+                        {
+                            Org.Json.JSONObject payload = new Org.Json.JSONObject();
+                            payload.Put("value", TgProxyHost.EnsureSecret(this));
+                            EmitResult("tgproxy.secret.show", payload);
+                            break;
+                        }
+
+                    case "tgproxy.secret.set":
+                        {
+                            string rawSecret = msg.OptString("value", "");
+
+                            Thread secretThread = new Thread((ThreadStart)delegate
+                            {
+                                Org.Json.JSONObject payload = new Org.Json.JSONObject();
+
+                                try
+                                {
+                                    string saveError = TgProxyHost.SetSecret(this, rawSecret);
+                                    payload.Put("ok", saveError == null);
+                                    if (saveError != null) payload.Put("error", saveError);
+                                    else PushLog("Telegram-прокси: секрет изменён" +
+                                                 (TgProxyHost.IsRunning ? " (на ходу)" : ""));
+                                }
+                                catch (Exception ex)
+                                {
+                                    payload.Put("ok", false);
+                                    payload.Put("error", ex.GetType().Name + ": " + ex.Message);
+                                }
+
+                                EmitResult("tgproxy.secret.set", payload);
+                                PushTgProxy();
+                            });
+
+                            secretThread.IsBackground = true;
+                            secretThread.Name = "tg-secret";
+                            secretThread.Start();
+
+                            break;
+                        }
+
+                    case "tgproxy.secret.regen":
+                        {
+                            Thread regenThread = new Thread((ThreadStart)delegate
+                            {
+                                Org.Json.JSONObject payload = new Org.Json.JSONObject();
+
+                                try
+                                {
+                                    string saveError = TgProxyHost.SetSecret(this, AutoZapret.Core.Settings.NewSecret());
+                                    payload.Put("ok", saveError == null);
+                                    payload.Put("regenerated", true);
+                                    if (saveError != null) payload.Put("error", saveError);
+                                    else PushLog("Telegram-прокси: сгенерирован новый секрет" +
+                                                 (TgProxyHost.IsRunning ? " (на ходу)" : ""));
+                                }
+                                catch (Exception ex)
+                                {
+                                    payload.Put("ok", false);
+                                    payload.Put("error", ex.GetType().Name + ": " + ex.Message);
+                                }
+
+                                EmitResult("tgproxy.secret.set", payload);
+                                PushTgProxy();
+                            });
+
+                            regenThread.IsBackground = true;
+                            regenThread.Name = "tg-secret-regen";
+                            regenThread.Start();
 
                             break;
                         }
@@ -1361,7 +1510,7 @@ namespace AutoZapret.Android
         /// делать это в UI-потоке нельзя — кнопка замрёт и всё выглядит как
         /// поломка.
         /// </summary>
-        private void RunTune()
+        private void RunTune(IList<string> selectedIds = null)
         {
             // Ранний выход обязан ОТВЕТИТЬ, а не промолчать.
             //
@@ -1375,6 +1524,12 @@ namespace AutoZapret.Android
             {
                 PushLog("подбор: уже идёт — остановите его или дождитесь окончания");
                 SendTune(null, "перебор уже идёт, дождитесь окончания");
+                return;
+            }
+
+            if (selectedIds != null && NetworkTuner.ResolveCandidates(selectedIds).Count == 0)
+            {
+                SendTune(null, "не выбраны техники для проверки");
                 return;
             }
 
@@ -1399,7 +1554,7 @@ namespace AutoZapret.Android
                     // Токен уходит ВНУТРЬ перебора: одна проба — до 3,5 с, и
                     // без этого «Остановить» ждало бы её окончания.
                     outcome = NetworkTuner.Tune(this, delegate (string line) { PushLog(line); },
-                                                cancel.Token);
+                                                cancel.Token, selectedIds);
                 }
                 catch (Exception ex)
                 {
@@ -1477,6 +1632,20 @@ namespace AutoZapret.Android
             msg.Put("currentName", NetworkTuner.NameOf(NetworkTuner.CurrentKey(this)));
             msg.Put("auto", NetworkTuner.AutoApplyEnabled(this));
 
+            Org.Json.JSONArray candidates = new Org.Json.JSONArray();
+
+            foreach (NetworkTuner.TuneCandidate candidate in NetworkTuner.DescribeCandidates())
+            {
+                Org.Json.JSONObject item = new Org.Json.JSONObject();
+                item.Put("id", candidate.Id);
+                item.Put("name", candidate.Name);
+                item.Put("group", candidate.Group);
+                item.Put("groupTitle", candidate.GroupTitle);
+                candidates.Put(item);
+            }
+
+            msg.Put("candidates", candidates);
+
             Org.Json.JSONArray networks = new Org.Json.JSONArray();
 
             foreach (string key in new[] { "wifi", "mobile" })
@@ -1513,6 +1682,9 @@ namespace AutoZapret.Android
             state.Put("type", "tgproxy");
             state.Put("running", running);
             state.Put("port", running ? TgProxyHost.Port : 0);
+            state.Put("configuredPort", TgProxyHost.ConfiguredPort(this));
+            state.Put("host", TgProxyHost.ConfiguredHost(this));
+            state.Put("configuredHost", TgProxyHost.ConfiguredHost(this));
             state.Put("link", running ? TgProxyHost.BuildLink(this) : "");
 
             // Через обход или напрямую — видно в состоянии, потому что это

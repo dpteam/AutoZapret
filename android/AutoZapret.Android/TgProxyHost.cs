@@ -38,10 +38,14 @@ namespace AutoZapret.Android
         /// <summary>Порт по умолчанию. 1443 — как у десктопа, чтобы ссылки совпадали.</summary>
         public const int DefaultPort = 1443;
 
+        /// <summary>Адрес по умолчанию: только петля, снаружи телефон не открыт.</summary>
+        public const string DefaultHost = "127.0.0.1";
+
         private static readonly object Gate = new object();
 
         private static TgProxyServer _server;
         private static string _secret = "";
+        private static string _lastError = "";
         private static bool _pathsReady;
 
         /// <summary>
@@ -75,7 +79,30 @@ namespace AutoZapret.Android
         /// <summary>Ошибка последнего запуска. Пусто — запуск удался.</summary>
         public static string LastError
         {
-            get { lock (Gate) return _server == null ? "" : _server.LastError ?? ""; }
+            get
+            {
+                lock (Gate)
+                {
+                    if (_server != null && !string.IsNullOrEmpty(_server.LastError)) return _server.LastError;
+                    return _lastError ?? "";
+                }
+            }
+        }
+
+        /// <summary>Настройки адреса и порта из SharedPreferences.</summary>
+        public static string ConfiguredHost(Context context)
+        {
+            if (context == null) return DefaultHost;
+            ISharedPreferences prefs = context.GetSharedPreferences("autozapret", FileCreationMode.Private);
+            return Settings.NormalizeHost(prefs.GetString("tg_proxy_host", DefaultHost));
+        }
+
+        public static int ConfiguredPort(Context context)
+        {
+            if (context == null) return DefaultPort;
+            ISharedPreferences prefs = context.GetSharedPreferences("autozapret", FileCreationMode.Private);
+            int port = prefs.GetInt("tg_proxy_port", DefaultPort);
+            return port >= 1 && port <= 65535 ? port : DefaultPort;
         }
 
         /// <summary>
@@ -166,7 +193,7 @@ namespace AutoZapret.Android
         /// winws2 — проходит.
         /// </summary>
         public static string Start(Context context, int port, string relay, bool cfProxy,
-                                   string upstreamSocks = null)
+                                   string upstreamSocks = null, string host = null)
         {
             lock (Gate)
             {
@@ -175,21 +202,25 @@ namespace AutoZapret.Android
                 InitPaths(context);
 
                 string secret = EnsureSecret(context);
+                string bindHost = Settings.NormalizeHost(string.IsNullOrEmpty(host) ? ConfiguredHost(context) : host);
+                int bindPort = port <= 0 ? ConfiguredPort(context) : port;
 
                 TgProxyServer server = new TgProxyServer();
 
-                // Слушаем только петлю: снаружи телефон открывать нельзя.
-                // Это не настройка, а правило — на десктопе 0.0.0.0 выбирают
-                // осознанно и с предупреждением, на телефоне такой нужды нет.
-                string error = server.Start("127.0.0.1", port <= 0 ? DefaultPort : port, secret,
+                // По умолчанию слушаем петлю: снаружи телефон открывать нельзя.
+                // 0.0.0.0 или свой IP выбирают в настройках осознанно, с
+                // предупреждением (как на десктопе).
+                string error = server.Start(bindHost, bindPort, secret,
                                             relay, cfProxy, upstreamSocks);
 
                 if (error != null)
                 {
+                    _lastError = error;
                     server.Dispose();
                     return error;
                 }
 
+                _lastError = "";
                 _server = server;
                 _upstream = upstreamSocks ?? "";
                 return null;
@@ -225,6 +256,7 @@ namespace AutoZapret.Android
                 try { _server.Dispose(); } catch { }
 
                 _server = null;
+                _lastError = "";
             }
         }
 
@@ -238,11 +270,12 @@ namespace AutoZapret.Android
         {
             int port = Port;
 
-            if (port <= 0) port = DefaultPort;
+            if (port <= 0) port = ConfiguredPort(context);
 
             string secret = EnsureSecret(context);
+            string host = Settings.ProxyClientHost(ConfiguredHost(context));
 
-            return "tg://proxy?server=127.0.0.1&port=" + port + "&secret=dd" + secret;
+            return "tg://proxy?server=" + host + "&port=" + port + "&secret=dd" + secret;
         }
 
         /// <summary>Строка состояния для экрана и журнала.</summary>
@@ -254,7 +287,7 @@ namespace AutoZapret.Android
 
                 ProxyStats stats = _server.Stats;
 
-                return "Telegram-прокси: 127.0.0.1:" + _server.Port +
+                return "Telegram-прокси: " + _server.Host + ":" + _server.Port +
                        ", соединений " + stats.TotalConnections +
                        ", отказов " + stats.Rejected;
             }
@@ -315,7 +348,8 @@ namespace AutoZapret.Android
         /// `tg://proxy` не меняется (секрет и порт те же), так что Telegram
         /// переподключится сам.
         /// </summary>
-        public static string SaveSettings(Context context, string relay, bool cfProxy)
+        public static string SaveSettings(Context context, string relay, bool cfProxy,
+                                          string host = null, int port = 0)
         {
             if (context == null) return "нет контекста";
 
@@ -337,20 +371,31 @@ namespace AutoZapret.Android
                 }
             }
 
+            if (port < 0 || port > 65535) return "порт должен быть от 1 до 65535";
+
+            string bindHost = string.IsNullOrEmpty(host)
+                ? ConfiguredHost(context)
+                : Settings.NormalizeHost(host);
+
+            int bindPort = port > 0 ? port : ConfiguredPort(context);
+
             ISharedPreferences prefs = context.GetSharedPreferences("autozapret", FileCreationMode.Private);
             ISharedPreferencesEditor editor = prefs.Edit();
 
             editor.PutString("tg_proxy_relay", value);
             editor.PutBoolean("tg_proxy_cf", cfProxy);
+            editor.PutString("tg_proxy_host", bindHost);
+            editor.PutInt("tg_proxy_port", bindPort);
             editor.Apply();
 
             lock (Gate)
             {
+                // Если прокси не запущен — просто сохранили: при старте
+                // ZapretVpnService прочитает те же ключи.
                 if (_server == null || !_server.IsRunning) return null;
 
                 // Перезапуск под тем же замком: иначе между Stop и Start
                 // влезет второй вызов и получит «уже запущен» от первого.
-                int port = _server.Port;
                 string secret = _secret;
                 string upstream = _upstream;
 
@@ -360,15 +405,49 @@ namespace AutoZapret.Android
 
                 TgProxyServer server = new TgProxyServer();
 
-                string error = server.Start("127.0.0.1", port, secret, value, cfProxy, upstream);
+                string error = server.Start(bindHost, bindPort, secret, value, cfProxy, upstream);
 
                 if (error != null)
                 {
+                    _lastError = error;
                     try { server.Dispose(); } catch { }
                     return error;
                 }
 
+                _lastError = "";
                 _server = server;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Сохранить секрет вручную или сгенерировать новый. Возвращает ошибку
+        /// или null. Работающий прокси переходит на новый ключ сразу (старые
+        /// ссылки в Telegram перестают работать).
+        /// </summary>
+        public static string SetSecret(Context context, string raw)
+        {
+            string normalized = Settings.NormalizeSecret(raw);
+            if (normalized.Length != 32) return "Секрет должен быть 32 hex-символа (16 байт)";
+
+            lock (Gate)
+            {
+                _secret = normalized;
+
+                if (context != null)
+                {
+                    ISharedPreferences prefs = context.GetSharedPreferences("autozapret", FileCreationMode.Private);
+                    ISharedPreferencesEditor editor = prefs.Edit();
+                    editor.PutString("tg_proxy_secret", normalized);
+                    editor.Apply();
+                }
+
+                if (_server != null && _server.IsRunning)
+                {
+                    string error = _server.UpdateSecret(normalized);
+                    if (error != null) return error;
+                }
             }
 
             return null;

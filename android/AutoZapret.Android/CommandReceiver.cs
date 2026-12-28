@@ -457,6 +457,17 @@ namespace AutoZapret.Android
                 string relay = intent.GetStringExtra("relay");
                 if (relay != null) editor.PutString("tg_proxy_relay", relay.Trim());
 
+                string host = intent.GetStringExtra("host");
+                if (host != null)
+                    editor.PutString("tg_proxy_host", AutoZapret.Core.Settings.NormalizeHost(host));
+
+                string secret = intent.GetStringExtra("secret");
+                if (secret != null)
+                {
+                    string normalized = AutoZapret.Core.Settings.NormalizeSecret(secret);
+                    if (normalized.Length == 32) editor.PutString("tg_proxy_secret", normalized);
+                }
+
                 if (intent.HasExtra("cf")) editor.PutBoolean("tg_proxy_cf", intent.GetBooleanExtra("cf", true));
             }
 
