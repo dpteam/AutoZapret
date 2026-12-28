@@ -362,7 +362,6 @@
             send("lists.get", { kind: "exclude" });
             send("lists.catalog");
             send("fakes.scan");
-            send("hosts.raw.get");
         }
         if (name === "fixes") {
             // Карточка hosts переехала сюда, поэтому её данные нужны здесь.
@@ -394,6 +393,7 @@
             send("sysdns.get");
             send("doh.get");
             send("service.get");
+            send("onboarding.state");
         }
         if (name === "diag") {
             // идёт ли уже проверка: экран должен открываться с этим знанием,
@@ -4681,7 +4681,17 @@
         el.className = "row-hint " + (msg.ok ? "diag-ok" : "diag-bad");
     }
 
+    function setHostsDirty(dirty) {
+        var note = document.getElementById("hosts-raw-dirty");
+        if (note) note.style.display = dirty ? "" : "none";
+
+        var save = document.getElementById("btn-hosts-raw-save");
+        if (save) save.classList.toggle("pulse", !!dirty);
+    }
+
     function initHosts() {
+        var gotoHosts = document.getElementById("btn-goto-hosts");
+        if (gotoHosts) gotoHosts.addEventListener("click", function () { showScreen("fixes"); });
         var apply = document.getElementById("btn-hosts-apply");
         if (apply) apply.addEventListener("click", function () {
             // hosts — системный файл. Предупреждаем о пути и о том, что свои записи целы.
@@ -4739,6 +4749,9 @@
         // ---- редактор hosts
         var rawReload = document.getElementById("btn-hosts-raw-reload");
         if (rawReload) rawReload.addEventListener("click", function () { send("hosts.raw.get"); });
+
+        var rawInput = document.getElementById("hosts-raw-input");
+        if (rawInput) rawInput.addEventListener("input", function () { setHostsDirty(true); });
 
         var rawCheck = document.getElementById("btn-hosts-raw-check");
         if (rawCheck) rawCheck.addEventListener("click", function () {
@@ -4959,6 +4972,7 @@
         }
 
         checkHostsText(msg.text || "");
+        setHostsDirty(false);
 
         if (status) {
             status.textContent = msg.summary || "";
@@ -5427,6 +5441,19 @@
             send("httpproxy.toggle", { enabled: next });
         });
 
+        var quick = document.getElementById("btn-http-proxy-quick");
+        if (quick) quick.addEventListener("click", function () {
+            if (httpProxyLast && httpProxyLast.running) {
+                // Прокси уже работает — остался только шаг с переменными.
+                busyBtn("btn-http-proxy-quick", "Прописываю…");
+                send("httpproxy.env", { mode: "set" });
+                return;
+            }
+
+            busyBtn("btn-http-proxy-quick", "Включаю…", 30000);
+            send("httpproxy.toggle", { enabled: true, applyEnv: true });
+        });
+
         var port = document.getElementById("set-http-proxy-port");
         if (port) port.addEventListener("change", function () {
             var v = parseInt(port.value, 10);
@@ -5531,6 +5558,8 @@
 
     function renderHttpProxy(msg) {
         httpProxyLast = msg;
+
+        idleBtn("btn-http-proxy-quick");
 
         var running = !!msg.running;
 
@@ -5859,6 +5888,48 @@
         refreshUpdateButtons();
         armUpdateTimeout();
         send(action, {requestId: activeUpdate.requestId});
+    }
+
+    function renderOnboarding(msg) {
+        var card = document.getElementById("onboarding-card");
+        if (!card) return;
+
+        var show = !!msg.show && state.platform !== "linux";
+        card.style.display = show ? "" : "none";
+    }
+
+    function initOnboarding() {
+        var browserDoh = document.getElementById("btn-onboarding-browser-doh");
+        if (browserDoh) browserDoh.addEventListener("click", function () {
+            var button = document.getElementById("btn-browser-doh-on");
+            if (button) button.click();
+            else send("browser.doh.enable");
+        });
+
+        var sysdns = document.getElementById("btn-onboarding-sysdns");
+        if (sysdns) sysdns.addEventListener("click", function () {
+            // Через настоящую кнопку: у неё есть подтверждение последствия,
+            // и подсказка не должна включать системный DNS молча.
+            var button = document.getElementById("btn-sysdns-on");
+            if (button) button.click();
+            else send("sysdns.enable");
+        });
+
+        var http = document.getElementById("btn-onboarding-http");
+        if (http) http.addEventListener("click", function () {
+            showScreen("settings");
+            var card = document.getElementById("card-http-proxy");
+            if (card) card.scrollIntoView({block: "center"});
+        });
+
+        var tg = document.getElementById("btn-onboarding-tg");
+        if (tg) tg.addEventListener("click", function () { showScreen("proxy"); });
+
+        var done = document.getElementById("btn-onboarding-done");
+        if (done) done.addEventListener("click", function () {
+            send("onboarding.done");
+            renderOnboarding({show: false});
+        });
     }
 
     var windivertBusy = false;
@@ -6279,8 +6350,14 @@
                     checkHostsText(msg.text);
                 }
 
+                setHostsDirty(true);
+
                 var st = document.getElementById("hosts-raw-status");
-                if (st) { st.textContent = msg.summary || ""; st.className = "row-hint diag-ok"; }
+                if (st) {
+                    st.textContent = (msg.summary || "") +
+                        " · проверьте список и нажмите «Сохранить в hosts»";
+                    st.className = "row-hint diag-warn";
+                }
 
                 // тот же отчёт дублируем в карточке фиксов: кнопка нажимается там
                 var fs = document.getElementById("hosts-fixes-status");
@@ -6288,6 +6365,10 @@
                     fs.textContent = msg.summary || "";
                     fs.className = "row-hint " + (msg.partial ? "diag-warn" : "diag-ok");
                 }
+
+                // человек нажал «Применить» в карточке наборов, а редактор ниже:
+                // без прокрутки он не видит, что изменения появились
+                if (input && input.scrollIntoView) input.scrollIntoView({block: "center"});
 
                 idleBtn("btn-hosts-fixes-apply");
                 break;
@@ -6451,6 +6532,7 @@
             case "httpproxy.result":
                 // Ответ на включение/смену настроек: состояние придёт
                 // отдельным сообщением, здесь — только причина, если не вышло.
+                idleBtn("btn-http-proxy-quick");
                 if (msg.message) showToast(msg.message);
                 break;
 
@@ -6472,6 +6554,10 @@
 
             case "windivert.result":
                 renderWindivertResult(msg);
+                break;
+
+            case "onboarding":
+                renderOnboarding(msg);
                 break;
 
             case "net.speed":
@@ -6603,6 +6689,7 @@
         initRelayHelp();
         initUpdates();
         initWindivert();
+        initOnboarding();
         initButtons();
 
         // главная открыта с самого начала — опрос скорости надо запустить сразу,

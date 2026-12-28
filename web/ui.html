@@ -257,6 +257,60 @@
         <div id="sections-list" style="margin-top:10px"></div>
       </div>
 
+      <div class="card" id="onboarding-card" style="display:none">
+        <div class="card-title">Первый запуск: что включить</div>
+
+        <div class="row-hint">
+          Сам обход уже работает, но в браузере и Discord сайты могут не открываться:
+          провайдер подменяет DNS и отдаёт заглушку. Два переключателя ниже решают
+          это для всех программ сразу.
+        </div>
+
+        <div class="row" style="margin-top:12px">
+          <div>
+            <div class="row-label">1. DNS в браузерах (DoH)</div>
+            <div class="row-hint">Chrome, Edge, Яндекс, Firefox — шифрованный DNS вместо подменённого</div>
+          </div>
+          <button class="btn primary" id="btn-onboarding-browser-doh">Включить</button>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">2. DNS для всех программ</div>
+            <div class="row-hint">
+              Discord, игры и Telegram не ходят через браузер. Локальный резолвер
+              с DoH перехватывает их запросы — без этого обход часто «работает»,
+              а сайт не открывается
+            </div>
+          </div>
+          <button class="btn primary" id="btn-onboarding-sysdns">Включить</button>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">3. Программы, которые не слушают обход</div>
+            <div class="row-hint">
+              Для них есть HTTP-прокси: включили — и программы ходят через него,
+              имена резолвятся через DoH
+            </div>
+          </div>
+          <button class="btn" id="btn-onboarding-http">Настроить</button>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">4. Telegram без VPN</div>
+            <div class="row-hint">Встроенный MTProto-прокси: включается одной кнопкой на экране Telegram</div>
+          </div>
+          <button class="btn" id="btn-onboarding-tg">Открыть</button>
+        </div>
+
+        <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+          <button class="btn" id="btn-onboarding-done">Понятно, больше не показывать</button>
+          <span class="row-hint">Эти шаги можно включить позже на главной и в настройках</span>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-title">DNS</div>
 
@@ -937,6 +991,20 @@
       </div>
 
       <div class="card">
+        <div class="row">
+          <div>
+            <div class="row-label">Записи hosts</div>
+            <div class="row-hint">
+              Готовые наборы, редактор файла и обновление источников переехали
+              на экран «Исправления и hosts» — там всё в одном месте и видно,
+              что именно попадёт в файл
+            </div>
+          </div>
+          <button class="btn" id="btn-goto-hosts">Открыть hosts</button>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-title">Свои домены — обходить</div>
         <div class="row" style="align-items:flex-start">
           <div style="flex:1">
@@ -1056,87 +1124,6 @@
         <div id="list-update-status" class="row-hint" style="margin-top:10px"></div>
       </div>
 
-      <div class="card">
-        <div class="card-title">Hosts</div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Обновить hosts</div>
-            <div class="row-hint">
-              Скачать источники, объединить и записать в hosts. Ваши записи не трогаются,
-              дубликаты схлопываются <span class="dim">· ~10–30 s</span>
-            </div>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <label class="check-inline" title="Проверить IP по TCP и выбрать живые">
-              <input type="checkbox" id="hosts-verify" checked> проверять IP
-            </label>
-            <button class="btn primary" id="btn-hosts-apply">Обновить</button>
-          </div>
-        </div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Проверить записанное</div>
-            <div class="row-hint">Какие адреса из блока отвечают, какие мертвы</div>
-          </div>
-          <button class="btn" id="btn-hosts-check">Проверить</button>
-        </div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Убрать записи AutoZapret</div>
-            <div class="row-hint">
-              Если сайт не открывается после «Обновить» — уберите наш блок.
-              Ваши собственные записи останутся <span class="dim">· ~1 s</span>
-            </div>
-          </div>
-          <button class="btn" id="btn-hosts-clean">Почистить</button>
-        </div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Пересоздать с нуля</div>
-            <div class="row-hint">
-              Оставить только 127.0.0.1 localhost. Помогает, когда файл уже
-              испорчен прошлыми правками <span class="dim">· ~1 s</span>
-            </div>
-          </div>
-          <button class="btn danger" id="btn-hosts-reset">Пересоздать</button>
-        </div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Восстановить</div>
-            <div class="row-hint">Вернуть hosts из резервной копии (создаётся при первом изменении)</div>
-          </div>
-          <button class="btn danger" id="btn-hosts-restore">Восстановить</button>
-        </div>
-
-        <div id="hosts-status" class="row-hint" style="margin-top:10px"></div>
-        <div id="hosts-conflicts" class="diag-list" style="margin-top:10px;display:none"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">Редактор hosts</div>
-
-        <div class="row" style="align-items:flex-start">
-          <div style="flex:1">
-            <textarea id="hosts-raw-input" class="list-input" spellcheck="false"
-                      placeholder="127.0.0.1 localhost"></textarea>
-            <div class="row-hint" id="hosts-raw-summary"></div>
-            <div class="diag-list" id="hosts-raw-problems" style="margin-top:8px;display:none"></div>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:8px;min-width:170px">
-            <button class="btn primary" id="btn-hosts-raw-save">Сохранить</button>
-            <button class="btn" id="btn-hosts-raw-check">Проверить</button>
-            <button class="btn" id="btn-hosts-raw-dedupe">Убрать дубли</button>
-            <button class="btn" id="btn-hosts-raw-reload">Обновить</button>
-          </div>
-        </div>
-
-        <div class="row-hint" id="hosts-raw-status"></div>
-      </div>
 
 
 
@@ -1207,47 +1194,20 @@
 
     <!-- ============================================================ ИСПРАВЛЕНИЯ -->
     <section class="screen" id="screen-fixes">
-      <h1>Исправления</h1>
-      <p class="subtitle">Готовые паки под конкретную проблему — добавляются к обходу, а не заменяют его</p>
+      <h1>Исправления и hosts</h1>
+      <p class="subtitle">Записи hosts и сетевые паки в одном месте: отметить → применить → сохранить в hosts</p>
 
       <div class="card">
-        <div class="card-title">Паки исправлений</div>
+        <div class="card-title">Наборы hosts</div>
 
         <div class="row">
           <div>
-            <div class="row-label">Что добавить</div>
+            <div class="row-label">Что добавить в hosts</div>
             <div class="row-hint">
-              Отметьте нужное и примените. Каждый пак меняет только своё:
-              домены уходят в личный список обхода, правило игры — отдельным
-              профилем к выбранной стратегии. Всё видно и обратимо
-            </div>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <button class="btn" id="btn-fixes-all">Выбрать все</button>
-            <button class="btn" id="btn-fixes-none">Снять все</button>
-          </div>
-        </div>
-
-        <div class="diag-list fix-scroll" id="fixes-packs-list" style="margin-top:10px"></div>
-
-        <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
-          <button class="btn primary" id="btn-fixes-apply">Применить выбранные</button>
-          <span class="row-hint mono" id="fixes-selected"></span>
-        </div>
-
-        <div class="row-hint" id="fixes-status"></div>
-      </div>
-
-<div class="card">
-        <div class="card-title">Фиксы и списки hosts</div>
-
-        <div class="row">
-          <div>
-            <div class="row-label">Что добавить</div>
-            <div class="row-hint">
-              Отметьте галочками всё нужное и примените одной кнопкой. Дубли не
-              появятся: то, что уже есть в файле, пропускается. Изменения попадут
-              в редактор выше — сохраните, когда проверите
+              Готовые записи под конкретную проблему (Xbox, Discord, Wikia, ловушки YouTube).
+              Отметьте галочками и нажмите «Применить выбранные» — записи появятся
+              в редакторе ниже. Проверьте их и нажмите «Сохранить в hosts»: только тогда
+              они начнут действовать. Уже существующие записи не перезаписываются
             </div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
@@ -1262,9 +1222,9 @@
           <div style="flex:1">
             <div class="row-label">Свой набор</div>
             <div class="row-hint">
-              Вставьте строки hosts — «адрес имя», можно прямо с комментариями и
-              лишними строками, разберётся. Набор сохранится и будет применяться
-              галочкой, как остальные
+              Вставьте строки hosts — «адрес имя», можно с комментариями и лишними
+              строками, разберётся. Набор сохранится и будет применяться галочкой,
+              как остальные
             </div>
             <input type="text" id="hosts-fix-name" placeholder="название набора (например «Wikia»)"
                    style="width:100%;margin-top:8px" spellcheck="false">
@@ -1288,6 +1248,123 @@
 
         <div class="row-hint" id="hosts-fixes-status"></div>
       </div>
+
+      <div class="card">
+        <div class="card-title">Источники hosts</div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Обновить из интернета</div>
+            <div class="row-hint">
+              Скачать обновляемые источники (Flowseal, dns.malw.link), объединить
+              и сразу записать в hosts. Это другой путь, чем наборы выше: там вы
+              выбираете записи сами, здесь файл собирается из источников.
+              Ваши записи не трогаются, дубликаты схлопываются <span class="dim">· ~10–30 s</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <label class="check-inline" title="Проверить IP по TCP и выбрать живые">
+              <input type="checkbox" id="hosts-verify" checked> проверять IP
+            </label>
+            <button class="btn primary" id="btn-hosts-apply">Обновить</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Проверить записанное</div>
+            <div class="row-hint">Какие адреса из блока отвечают, какие мертвы</div>
+          </div>
+          <button class="btn" id="btn-hosts-check">Проверить</button>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Убрать записи AutoZapret</div>
+            <div class="row-hint">
+              Если сайт не открывается после «Обновить» — уберите наш блок.
+              Ваши собственные записи останутся <span class="dim">· ~1 s</span>
+            </div>
+          </div>
+          <button class="btn" id="btn-hosts-clean">Почистить</button>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Пересоздать с нуля</div>
+            <div class="row-hint">
+              Оставить только 127.0.0.1 localhost. Помогает, когда файл уже
+              испорчен прошлыми правками <span class="dim">· ~1 s</span>
+            </div>
+          </div>
+          <button class="btn danger" id="btn-hosts-reset">Пересоздать</button>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Восстановить</div>
+            <div class="row-hint">Вернуть hosts из резервной копии (создаётся при первом изменении)</div>
+          </div>
+          <button class="btn danger" id="btn-hosts-restore">Восстановить</button>
+        </div>
+
+        <div id="hosts-status" class="row-hint" style="margin-top:10px"></div>
+        <div id="hosts-conflicts" class="diag-list" style="margin-top:10px;display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Файл hosts</div>
+
+        <div class="row-hint" id="hosts-raw-dirty" style="display:none">
+          Есть изменения, которые ещё не записаны в hosts. Нажмите «Сохранить в hosts».
+        </div>
+
+        <div class="row" style="align-items:flex-start">
+          <div style="flex:1">
+            <textarea id="hosts-raw-input" class="list-input" spellcheck="false"
+                      placeholder="127.0.0.1 localhost"></textarea>
+            <div class="row-hint" id="hosts-raw-summary"></div>
+            <div class="diag-list" id="hosts-raw-problems" style="margin-top:8px;display:none"></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;min-width:170px">
+            <button class="btn primary" id="btn-hosts-raw-save">Сохранить в hosts</button>
+            <button class="btn" id="btn-hosts-raw-check">Проверить</button>
+            <button class="btn" id="btn-hosts-raw-dedupe">Убрать дубли</button>
+            <button class="btn" id="btn-hosts-raw-reload">Загрузить из файла</button>
+          </div>
+        </div>
+
+        <div class="row-hint" id="hosts-raw-status"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Паки исправлений</div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Что добавить к обходу</div>
+            <div class="row-hint">
+              Это не hosts, а правила движка: домены в личный список обхода,
+              отдельный профиль для игры. Отметьте нужное и примените — каждый
+              пак меняет только своё, всё видно и обратимо
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn" id="btn-fixes-all">Выбрать все</button>
+            <button class="btn" id="btn-fixes-none">Снять все</button>
+          </div>
+        </div>
+
+        <div class="diag-list fix-scroll" id="fixes-packs-list" style="margin-top:10px"></div>
+
+        <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+          <button class="btn primary" id="btn-fixes-apply">Применить выбранные</button>
+          <span class="row-hint mono" id="fixes-selected"></span>
+        </div>
+
+        <div class="row-hint" id="fixes-status"></div>
+      </div>
+
     </section>
 
     <!-- ============================================================ ЛОГИ -->
@@ -1454,8 +1531,15 @@
            что умеют curl, git, npm, pip и любая программа с настройкой прокси.
            Нужен там, где перехват не помогает: программа ходит своим путём
            или провайдер подменяет DNS. -->
-      <div class="card">
+      <div class="card" id="card-http-proxy">
         <div class="card-title">HTTP-прокси для программ</div>
+
+        <div class="row-hint">
+          Нужен для программ, которые ходят своим путём и не слушают обход
+          (торренты, лаунчеры, git, npm, игры). Прокси сам резолвит имена через DoH,
+          поэтому подмена DNS провайдера перестаёт влиять. Одна кнопка ниже
+          включает его и прописывает в систему — это два шага сразу
+        </div>
 
         <!-- Самое опасное состояние: переменные прописаны, а прокси не
              работает. Тогда интернет умирает у всех программ сразу, и
@@ -1482,6 +1566,18 @@
           </div>
           <div class="switch" id="http-proxy-toggle"
                aria-label="Включить HTTP-прокси для программ"></div>
+        </div>
+
+        <div class="row">
+          <div>
+            <div class="row-label">Включить и прописать в систему</div>
+            <div class="row-hint">
+              Запустит прокси и запишет HTTPS_PROXY/HTTP_PROXY для новых программ.
+              Уже открытые приложения нужно перезапустить
+            </div>
+          </div>
+          <button class="btn primary" id="btn-http-proxy-quick" style="min-height:48px"
+                  aria-label="Включить HTTP-прокси и прописать в систему">Включить и прописать</button>
         </div>
 
         <div class="row">
@@ -1520,18 +1616,20 @@
                aria-label="Резолвить имена через DoH"></div>
         </div>
 
-        <div class="row" style="align-items:flex-start">
-          <div style="flex:1">
-            <div class="row-label">Готовая команда</div>
-            <div class="row-hint">
-              Для программ, которые читают переменные окружения. Строку можно вставить в терминал руками — кнопка «Прописать в систему» ниже делает то же самое
-            </div>
-            <pre class="help-code" id="http-proxy-command">setx HTTPS_PROXY "http://127.0.0.1:12334"
+        <details class="help-details">
+          <summary>Команда для терминала</summary>
+          <div class="row" style="align-items:flex-start">
+            <div style="flex:1">
+              <div class="row-hint">
+                Для программ, которые читают переменные окружения. Строку можно вставить в терминал руками — кнопка «Прописать в систему» ниже делает то же самое
+              </div>
+              <pre class="help-code" id="http-proxy-command">setx HTTPS_PROXY "http://127.0.0.1:12334"
 setx HTTP_PROXY "http://127.0.0.1:12334"</pre>
+            </div>
+            <button class="btn" id="btn-http-proxy-copy" style="min-height:48px"
+                    aria-label="Скопировать команду в буфер обмена">Копировать</button>
           </div>
-          <button class="btn" id="btn-http-proxy-copy" style="min-height:48px"
-                  aria-label="Скопировать команду в буфер обмена">Копировать</button>
-        </div>
+        </details>
 
         <!-- Честно о границах: обещать «прокси решит всё» нельзя. Замерено
              на живой сети 04.12.2026 при ВЫКЛЮЧЕННОМ движке — блок по адресу

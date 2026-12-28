@@ -160,6 +160,27 @@ function run() {
     hostField.value = '127.0.0.1'; hostField.dispatchEvent(new Event('input'));
     assert(el('proxy-host-warn').style.display === 'none', 'предупреждение скрыто для localhost');
 
+    // первый запуск: подсказка и переходы к hosts
+    deliver({type:'onboarding',show:true});
+    assert(el('onboarding-card').style.display !== 'none', 'подсказка первого запуска');
+    el('btn-onboarding-done').click();
+    assert(sent('onboarding.done').length === 1 && el('onboarding-card').style.display === 'none', 'скрытие подсказки');
+    el('btn-goto-hosts').click();
+    assert(el('screen-fixes').classList.contains('active'), 'переход к hosts');
+
+    // редактор hosts: применение набора помечает несохранённые изменения
+    deliver({type:'hosts.raw',ok:true,text:'127.0.0.1 localhost',summary:''});
+    assert(el('hosts-raw-dirty').style.display === 'none', 'чистый редактор hosts');
+    deliver({type:'hosts.edited',text:'127.0.0.1 localhost\n1.2.3.4 example.com',summary:'добавлено 1'});
+    assert(el('hosts-raw-dirty').style.display !== 'none' &&
+           el('btn-hosts-raw-save').classList.contains('pulse'), 'несохранённые изменения hosts');
+
+    // HTTP-прокси: одна кнопка включает и прописывает
+    el('btn-http-proxy-quick').click();
+    const quick = sent('httpproxy.toggle').at(-1);
+    assert(quick && quick.enabled === true && quick.applyEnv === true, 'включение HTTP-прокси одной кнопкой');
+    deliver({type:'httpproxy.result',ok:true,message:'включено'});
+
     // выбор стратегий для перебора галочками: категория, подкатегория, список id
     deliver({type:'diag.targets',engine:'v1',strategies:3,customStrategies:0,own:false,count:4,usable:4,
       items:[

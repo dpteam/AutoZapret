@@ -1,7 +1,8 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -378,6 +379,7 @@ namespace AutoZapret.App
                 SendDohState();
                 SendSystemDns();
                 SendWindivertState();
+                SendOnboardingState();
 
                 // Автоподбор DoH при первом запуске: сохраняет лучший сервер,
                 // чтобы список не оставался с пустым выбором по умолчанию.
@@ -844,6 +846,26 @@ namespace AutoZapret.App
                 "portable", Paths.IsPortable,
                 "dataDir", Paths.DataDir,
                 "webview2", AppInfo.WebView2RuntimeVersion() ?? "")));
+
+            // Первый запуск: подсказка про DNS/DoH, HTTP-прокси и Telegram.
+            // Флаг — файл в data/state, а не поле settings.json: обновление
+            // программы не должно показывать подсказку заново, а перенос
+            // настроек — терять её.
+            bridge.Register("onboarding.state", msg => SendOnboardingState());
+            bridge.Register("onboarding.done", msg =>
+            {
+                try
+                {
+                    Directory.CreateDirectory(Paths.StateDir);
+                    File.WriteAllText(OnboardingMarker(), DateTime.UtcNow.ToString("o"));
+                }
+                catch (Exception ex)
+                {
+                    Log.Debug("APP", "флаг подсказки первого запуска: " + ex.Message);
+                }
+
+                SendOnboardingState();
+            });
 
             bridge.Register("secret.show", msg => bridge.Send(WebBridge.Msg("proxy.secret", "value", _settings.ProxySecret)));
             bridge.Register("secret.regenerate", msg =>
@@ -1684,7 +1706,7 @@ namespace AutoZapret.App
                     "kind", Json.GetString(msg, "kind", "general"),
                     "text", cleaned,
                     "summary", "было: " + before.Summary() + " · стало: " + after.Summary() +
-                               " · не забудьте «Сохранить»"));
+                               " · не забудьте «Сохранить в hosts»"));
             });
 
             // ---- фейки
@@ -1927,7 +1949,7 @@ namespace AutoZapret.App
                         "text", updated,
                         "summary", "«" + source.Name + "»: записей в источнике " + entries.Count +
                                    ", имён было " + before.UniqueHosts + " → стало " + after.UniqueHosts +
-                                   " · не забудьте «Сохранить»"));
+                                   " · не забудьте «Сохранить в hosts»"));
                 });
             });
 
@@ -1950,7 +1972,7 @@ namespace AutoZapret.App
                 bridge.Send(WebBridge.Msg("hosts.edited",
                     "text", updated,
                     "summary", "фикс «" + fix.Name + "» применён, записей " + fix.Count +
-                               " · не забудьте «Сохранить»"));
+                               " · не забудьте «Сохранить в hosts»"));
             });
 
             // ---- свои наборы hosts
@@ -2111,7 +2133,7 @@ namespace AutoZapret.App
                     }
 
                     parts.Add("имён " + before2.UniqueHosts + " → " + after2.UniqueHosts);
-                    parts.Add("не забудьте «Сохранить»");
+                    parts.Add("не забудьте «Сохранить в hosts»");
 
                     Log.Info("HOSTS", "мультивыбор фиксов: " + string.Join(" | ", parts.ToArray()));
 
@@ -2422,6 +2444,7 @@ namespace AutoZapret.App
             bridge.Register("httpproxy.toggle", msg =>
             {
                 bool enabled = Json.GetBool(msg, "enabled", !_settings.HttpProxyEnabled);
+                bool applyEnv = Json.GetBool(msg, "applyEnv", false);
 
                 RunInBackground("httpproxy-toggle", () =>
                 {
@@ -2445,6 +2468,24 @@ namespace AutoZapret.App
                         _settings.HttpProxyEnabled = true;
                         _settings.Save();
                         _httpProxyEnvStale = false;
+
+                        if (applyEnv)
+                        {
+                            string envError = ApplyHttpProxyEnv(false, 0);
+
+                            if (envError != null)
+                                _form.Bridge.Send(WebBridge.Msg("httpproxy.result",
+                                    "ok", false,
+                                    "error", envError,
+                                    "message", "Прокси запущен, но прописать его в систему не удалось: " + envError));
+                            else
+                            {
+                                SendHttpProxyEnvState();
+                                _form.Bridge.Send(WebBridge.Msg("httpproxy.result",
+                                    "ok", true,
+                                    "message", "Прокси включён и прописан в систему — перезапустите программы, чтобы они увидели настройку"));
+                            }
+                        }
 
                         _tray.Notify(AppInfo.Name,
                             "HTTP-прокси слушает 127.0.0.1:" + _settings.HttpProxyPort, ToolTipIcon.Info);
@@ -2777,6 +2818,22 @@ namespace AutoZapret.App
             {
                 Log.Debug("WINWS", "состояние WinDivert: " + ex.Message);
             }
+        }
+
+        private static string OnboardingMarker()
+        {
+            return Path.Combine(Paths.StateDir, "onboarding.done");
+        }
+
+        /// <summary>Показывать ли подсказку первого запуска.</summary>
+        private void SendOnboardingState()
+        {
+            bool show;
+
+            try { show = !File.Exists(OnboardingMarker()); }
+            catch { show = false; }
+
+            _form.Bridge.Send(WebBridge.Msg("onboarding", "show", show));
         }
 
         // --------------------------------------------------------------- updates
